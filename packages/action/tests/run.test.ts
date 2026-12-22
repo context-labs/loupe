@@ -247,4 +247,50 @@ describe("publishReviewPullRequest", () => {
     const withoutSignal = await buildRequest(baseInput);
     expect(withoutSignal.signal).toBeUndefined();
   });
+
+  it("applies compactionMaxTokensOverride above ensemble leg compactionMaxTokens in buildRequest", async () => {
+    const baseInput: RunInput = {
+      owner: "octo",
+      repo: "repo",
+      pullNumber: 42,
+      token: "ghs_test",
+      harnessName: "pi",
+      conventionPaths: [],
+      providers: [],
+      workdir: "/tmp/repo",
+      compactionMaxTokens: 80_000,
+      ensembleModels: [
+        { model: "openai/gpt-5.4", compactionMaxTokens: 120_000 },
+        "anthropic/claude-opus-4-6",
+      ],
+      logger: silentLogger,
+    };
+
+    const withOverride = await buildRequest({
+      ...baseInput,
+      compactionMaxTokens: 25_000,
+      compactionMaxTokensOverride: 25_000,
+    });
+    expect(withOverride.compactionMaxTokensOverride).toBe(25_000);
+    expect(withOverride.ensembleModels).toEqual([
+      expect.objectContaining({
+        model: "openai/gpt-5.4",
+        compactionMaxTokens: 25_000,
+      }),
+      expect.objectContaining({
+        model: "anthropic/claude-opus-4-6",
+        compactionMaxTokens: 25_000,
+      }),
+    ]);
+
+    const withoutOverride = await buildRequest(baseInput);
+    expect(withoutOverride.compactionMaxTokensOverride).toBeUndefined();
+    expect(withoutOverride.ensembleModels).toEqual([
+      expect.objectContaining({
+        model: "openai/gpt-5.4",
+        compactionMaxTokens: 120_000,
+      }),
+      "anthropic/claude-opus-4-6",
+    ]);
+  });
 });

@@ -118,6 +118,9 @@ const DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.65;
 export const DEFAULT_COMPACTION_KEEP_RECENT_TURNS = 2;
 const DEFAULT_COMPACTION_MIN_FOLD_CHARS = 240;
 const COMPACTION_PREVIEW_CHARS = 160;
+const DEFAULT_COMPACTION_SAFETY_MARGIN = 4_096;
+const DEFAULT_COMPACTION_CACHE_READ_COST_RATIO = 0.1;
+const DEFAULT_COMPACTION_CACHE_WRITE_COST_RATIO = 1.0;
 const COMPACTION_CHARS_PER_TOKEN = 3.5;
 const COMPACTION_IMAGE_TOKENS = 1000;
 /**
@@ -237,7 +240,7 @@ export type PiHarnessOptions = {
 };
 
 export type CompactPiContextOptions = {
-  /** Model context window in tokens. Compaction triggers when estimated tokens exceed `contextWindow * thresholdRatio`. */
+  /** Model context window in tokens. Compaction triggers when estimated tokens exceed the effective threshold. */
   readonly contextWindow: number;
   /** Trigger threshold as a fraction of `contextWindow`. Defaults to 0.65. */
   readonly thresholdRatio?: number;
@@ -248,20 +251,65 @@ export type CompactPiContextOptions = {
   /**
    * Monotonic watermark index from prior turns. Any `toolResult` at
    * `index < minCompactedUpToIndex` is always folded first so the compacted
-   * prefix remains byte-identical across turns until estimated tokens exceed
-   * `contextWindow * thresholdRatio` again.
+   * prefix remains byte-identical across turns until tokens exceed the
+   * effective trigger again.
    */
   readonly minCompactedUpToIndex?: number;
   /**
-   * Optional absolute trigger ceiling in tokens. When positive, compaction
-   * triggers at `min(floor(contextWindow * thresholdRatio), maxTokensThreshold)`.
+   * Optional absolute discretionary trigger ceiling in tokens. When positive,
+   * discretionary compaction triggers at
+   * `min(maxTokensThreshold, floor(contextWindow * thresholdRatio), safetyCeiling)`.
    */
   readonly maxTokensThreshold?: number;
+  /**
+   * Reserved output tokens for mandatory context-window safety calculation
+   * (`max(1, contextWindow - outputReserve - safetyMargin)`).
+   */
+  readonly outputReserve?: number;
+  /**
+   * Safety buffer below `contextWindow - outputReserve` where compaction is
+   * mandatory and bypasses discretionary break-even hysteresis.
+   */
+  readonly safetyMargin?: number;
+  /**
+   * Actual prompt tokens observed on the last successful turn
+   * (`input + cacheRead + cacheWrite`) plus estimated tokens of messages
+   * appended since that turn. Used instead of the whole-transcript char
+   * heuristic when finite and positive.
+   */
+  readonly observedPromptTokens?: number;
+  /**
+   * Remaining turns in the session, used for discretionary break-even
+   * hysteresis against invalidating surviving cached prefix tokens.
+   */
+  readonly remainingTurns?: number;
+  /**
+   * Cached prefix tokens observed on the last turn (`cacheRead + cacheWrite`).
+   * When positive alongside `remainingTurns`, discretionary folds that cost
+   * more in cache-bust overhead than they save over `remainingTurns` are skipped.
+   */
+  readonly cachedPrefixTokens?: number;
+  /**
+   * Message count present in the last cached turn so break-even hysteresis
+   * counts only surviving messages that were already cached (not freshly
+   * appended tool results).
+   */
+  readonly cachedMessageCount?: number;
+  /** Relative cost of cached read tokens vs fresh input tokens (default 0.1). */
+  readonly cacheReadCostRatio?: number;
+  /** Relative cost of cache-rewrite tokens vs fresh input tokens (default 1.0). */
+  readonly cacheWriteCostRatio?: number;
 };
 
 export type CompactPiContextResult = {
   readonly messages: AgentMessage[];
   readonly compactedUpToIndex: number;
+  /** Number of toolResult messages newly folded in this pass (beyond `minCompactedUpToIndex`). */
+  readonly foldedCount: number;
+  /** `toolCallId`s of the toolResult messages newly folded in this pass. */
+  readonly foldedToolCallIds: readonly string[];
+  /** Estimated tokens saved by the newly folded messages in this pass. */
+  readonly estimatedSavedTokens: number;
 };
 
 export type ResolvedPiModel = {
@@ -982,12 +1030,17 @@ export function compactPiContextWithWatermark(
       ? Math.min(messages.length, Math.floor(rawMin))
       : 0;
 
+  const noOpResult = (outMessages: AgentMessage[]): CompactPiContextResult => ({
+    messages: outMessages,
+    compactedUpToIndex: minCompactedUpToIndex,
+    foldedCount: 0,
+    foldedToolCallIds: [],
+    estimatedSavedTokens: 0,
+  });
+
   const contextWindow = opts.contextWindow;
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
-    return {
-      messages: [...messages],
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+    return noOpResult([...messages]);
   }
   const thresholdRatio =
     opts.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
@@ -1000,19 +1053,48 @@ export function compactPiContextWithWatermark(
     Math.floor(opts.minFoldChars ?? DEFAULT_COMPACTION_MIN_FOLD_CHARS),
   );
 
-  const ratioThreshold = Math.floor(contextWindow * thresholdRatio);
+  const ratioThreshold = Math.max(
+    1,
+    Math.floor(contextWindow * thresholdRatio),
+  );
+  const outputReserve =
+    typeof opts.outputReserve === "number" &&
+    Number.isFinite(opts.outputReserve) &&
+    opts.outputReserve > 0
+      ? Math.floor(opts.outputReserve)
+      : 0;
+  const safetyMargin =
+    typeof opts.safetyMargin === "number" &&
+    Number.isFinite(opts.safetyMargin) &&
+    opts.safetyMargin > 0
+      ? Math.floor(opts.safetyMargin)
+      : 0;
+  const safetyCeiling =
+    outputReserve > 0 || safetyMargin > 0
+      ? Math.max(1, Math.floor(contextWindow - outputReserve - safetyMargin))
+      : ratioThreshold;
   const maxTokensThreshold = opts.maxTokensThreshold;
-  const thresholdTokens =
+  const boundedRatio = Math.min(ratioThreshold, safetyCeiling);
+  const discretionaryThreshold =
     typeof maxTokensThreshold === "number" &&
     Number.isFinite(maxTokensThreshold) &&
     maxTokensThreshold > 0
-      ? Math.min(ratioThreshold, Math.floor(maxTokensThreshold))
-      : ratioThreshold;
-  if (
-    minCompactedUpToIndex === 0 &&
-    estimatePiContextTokens(messages) <= thresholdTokens
-  ) {
-    return { messages: [...messages], compactedUpToIndex: 0 };
+      ? Math.min(boundedRatio, Math.floor(maxTokensThreshold))
+      : boundedRatio;
+
+  const observedPromptTokens =
+    typeof opts.observedPromptTokens === "number" &&
+    Number.isFinite(opts.observedPromptTokens) &&
+    opts.observedPromptTokens > 0
+      ? opts.observedPromptTokens
+      : undefined;
+
+  if (minCompactedUpToIndex === 0) {
+    const currentTokens =
+      observedPromptTokens ?? estimatePiContextTokens(messages);
+    if (currentTokens <= discretionaryThreshold) {
+      return noOpResult([...messages]);
+    }
   }
 
   const assistantIndices: number[] = [];
@@ -1059,18 +1141,15 @@ export function compactPiContextWithWatermark(
       ? foldUpTo(messages, minCompactedUpToIndex)
       : [...messages];
 
-  if (estimatePiContextTokens(prefixCompacted) <= thresholdTokens) {
-    return {
-      messages: prefixCompacted,
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+  const currentTokens =
+    observedPromptTokens ?? estimatePiContextTokens(prefixCompacted);
+  const mandatory = currentTokens > safetyCeiling;
+  if (!mandatory && currentTokens <= discretionaryThreshold) {
+    return noOpResult(prefixCompacted);
   }
 
   if (assistantIndices.length <= keepRecentTurns) {
-    return {
-      messages: prefixCompacted,
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+    return noOpResult(prefixCompacted);
   }
 
   const keepFromIndex =
@@ -1080,27 +1159,127 @@ export function compactPiContextWithWatermark(
         messages.length);
   const nextWatermark = Math.max(minCompactedUpToIndex, keepFromIndex);
   if (nextWatermark <= minCompactedUpToIndex) {
-    return {
-      messages: prefixCompacted,
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+    return noOpResult(prefixCompacted);
+  }
+
+  const foldedToolCallIds: string[] = [];
+  let foldedCount = 0;
+  let firstFoldedIndex = -1;
+  const candidateMessages = prefixCompacted.map((msg, index) => {
+    if (
+      index < minCompactedUpToIndex ||
+      index >= nextWatermark ||
+      msg.role !== "toolResult"
+    ) {
+      return msg;
+    }
+    const folded = foldToolResultMessage(
+      msg,
+      toolCallForResultIndex.get(index),
+      minFoldChars,
+    );
+    if (folded !== msg) {
+      foldedCount += 1;
+      if (firstFoldedIndex === -1) {
+        firstFoldedIndex = index;
+      }
+      if (msg.toolCallId) {
+        foldedToolCallIds.push(msg.toolCallId);
+      }
+    }
+    return folded;
+  });
+
+  // Never advance watermark or claim a compaction when nothing was actually folded.
+  if (foldedCount === 0) {
+    return noOpResult(prefixCompacted);
+  }
+
+  const estimatedBefore = estimatePiContextTokens(prefixCompacted);
+  const estimatedAfter = estimatePiContextTokens(candidateMessages);
+  const estimatedSavedTokens = Math.max(0, estimatedBefore - estimatedAfter);
+
+  // Discretionary break-even hysteresis: when well below mandatory
+  // context-window protection and an active prefix cache is observed, skip
+  // folding tiny increments whose cache-bust rewrite cost exceeds the cached
+  // read savings over the remaining turns.
+  const cachedPrefixTokens =
+    typeof opts.cachedPrefixTokens === "number" &&
+    Number.isFinite(opts.cachedPrefixTokens) &&
+    opts.cachedPrefixTokens > 0
+      ? opts.cachedPrefixTokens
+      : 0;
+  const remainingTurns =
+    typeof opts.remainingTurns === "number" &&
+    Number.isFinite(opts.remainingTurns)
+      ? Math.max(1, Math.floor(opts.remainingTurns))
+      : undefined;
+  if (
+    !mandatory &&
+    cachedPrefixTokens > 0 &&
+    remainingTurns !== undefined &&
+    firstFoldedIndex >= 0
+  ) {
+    const cachedMessageCount =
+      typeof opts.cachedMessageCount === "number" &&
+      Number.isFinite(opts.cachedMessageCount) &&
+      opts.cachedMessageCount > 0
+        ? Math.min(
+            candidateMessages.length,
+            Math.floor(opts.cachedMessageCount),
+          )
+        : candidateMessages.length;
+    if (firstFoldedIndex < cachedMessageCount) {
+      const survivingAfterFold = estimatePiContextTokens(
+        candidateMessages.slice(firstFoldedIndex, cachedMessageCount),
+      );
+      const invalidatedCachedTokens = Math.min(
+        cachedPrefixTokens,
+        survivingAfterFold,
+      );
+      const cacheReadRatio =
+        typeof opts.cacheReadCostRatio === "number" &&
+        Number.isFinite(opts.cacheReadCostRatio) &&
+        opts.cacheReadCostRatio >= 0 &&
+        opts.cacheReadCostRatio <= 1
+          ? opts.cacheReadCostRatio
+          : DEFAULT_COMPACTION_CACHE_READ_COST_RATIO;
+      const cacheWriteRatio =
+        typeof opts.cacheWriteCostRatio === "number" &&
+        Number.isFinite(opts.cacheWriteCostRatio) &&
+        opts.cacheWriteCostRatio >= cacheReadRatio
+          ? opts.cacheWriteCostRatio
+          : DEFAULT_COMPACTION_CACHE_WRITE_COST_RATIO;
+      const expectedSavings =
+        remainingTurns * cacheReadRatio * estimatedSavedTokens;
+      const bustCost =
+        (cacheWriteRatio - cacheReadRatio) * invalidatedCachedTokens;
+      if (expectedSavings < bustCost) {
+        return noOpResult(prefixCompacted);
+      }
+    }
   }
 
   return {
-    messages: foldUpTo(prefixCompacted, nextWatermark),
+    messages: candidateMessages,
     compactedUpToIndex: nextWatermark,
+    foldedCount,
+    foldedToolCallIds,
+    estimatedSavedTokens,
   };
 }
 
 /**
  * Pure context compaction for Pi agent transcripts.
  *
- * When estimated context tokens exceed `contextWindow * thresholdRatio`
- * (default 0.65), folds stale `toolResult` messages older than the most recent
- * `keepRecentTurns` turns (default 3) into compact summaries while strictly
- * preserving all `system` messages, all `user` messages (including the initial
- * prompt / inline diff), all `assistant` messages, and everything in the last
- * `keepRecentTurns` turns verbatim.
+ * When estimated context tokens exceed the effective compaction threshold
+ * (`contextWindow * thresholdRatio`, default 0.65, bounded by
+ * `maxTokensThreshold` and the context-window safety ceiling), folds stale
+ * `toolResult` messages older than the most recent `keepRecentTurns` turns
+ * (default 2) into compact summaries while strictly preserving all `system`
+ * messages, all `user` messages (including the initial prompt / inline diff),
+ * all `assistant` messages, and everything in the last `keepRecentTurns` turns
+ * verbatim.
  */
 export function compactPiContext(
   messages: readonly AgentMessage[],
@@ -2459,12 +2638,45 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const compactionKeepRecentTurns =
         options?.compactionKeepRecentTurns ??
         DEFAULT_COMPACTION_KEEP_RECENT_TURNS;
-      const compactionMaxTokens =
-        options?.compactionMaxTokens ?? DEFAULT_COMPACTION_MAX_TOKENS;
+      const getActiveCompactionMaxTokens = (): number => {
+        const active = candidates[activeCandidateIndex] ?? primaryCandidate;
+        const activeModel = active.resolved.model;
+        const perModelExtra = findModelOverride(
+          active.spec,
+          activeModel,
+          options?.modelOverrides,
+        );
+        const perModelWhip = findModelOverride(
+          active.spec,
+          activeModel,
+          ctx.whipConfig?.modelOverrides,
+        );
+        return (
+          positiveInt(ctx.compactionMaxTokens) ??
+          positiveInt(perModelExtra?.compactionMaxTokens) ??
+          positiveInt(perModelWhip?.compactionMaxTokens) ??
+          positiveInt(options?.compactionMaxTokens) ??
+          DEFAULT_COMPACTION_MAX_TOKENS
+        );
+      };
+      const computeModelSafetyBounds = (
+        model: Model<Api>,
+      ): { readonly outputReserve: number; readonly safetyMargin: number } => {
+        const outputReserve =
+          model.maxTokens > 0 && model.maxTokens < model.contextWindow
+            ? model.maxTokens
+            : Math.floor(model.contextWindow * 0.2);
+        const safetyMargin = Math.min(
+          DEFAULT_COMPACTION_SAFETY_MARGIN,
+          Math.floor(model.contextWindow * 0.05),
+        );
+        return { outputReserve, safetyMargin };
+      };
 
-      // Bumped whenever compaction folds more history so the tool-level
-      // read dedup cache resets and compacted reads can be refetched.
-      let readCacheEpoch = 0;
+      // Newly folded toolCallIds queued for the read-dedup cache so only
+      // ranges backed by compacted tool results are evicted (never wiping
+      // unaffected cached ranges or firing on no-op compaction checks).
+      const pendingFoldedToolCallIds: string[] = [];
       const toolMetrics: PiToolMetrics = {
         readFileCalls: 0,
         readFilesCalls: 0,
@@ -2482,7 +2694,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           : {}),
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
-        readCacheEpoch: () => readCacheEpoch,
+        drainFoldedToolCallIds: () => pendingFoldedToolCallIds.splice(0),
         metrics: toolMetrics,
       });
 
@@ -2505,6 +2717,28 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let sessionCompactions = 0;
       let maxTurnDurationMs = 0;
       let compactedUpToIndex = 0;
+      let lastObservedPromptTokens: number | undefined;
+      let lastObservedMessageCount = 0;
+      let lastObservedCacheTokens = 0;
+      let pendingTransformMessageCount = 0;
+      let pendingTransformEstimatedTokens = 0;
+
+      const resetObservedPromptEstimate = (): void => {
+        lastObservedPromptTokens = undefined;
+        lastObservedMessageCount = 0;
+        lastObservedCacheTokens = 0;
+      };
+      const recordActualCompaction = (
+        compacted: CompactPiContextResult,
+      ): void => {
+        if (compacted.foldedCount <= 0) return;
+        compactedUpToIndex = compacted.compactedUpToIndex;
+        if (compacted.foldedToolCallIds.length > 0) {
+          pendingFoldedToolCallIds.push(...compacted.foldedToolCallIds);
+        }
+        sessionCompactions += 1;
+        resetObservedPromptEstimate();
+      };
 
       let turnCount = 0;
       let turnToolCalls = 0;
@@ -2576,7 +2810,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           let turnRetriesForModel = 0;
           turnThinkingOverride = undefined;
           let activeContext = context;
-          let activeContextWindow = getActiveResolved().model.contextWindow;
 
           const switchToFallbackModel = (
             failedMessage: AssistantMessage | undefined,
@@ -2625,35 +2858,37 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             turnThinkingOverride = undefined;
             reportResolvedModel();
             const nextModel = getActiveResolved().model;
-            if (nextModel.contextWindow < activeContextWindow) {
-              try {
-                const compacted = compactPiContextWithWatermark(
-                  activeContext.messages,
-                  {
-                    contextWindow: nextModel.contextWindow,
-                    thresholdRatio: compactionThresholdRatio,
-                    keepRecentTurns: compactionKeepRecentTurns,
-                    minCompactedUpToIndex: compactedUpToIndex,
-                    maxTokensThreshold: compactionMaxTokens,
-                  },
-                );
-                if (compacted.compactedUpToIndex > compactedUpToIndex) {
-                  readCacheEpoch += 1;
-                  sessionCompactions += 1;
-                }
-                compactedUpToIndex = compacted.compactedUpToIndex;
-                activeContext = normalizeContext({
-                  messages: compacted.messages as Message[],
-                });
-                activeContextWindow = nextModel.contextWindow;
-              } catch (err) {
-                log.warn(
-                  "fallback context compaction failed; keeping current messages",
-                  {
-                    error: err instanceof Error ? err.message : String(err),
-                  },
-                );
-              }
+            resetObservedPromptEstimate();
+            try {
+              const { outputReserve, safetyMargin } =
+                computeModelSafetyBounds(nextModel);
+              const compacted = compactPiContextWithWatermark(
+                activeContext.messages,
+                {
+                  contextWindow: nextModel.contextWindow,
+                  thresholdRatio: compactionThresholdRatio,
+                  keepRecentTurns: compactionKeepRecentTurns,
+                  minCompactedUpToIndex: compactedUpToIndex,
+                  maxTokensThreshold: getActiveCompactionMaxTokens(),
+                  outputReserve,
+                  safetyMargin,
+                },
+              );
+              recordActualCompaction(compacted);
+              pendingTransformMessageCount = compacted.messages.length;
+              pendingTransformEstimatedTokens = estimatePiContextTokens(
+                compacted.messages,
+              );
+              activeContext = normalizeContext({
+                messages: compacted.messages as Message[],
+              });
+            } catch (err) {
+              log.warn(
+                "fallback context compaction failed; keeping current messages",
+                {
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
             }
             log.warn("switching pi harness to fallback model", {
               from: previousModel,
@@ -3179,23 +3414,48 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         transformContext: async (messages) => {
           try {
             const activeModel = getActiveResolved().model;
+            const { outputReserve, safetyMargin } =
+              computeModelSafetyBounds(activeModel);
+            const observedPromptTokens =
+              lastObservedPromptTokens !== undefined &&
+              messages.length >= lastObservedMessageCount
+                ? lastObservedPromptTokens +
+                  estimatePiContextTokens(
+                    messages.slice(lastObservedMessageCount),
+                  )
+                : undefined;
+            const remainingTurns = Math.max(1, maxTurns - turnCount);
             const compacted = compactPiContextWithWatermark(messages, {
               contextWindow: activeModel.contextWindow,
               thresholdRatio: compactionThresholdRatio,
               keepRecentTurns: compactionKeepRecentTurns,
               minCompactedUpToIndex: compactedUpToIndex,
-              maxTokensThreshold: compactionMaxTokens,
+              maxTokensThreshold: getActiveCompactionMaxTokens(),
+              outputReserve,
+              safetyMargin,
+              ...(observedPromptTokens !== undefined
+                ? { observedPromptTokens }
+                : {}),
+              ...(lastObservedCacheTokens > 0
+                ? {
+                    cachedPrefixTokens: lastObservedCacheTokens,
+                    cachedMessageCount: lastObservedMessageCount,
+                    remainingTurns,
+                  }
+                : {}),
             });
-            if (compacted.compactedUpToIndex > compactedUpToIndex) {
-              readCacheEpoch += 1;
-              sessionCompactions += 1;
-            }
-            compactedUpToIndex = compacted.compactedUpToIndex;
+            recordActualCompaction(compacted);
+            pendingTransformMessageCount = compacted.messages.length;
+            pendingTransformEstimatedTokens = estimatePiContextTokens(
+              compacted.messages,
+            );
             return compacted.messages;
           } catch (err) {
             log.warn("context compaction failed; keeping original messages", {
               error: err instanceof Error ? err.message : String(err),
             });
+            pendingTransformMessageCount = messages.length;
+            pendingTransformEstimatedTokens = estimatePiContextTokens(messages);
             return messages;
           }
         },
@@ -3631,6 +3891,30 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 const turnDurationMs = usageEvent.durationMs ?? 0;
                 if (turnDurationMs > maxTurnDurationMs) {
                   maxTurnDurationMs = turnDurationMs;
+                }
+                const observedPrompt =
+                  usageEvent.inputTokens +
+                  usageEvent.cacheReadTokens +
+                  usageEvent.cacheWriteTokens;
+                // Guard against gateways/mocks that omit cached tokens or emit
+                // placeholder input counts far below the char-based lower bound;
+                // when implausible, clear the observed baseline so compaction
+                // falls back to the conservative char estimator rather than
+                // letting context grow unbounded.
+                const minPlausiblePromptTokens = Math.floor(
+                  pendingTransformEstimatedTokens * 0.25,
+                );
+                if (
+                  event.message.stopReason !== "error" &&
+                  observedPrompt > 0 &&
+                  observedPrompt >= minPlausiblePromptTokens
+                ) {
+                  lastObservedPromptTokens = observedPrompt;
+                  lastObservedMessageCount = pendingTransformMessageCount;
+                  lastObservedCacheTokens =
+                    usageEvent.cacheReadTokens + usageEvent.cacheWriteTokens;
+                } else {
+                  resetObservedPromptEstimate();
                 }
                 const turnCacheHitPct = computeCacheHitPct(
                   usageEvent.inputTokens,

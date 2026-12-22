@@ -434,14 +434,62 @@ export function mergeEnsemble(
   const effectiveThreshold =
     threshold ?? majority(Math.max(2, panelModels.length));
 
-  // Flatten into one stream tagged with voter id, then sort by (path, line).
-  type Member = { voterId: string; finding: Finding };
+  // Build variant map including any per-finding shard-fallback models so
+  // sharded fallback provenance preserves the actual originating model while
+  // keeping `panelModels` fixed at the configured panel denominator.
+  const memberListWithFindings: NormalizedPanelMember[] = [];
+  for (const m of allMembers) {
+    const norm = normalizePanelMember(m);
+    if (norm) memberListWithFindings.push(norm);
+  }
+  for (const leg of legs) {
+    const legCanon = normalizeModelId(leg.model);
+    for (const finding of leg.findings) {
+      if (!finding.model) continue;
+      const findingCanon = normalizeModelId(finding.model);
+      if (!findingCanon || findingCanon === legCanon) continue;
+      const norm = normalizePanelMember({
+        model: finding.model,
+        harness: leg.harness,
+        reasoning: leg.reasoning,
+      });
+      if (norm) memberListWithFindings.push(norm);
+    }
+  }
+  const findingVariants = buildModelVariantMap(memberListWithFindings);
+
+  // Flatten into one stream tagged with resolved model voter id and originating
+  // panel leg voter id, then sort by (path, line).
+  type Member = { voterId: string; legVoterId: string; finding: Finding };
   const flat: Member[] = [];
   legs.forEach((leg, i) => {
-    const voterId = legVoterIds[i];
-    if (!voterId) return;
+    const legVoterId = legVoterIds[i];
+    if (!legVoterId) return;
+    const normLegMember = normalizePanelMember({
+      model: leg.model,
+      harness: leg.harness,
+      reasoning: leg.reasoning,
+    });
+    const resolvedLegVoterId = normLegMember
+      ? formatVoterId(normLegMember, findingVariants)
+      : legVoterId;
+    const legCanon = normalizeModelId(leg.model);
     for (const finding of leg.findings) {
-      flat.push({ voterId, finding });
+      let voterId = resolvedLegVoterId;
+      if (finding.model) {
+        const findingCanon = normalizeModelId(finding.model);
+        if (findingCanon && findingCanon !== legCanon) {
+          const normFindingMember = normalizePanelMember({
+            model: finding.model,
+            harness: leg.harness,
+            reasoning: leg.reasoning,
+          });
+          if (normFindingMember) {
+            voterId = formatVoterId(normFindingMember, findingVariants);
+          }
+        }
+      }
+      flat.push({ voterId, legVoterId, finding });
     }
   });
   flat.sort((a, b) =>
@@ -458,6 +506,7 @@ export function mergeEnsemble(
     rep: Member;
     members: Member[];
     models: Set<string>;
+    legs: Set<string>;
   };
   const clusters: Cluster[] = [];
   const enclosingSymbol = options?.enclosingSymbol;
@@ -503,6 +552,7 @@ export function mergeEnsemble(
     }
     if (target) {
       target.models.add(member.voterId);
+      target.legs.add(member.legVoterId);
       target.members.push(member);
       if (isStronger(member.finding, target.rep.finding)) target.rep = member;
     } else {
@@ -511,6 +561,7 @@ export function mergeEnsemble(
         rep: member,
         members: [member],
         models: new Set([member.voterId]),
+        legs: new Set([member.legVoterId]),
       });
     }
   }
@@ -529,11 +580,19 @@ export function mergeEnsemble(
       ...panelModels.filter((m) => c.models.has(m)),
       ...[...c.models].filter((m) => !panelModels.includes(m)),
     ];
+    const agreedLegs = [
+      ...panelModels.filter((m) => c.legs.has(m)),
+      ...[...c.legs].filter((m) => !panelModels.includes(m)),
+    ];
+    const includeAgreedLegs =
+      agreedLegs.length !== agreedModels.length ||
+      agreedLegs.some((leg, idx) => leg !== agreedModels[idx]);
     const consensus: FindingConsensus = {
       agreedModels,
       panelModels,
       agreement:
         panelModels.length > 0 ? agreedModels.length / panelModels.length : 0,
+      ...(includeAgreedLegs ? { agreedLegs } : {}),
     };
     const resolvedModel =
       chosen.model ??
@@ -1216,11 +1275,32 @@ export function mergeConsensus(
     (agreedModels.length < 2 && anyVerifiedMinority) ||
     (allVerifiedMinority &&
       agreedModels.length < majority(Math.max(2, panelModels.length)));
+  const anyAgreedLegs = withConsensus.some(
+    (c) => c.agreedLegs !== undefined && c.agreedLegs.length > 0,
+  );
+  const mergedAgreedLegs = anyAgreedLegs
+    ? (() => {
+        const legSet = new Set(
+          dedupeCanonicalModels(
+            withConsensus.flatMap((c) => c.agreedLegs ?? c.agreedModels),
+          ),
+        );
+        return [
+          ...panelModels.filter((m) => legSet.has(m)),
+          ...[...legSet].filter((m) => !panelModels.includes(m)),
+        ];
+      })()
+    : undefined;
+  const includeAgreedLegs =
+    mergedAgreedLegs !== undefined &&
+    (mergedAgreedLegs.length !== agreedModels.length ||
+      mergedAgreedLegs.some((leg, idx) => leg !== agreedModels[idx]));
   return {
     agreedModels,
     panelModels,
     agreement,
     ...(keepVerifiedMinority ? { verifiedMinority: true } : {}),
+    ...(includeAgreedLegs ? { agreedLegs: mergedAgreedLegs } : {}),
   };
 }
 
@@ -1678,12 +1758,14 @@ export function selectEnsembleSummary(
 
   for (const finding of finalFindings) {
     const authors =
-      finding.consensus?.agreedModels &&
-      finding.consensus.agreedModels.length > 0
-        ? finding.consensus.agreedModels
-        : finding.model
-          ? [finding.model]
-          : [];
+      finding.consensus?.agreedLegs && finding.consensus.agreedLegs.length > 0
+        ? finding.consensus.agreedLegs
+        : finding.consensus?.agreedModels &&
+            finding.consensus.agreedModels.length > 0
+          ? finding.consensus.agreedModels
+          : finding.model
+            ? [finding.model]
+            : [];
     attribute(authors, finding.severity);
   }
   for (const concern of finalConcerns) {

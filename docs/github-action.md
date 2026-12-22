@@ -245,11 +245,13 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `GITHUB_EVENT_PATH`, `GITHUB_WORKSPACE`,
 `LOUPE_PR_NUMBER`, `LOUPE_HARNESS`, `LOUPE_MODEL`, `LOUPE_REASONING`,
 `LOUPE_VERIFY_HARNESS`, `LOUPE_VERIFY_MODEL`, `LOUPE_VERIFY_REASONING`,
+`LOUPE_VERIFY_MAX_TURNS` (positive integer verification turn cap; overrides `.loupe.json` `verifyMaxTurns`, defaults to `6` capped by `maxTurns` when unset),
 `LOUPE_PROMPT_FILE`,
 `LOUPE_CONFIG`, `LOUPE_REVIEWER`, `LOUPE_COMMENT_SCOPE` (optional scope slug matching `^[A-Za-z0-9._-]+$`, excluding `"combined"` and `"stale"`, isolating summaries, baselines, check runs, and stale-review dismissal across concurrent workflows on the same PR), `LOUPE_DIR`, `LOUPE_CONVENTION_PATHS`,
 `LOUPE_CREDENTIAL_PROVIDERS`, `LOUPE_INFISICAL_ENV`,
 `LOUPE_INFISICAL_PROJECT_ID`, `LOUPE_PROFILE`, `LOUPE_VERIFY`, `LOUPE_FULL`,
 `LOUPE_ENSEMBLE`, `LOUPE_SKILLS`, `LOUPE_TIMEZONE`, `LOUPE_MAX_TURNS`,
+`LOUPE_COMPACTION_MAX_TOKENS` (positive integer discretionary `pi` compaction trigger threshold; overrides per-leg, per-reviewer, top-level, and `whip.modelOverrides` settings, default `64000`),
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`,
 `LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
 `.loupe.json` or `false`; `true` enables streaming publication),

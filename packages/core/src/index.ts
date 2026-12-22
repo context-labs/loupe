@@ -1498,6 +1498,8 @@ export type CommonReviewRequest = {
   readonly verifyModel?: string;
   /** Optional reasoning override for the verification pass. */
   readonly verifyReasoning?: ReasoningEffort;
+  /** Optional turn cap for the verification pass (defaults to 6 when unset; explicit values are honored directly). */
+  readonly verifyMaxTurns?: number;
   /** Optional pre-fetched repo conventions shared across concurrent reviewers. */
   readonly prefetchedConventions?: {
     readonly text: string;
@@ -1523,6 +1525,10 @@ export type CommonReviewRequest = {
   readonly timezone?: string;
   /** Cap on the agentic tool loop passed to the harness (default 10). */
   readonly maxTurns?: number;
+  /** Optional discretionary context compaction trigger ceiling in tokens (harness default 64000). */
+  readonly compactionMaxTokens?: number;
+  /** Explicit invocation-level compactionMaxTokens override (wins over per-leg config). */
+  readonly compactionMaxTokensOverride?: number;
   /**
    * Max inline comments per review (default 10). When there are more findings,
    * they are ranked by severity (blocker > warning > nit), the top ones go
@@ -4480,6 +4486,7 @@ async function produceReviewCore(input: {
       readonly harnessEnv: Record<string, string>;
       readonly reasoning: ReasoningEffort | undefined;
       readonly maxTurns: number | undefined;
+      readonly compactionMaxTokens: number | undefined;
       readonly cacheRetention: PromptCacheRetention | undefined;
     };
 
@@ -4705,6 +4712,9 @@ async function produceReviewCore(input: {
                 env: leg.harnessEnv,
                 whipConfig: req.whipConfig,
                 maxTurns: callOpts.maxTurns,
+                ...(leg.compactionMaxTokens !== undefined
+                  ? { compactionMaxTokens: leg.compactionMaxTokens }
+                  : {}),
                 reasoning: callOpts.reasoning,
                 cacheKey: callOpts.cacheKey,
                 cacheRetention: resolveEffectiveCacheRetention(
@@ -5232,6 +5242,7 @@ async function produceReviewCore(input: {
       review: ReviewOutput;
       dropped: Note[];
       resolvedModel: string | undefined;
+      resolvedModels: readonly string[];
       ranFallback: boolean;
       truncated: boolean;
       failedShardCount: number;
@@ -5248,11 +5259,13 @@ async function produceReviewCore(input: {
           ? (res.fallbackPatchCoveredPaths ??
             diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS))
           : new Set(activeFocus);
+        const singleModel = res.resolvedModel ?? leg.model;
         return {
           inline: res.inline,
           review: res.review,
           dropped: res.dropped,
           resolvedModel: res.resolvedModel,
+          resolvedModels: singleModel ? [singleModel] : [],
           ranFallback: res.ranFallback,
           truncated,
           failedShardCount: res.failedFallbackBatchCount ?? 0,
@@ -5385,9 +5398,14 @@ async function produceReviewCore(input: {
           concernCount: s.res.review.concerns.length,
         })),
       );
-      const resolvedModel =
-        surviving.find((s) => s.res.resolvedModel)?.res.resolvedModel ??
-        leg.model;
+      const resolvedModels: string[] = [];
+      for (const s of surviving) {
+        const shardModel = s.res.resolvedModel ?? leg.model;
+        if (shardModel && !resolvedModels.includes(shardModel)) {
+          resolvedModels.push(shardModel);
+        }
+      }
+      const resolvedModel = resolvedModels[0] ?? leg.model;
       return {
         inline: dedupedInline,
         review: {
@@ -5400,6 +5418,7 @@ async function produceReviewCore(input: {
         },
         dropped: mergedDropped,
         resolvedModel,
+        resolvedModels,
         ranFallback: surviving.some((s) => s.res.ranFallback),
         truncated: surviving.some((s) => s.res.wrapUpHit && !s.res.diffInlined),
         failedShardCount:
@@ -5425,6 +5444,8 @@ async function produceReviewCore(input: {
                   harnessEnv: req.harnessEnv,
                   reasoning: req.reasoning,
                   maxTurns: req.maxTurns,
+                  compactionMaxTokens:
+                    req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
                   cacheRetention: req.cacheRetention,
                 }
               : {
@@ -5433,6 +5454,10 @@ async function produceReviewCore(input: {
                   harnessEnv: entry.harnessEnv ?? req.harnessEnv,
                   reasoning: entry.reasoning ?? req.reasoning,
                   maxTurns: entry.maxTurns ?? req.maxTurns,
+                  compactionMaxTokens:
+                    req.compactionMaxTokensOverride ??
+                    entry.compactionMaxTokens ??
+                    req.compactionMaxTokens,
                   cacheRetention: entry.cacheRetention ?? req.cacheRetention,
                 },
           )
@@ -5478,6 +5503,7 @@ async function produceReviewCore(input: {
     type SurvivingLeg = ResolvedLeg & {
       readonly model: string;
       readonly effectiveModel: string;
+      readonly resolvedModels: readonly string[];
     };
     let survivingLegs: SurvivingLeg[] = [];
     let ensembleSummaryCandidates: EnsembleSummaryCandidate[] = [];
@@ -5492,6 +5518,8 @@ async function produceReviewCore(input: {
       harnessEnv: req.harnessEnv,
       reasoning: req.reasoning,
       maxTurns: req.maxTurns,
+      compactionMaxTokens:
+        req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
       cacheRetention: req.cacheRetention,
     };
 
@@ -5628,6 +5656,10 @@ async function produceReviewCore(input: {
           const surviving: SurvivingLeg = {
             ...leg,
             effectiveModel: result.value.resolvedModel ?? leg.model,
+            resolvedModels:
+              result.value.resolvedModels.length > 0
+                ? result.value.resolvedModels
+                : [result.value.resolvedModel ?? leg.model],
           };
           survivingLegByConfig.set(leg, surviving);
           for (const p of result.value.coveredPaths) coveredByAnyLeg.add(p);
@@ -5830,6 +5862,8 @@ async function produceReviewCore(input: {
         harnessEnv: req.harnessEnv,
         reasoning: req.reasoning,
         maxTurns: req.maxTurns,
+        compactionMaxTokens:
+          req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
         cacheRetention: req.cacheRetention,
       };
       const anchorHasShell = anchorLeg.harness.capabilities?.shell !== false;
@@ -6153,6 +6187,23 @@ async function produceReviewCore(input: {
       return false;
     };
 
+    const warnedSelfVerifyModels = new Set<string>();
+    const warnNoIndependentVerifier = (
+      verifierModel: string | undefined,
+      authorModels: ReadonlySet<string>,
+    ): void => {
+      const key = `${verifierModel ?? "default"}:${[...authorModels].sort().join(",")}`;
+      if (warnedSelfVerifyModels.has(key)) return;
+      warnedSelfVerifyModels.add(key);
+      logger.warn(
+        "No independent verifier model available; falling back to author model",
+        {
+          verifierModel,
+          authorModels: [...authorModels],
+        },
+      );
+    };
+
     const pickNonAuthorVerifier = (
       authorVotersInput: readonly string[],
       allowAnchorFallback: boolean,
@@ -6162,45 +6213,129 @@ async function produceReviewCore(input: {
       },
     ): EnsembleVerifierTarget | undefined => {
       const excluded = pickOpts?.excludeTarget;
-      if (hasExplicitVerifier && !pickOpts?.bypassExplicitVerifier) {
-        return isExcludedTarget(defaultVerifier, excluded)
-          ? undefined
-          : defaultVerifier;
-      }
-      if (!ensembleLegs || survivingLegs.length === 0) {
-        if (!allowAnchorFallback) return undefined;
-        return isExcludedTarget(defaultVerifier, excluded)
-          ? undefined
-          : defaultVerifier;
-      }
-      const candidateLegs = excluded
-        ? survivingLegs.filter(
-            (leg) => !isExcludedTarget(toLegVerifierTarget(leg), excluded),
-          )
-        : survivingLegs;
       const authorVoters = new Set(authorVotersInput);
       const authorModels = new Set(
-        [...authorVoters].map((m) =>
-          normalizeModelId(splitModelVoterSuffix(m).base),
-        ),
+        [...authorVoters]
+          .map((m) => normalizeModelId(splitModelVoterSuffix(m).base))
+          .filter((m) => m.length > 0),
       );
       const authorFamilies = new Set([...authorModels].map(modelFamily));
-      const diffFamilyLeg = candidateLegs.find(
-        (leg) => !authorFamilies.has(modelFamily(leg.effectiveModel)),
-      );
-      const diffModelLeg =
-        diffFamilyLeg ??
-        candidateLegs.find(
-          (leg) => !authorModels.has(normalizeModelId(leg.effectiveModel)),
+      const defaultVerifierModelNorm = defaultVerifier.model
+        ? normalizeModelId(defaultVerifier.model)
+        : undefined;
+      const defaultMatchesAuthor =
+        defaultVerifierModelNorm !== undefined &&
+        authorModels.has(defaultVerifierModelNorm);
+
+      const pickIndependentFallbackTarget = ():
+        | EnsembleVerifierTarget
+        | undefined => {
+        const fallbackPool = req.whipConfig?.fallbackModels ?? [];
+        if (fallbackPool.length === 0) return undefined;
+        const candidates: EnsembleVerifierTarget[] = [];
+        for (const spec of fallbackPool) {
+          const trimmed = spec.trim();
+          const norm = normalizeModelId(trimmed);
+          if (!norm || authorModels.has(norm)) continue;
+          const target: EnsembleVerifierTarget = {
+            key: `fallback:${defaultVerifier.harness.name}:${norm}`,
+            harness: defaultVerifier.harness,
+            harnessEnv: defaultVerifier.harnessEnv,
+            model: trimmed,
+            reasoning: defaultVerifier.reasoning,
+            maxTurns: defaultVerifier.maxTurns,
+            cacheRetention: defaultVerifier.cacheRetention,
+          };
+          if (!isExcludedTarget(target, excluded)) {
+            candidates.push(target);
+          }
+        }
+        return (
+          candidates.find(
+            (t) =>
+              t.model !== undefined &&
+              !authorFamilies.has(modelFamily(t.model)),
+          ) ?? candidates[0]
         );
-      const diffVoterLeg =
-        diffModelLeg ??
-        candidateLegs.find((leg) => {
+      };
+
+      const candidateLegs =
+        ensembleLegs && survivingLegs.length > 0
+          ? excluded
+            ? survivingLegs.filter(
+                (leg) => !isExcludedTarget(toLegVerifierTarget(leg), excluded),
+              )
+            : survivingLegs
+          : [];
+
+      const pickDistinctModelSurvivingLeg = ():
+        | EnsembleVerifierTarget
+        | undefined => {
+        if (candidateLegs.length === 0) return undefined;
+        const diffFamilyLeg = candidateLegs.find(
+          (leg) => !authorFamilies.has(modelFamily(leg.effectiveModel)),
+        );
+        const diffModelLeg =
+          diffFamilyLeg ??
+          candidateLegs.find(
+            (leg) => !authorModels.has(normalizeModelId(leg.effectiveModel)),
+          );
+        return diffModelLeg ? toLegVerifierTarget(diffModelLeg) : undefined;
+      };
+
+      const pickDistinctVoterSurvivingLeg = ():
+        | EnsembleVerifierTarget
+        | undefined => {
+        if (candidateLegs.length === 0) return undefined;
+        const diffVoterLeg = candidateLegs.find((leg) => {
           const voterId = legVoterIdMap.get(leg);
           return voterId !== undefined && !authorVoters.has(voterId);
         });
-      if (diffVoterLeg) {
-        return toLegVerifierTarget(diffVoterLeg);
+        return diffVoterLeg ? toLegVerifierTarget(diffVoterLeg) : undefined;
+      };
+
+      // Enforce author exclusion even when an explicit verifyModel is configured:
+      // if the configured verifier matches a finding's originating model (including
+      // after producer failover), prefer a distinct-model peer leg or independent
+      // fallback model before considering a same-model different-reasoning peer,
+      // and only fall back to the author model when no other model exists.
+      if (hasExplicitVerifier && !pickOpts?.bypassExplicitVerifier) {
+        if (!defaultMatchesAuthor) {
+          return isExcludedTarget(defaultVerifier, excluded)
+            ? undefined
+            : defaultVerifier;
+        }
+        const independentPeer =
+          pickDistinctModelSurvivingLeg() ??
+          pickIndependentFallbackTarget() ??
+          pickDistinctVoterSurvivingLeg();
+        if (independentPeer) {
+          return independentPeer;
+        }
+        if (isExcludedTarget(defaultVerifier, excluded)) {
+          return undefined;
+        }
+        warnNoIndependentVerifier(defaultVerifier.model, authorModels);
+        return defaultVerifier;
+      }
+
+      if (!ensembleLegs || survivingLegs.length === 0) {
+        if (!allowAnchorFallback) return undefined;
+        if (defaultMatchesAuthor) {
+          const independentFallback = pickIndependentFallbackTarget();
+          if (independentFallback) return independentFallback;
+        }
+        return isExcludedTarget(defaultVerifier, excluded)
+          ? undefined
+          : defaultVerifier;
+      }
+
+      const independentPeer =
+        pickDistinctModelSurvivingLeg() ??
+        pickIndependentFallbackTarget() ??
+        pickDistinctVoterSurvivingLeg();
+      if (independentPeer) {
+        return independentPeer;
       }
       if (!allowAnchorFallback) {
         return undefined;
@@ -6229,6 +6364,9 @@ async function produceReviewCore(input: {
         !pickOpts?.bypassExplicitVerifier &&
         !isExcludedTarget(defaultVerifier, excluded)
       ) {
+        if (defaultMatchesAuthor) {
+          warnNoIndependentVerifier(defaultVerifier.model, authorModels);
+        }
         return defaultVerifier;
       }
       const fallbackLeg = candidateLegs[0];
@@ -6246,10 +6384,29 @@ async function produceReviewCore(input: {
     };
 
     const findingAuthorVoters = (f: Finding): readonly string[] => {
-      if (f.consensus?.agreedModels && f.consensus.agreedModels.length > 0) {
-        return f.consensus.agreedModels;
+      const voters: string[] = [];
+      const seen = new Set<string>();
+      if (f.consensus?.agreedModels) {
+        for (const m of f.consensus.agreedModels) {
+          if (m && !seen.has(m)) {
+            seen.add(m);
+            voters.push(m);
+          }
+        }
       }
-      return f.model ? [normalizeModelId(f.model)] : [];
+      if (f.model) {
+        const norm = normalizeModelId(f.model);
+        if (norm && !seen.has(norm)) {
+          const coveredByQualified = voters.some(
+            (v) => normalizeModelId(splitModelVoterSuffix(v).base) === norm,
+          );
+          if (!coveredByQualified) {
+            seen.add(norm);
+            voters.push(norm);
+          }
+        }
+      }
+      return voters;
     };
 
     // Verification pass: a second opinion that drops false positives and
@@ -6415,6 +6572,43 @@ async function produceReviewCore(input: {
                         ? `majority/${target.harness.name}`
                         : undefined;
 
+                const collectExcludedFallbackModels = (
+                  items: readonly Finding[],
+                  concerns: readonly Concern[],
+                  verifierModel: string | undefined,
+                ): ReadonlySet<string> | undefined => {
+                  const verifierNorm = verifierModel
+                    ? normalizeModelId(verifierModel)
+                    : undefined;
+                  const authors = new Set<string>();
+                  for (const item of items) {
+                    for (const v of findingAuthorVoters(item)) {
+                      const norm = normalizeModelId(
+                        splitModelVoterSuffix(v).base,
+                      );
+                      if (norm && norm !== verifierNorm) {
+                        authors.add(norm);
+                      }
+                    }
+                  }
+                  for (const concern of concerns) {
+                    if (concern.model) {
+                      const norm = normalizeModelId(
+                        splitModelVoterSuffix(concern.model).base,
+                      );
+                      if (norm && norm !== verifierNorm) {
+                        authors.add(norm);
+                      }
+                    }
+                  }
+                  return authors.size > 0 ? authors : undefined;
+                };
+                const primaryExcludedFallbacks = collectExcludedFallbackModels(
+                  batchFindings,
+                  batchConcerns,
+                  target.model,
+                );
+
                 const v = await verifyInline(
                   req,
                   cacheKeyPrefix,
@@ -6435,6 +6629,9 @@ async function produceReviewCore(input: {
                           maxTurns: target.maxTurns,
                           cacheRetention: target.cacheRetention,
                         }
+                      : {}),
+                    ...(primaryExcludedFallbacks
+                      ? { excludedFallbackModels: primaryExcludedFallbacks }
                       : {}),
                     ...(primaryCacheSuffix
                       ? { cacheSuffix: primaryCacheSuffix }
@@ -6728,6 +6925,11 @@ async function produceReviewCore(input: {
                           : fbHasMaj && fbHasMin
                             ? "combined-fallback"
                             : "majority-fallback";
+                      const fbExcludedFallbacks = collectExcludedFallbackModels(
+                        fbFindings,
+                        fbConcerns,
+                        fbTarget.model,
+                      );
                       const fbV = await verifyInline(
                         req,
                         cacheKeyPrefix,
@@ -6744,6 +6946,9 @@ async function produceReviewCore(input: {
                           reasoning: fbTarget.reasoning,
                           maxTurns: fbTarget.maxTurns,
                           cacheRetention: fbTarget.cacheRetention,
+                          ...(fbExcludedFallbacks
+                            ? { excludedFallbackModels: fbExcludedFallbacks }
+                            : {}),
                           cacheSuffix: `${fbPrefix}/${fbTarget.harness.name}/${target.key}`,
                           ...(fbHasMin
                             ? fbMajCount > 0
@@ -8090,6 +8295,9 @@ async function verifyInline(
     readonly model?: string;
     readonly reasoning?: ReasoningEffort;
     readonly maxTurns?: number;
+    readonly verifyMaxTurns?: number;
+    readonly compactionMaxTokens?: number;
+    readonly excludedFallbackModels?: ReadonlySet<string>;
     readonly cacheRetention?: PromptCacheRetention;
     readonly immutableSnapshot?: boolean;
     /** Optional shared read-only scan cache (immutable snapshots only). */
@@ -8138,10 +8346,31 @@ async function verifyInline(
     opts.everystateAvailable ?? (hasCheckout && hasShell && hasEverystate());
   const verifyModel = opts.model ?? req.verifyModel ?? req.model;
   const fallbackVerifyReasoning = opts.reasoning ?? req.reasoning;
-  const verifyMaxTurns = Math.min(
-    opts.maxTurns ?? req.maxTurns ?? DEFAULT_VERIFY_MAX_TURNS,
-    DEFAULT_VERIFY_MAX_TURNS,
-  );
+  const explicitVerifyMaxTurns = opts.verifyMaxTurns ?? req.verifyMaxTurns;
+  const verifyMaxTurns =
+    explicitVerifyMaxTurns !== undefined
+      ? explicitVerifyMaxTurns
+      : Math.min(
+          opts.maxTurns ?? req.maxTurns ?? DEFAULT_VERIFY_MAX_TURNS,
+          DEFAULT_VERIFY_MAX_TURNS,
+        );
+  const verifyCompactionMaxTokens =
+    req.compactionMaxTokensOverride ??
+    opts.compactionMaxTokens ??
+    req.compactionMaxTokens;
+  const verifyWhipConfig =
+    req.whipConfig &&
+    req.whipConfig.fallbackModels &&
+    req.whipConfig.fallbackModels.length > 0 &&
+    opts.excludedFallbackModels &&
+    opts.excludedFallbackModels.size > 0
+      ? {
+          ...req.whipConfig,
+          fallbackModels: req.whipConfig.fallbackModels.filter(
+            (spec) => !opts.excludedFallbackModels?.has(normalizeModelId(spec)),
+          ),
+        }
+      : req.whipConfig;
   const verifyTrace = opts.trace ?? req.trace;
   const totalCount = findings.length + concerns.length;
   const verifyScope = opts.cacheSuffix
@@ -8307,8 +8536,11 @@ async function verifyInline(
                 verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
               workdir: harnessCwd,
               env: verifyHarnessEnv,
-              whipConfig: req.whipConfig,
+              whipConfig: verifyWhipConfig,
               maxTurns: verifyMaxTurns,
+              ...(verifyCompactionMaxTokens !== undefined
+                ? { compactionMaxTokens: verifyCompactionMaxTokens }
+                : {}),
               reasoning: attemptReasoning,
               cacheKey: attemptCacheKey,
               cacheRetention: verifyCacheRetention,
@@ -8370,8 +8602,11 @@ async function verifyInline(
                   agentic: false,
                   workdir: harnessCwd,
                   env: verifyHarnessEnv,
-                  whipConfig: req.whipConfig,
+                  whipConfig: verifyWhipConfig,
                   maxTurns: 1,
+                  ...(verifyCompactionMaxTokens !== undefined
+                    ? { compactionMaxTokens: verifyCompactionMaxTokens }
+                    : {}),
                   reasoning: "low",
                   cacheKey: attemptCacheKey
                     ? `${attemptCacheKey}/repair`

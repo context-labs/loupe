@@ -67,6 +67,7 @@ const ensembleLegObjectSchema = z
     harness: reviewerHarnessSchema.optional(),
     reasoning: z.enum(["low", "medium", "high"]).optional(),
     maxTurns: z.number().int().positive().optional(),
+    compactionMaxTokens: z.number().int().positive().optional(),
     cacheRetention: cacheRetentionSchema.optional(),
   })
   .strict();
@@ -147,6 +148,8 @@ const reviewerSchema = z
     verifyModel: z.string().optional(),
     /** Optional reasoning override for the verification pass. */
     verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+    /** Optional max tool turns override for the verification pass (default 6). */
+    verifyMaxTurns: z.number().int().positive().optional(),
     /** Per-glob extra review instructions. */
     pathInstructions: z
       .array(z.object({ glob: z.string(), instruction: z.string() }))
@@ -157,6 +160,8 @@ const reviewerSchema = z
     skills: z.array(z.string()).optional(),
     /** Cap on the agentic tool loop for this reviewer (default 10). */
     maxTurns: z.number().int().positive().optional(),
+    /** Optional context compaction token threshold for built-in pi sessions (default 64,000). */
+    compactionMaxTokens: z.number().int().positive().optional(),
     /** Max inline comments for this reviewer; extras go to the summary (default 10). */
     maxComments: z.number().int().positive().optional(),
     /** Max unified diff chars to inline in agentic prompts (default 60,000; 0 disables inlining). */
@@ -218,6 +223,7 @@ const whipProviderCompatSchema = z
 const whipModelOverrideSchema = z.object({
   contextWindow: z.number().int().positive().optional(),
   maxTokens: z.number().int().positive().optional(),
+  compactionMaxTokens: z.number().int().positive().optional(),
   compat: whipProviderCompatSchema.optional(),
 });
 
@@ -597,6 +603,7 @@ const configSchema = z
     verifyHarness: reviewerHarnessSchema.optional(),
     verifyModel: z.string().optional(),
     verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+    verifyMaxTurns: z.number().int().positive().optional(),
     ensemble: ensembleSchema.optional(),
     profile: z.enum(["quiet", "chill", "assertive"]).optional(),
     timezone: z.string().optional(),
@@ -605,6 +612,7 @@ const configSchema = z
     /** Optional scope slug isolating summary comments, baselines, check runs, and stale-review dismissal. */
     commentScope: commentScopeSchema.optional(),
     maxTurns: z.number().int().positive().optional(),
+    compactionMaxTokens: z.number().int().positive().optional(),
     maxComments: z.number().int().positive().optional(),
     inlineDiffMaxChars: z.number().int().nonnegative().optional(),
     sharding: shardingSchema.optional(),
@@ -671,12 +679,14 @@ export type LoupeSettings = {
   readonly verifyHarness?: ReviewerHarness;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  readonly verifyMaxTurns?: number;
   readonly ensemble?: readonly EnsembleLegSpec[];
   readonly profile?: Profile;
   readonly timezone?: string;
   readonly dirs?: readonly string[];
   readonly commentScope?: string;
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
@@ -730,12 +740,14 @@ export function loadSettings(
     verifyHarness: c.verifyHarness,
     verifyModel: c.verifyModel,
     verifyReasoning: c.verifyReasoning,
+    verifyMaxTurns: c.verifyMaxTurns,
     ensemble: c.ensemble,
     profile: c.profile,
     timezone: c.timezone,
     dirs: asDirs(c.dir),
     commentScope: c.commentScope,
     maxTurns: c.maxTurns,
+    compactionMaxTokens: c.compactionMaxTokens,
     maxComments: c.maxComments,
     inlineDiffMaxChars: c.inlineDiffMaxChars,
     sharding: c.sharding,
@@ -781,10 +793,12 @@ export type Reviewer = {
   readonly verifyHarness?: ReviewerHarness;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  readonly verifyMaxTurns?: number;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   readonly ensemble?: readonly EnsembleLegSpec[];
   readonly skills?: readonly string[];
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
@@ -915,11 +929,13 @@ export function loadReviewers(
       verifyHarness: r.verifyHarness,
       verifyModel: r.verifyModel,
       verifyReasoning: r.verifyReasoning,
+      verifyMaxTurns: r.verifyMaxTurns,
       pathInstructions: r.pathInstructions,
       ensemble: r.ensemble,
       // Top-level skills apply to every reviewer, plus any reviewer-specific ones.
       skills: [...new Set([...topSkills, ...(r.skills ?? [])])],
       maxTurns: r.maxTurns,
+      compactionMaxTokens: r.compactionMaxTokens,
       maxComments: r.maxComments,
       inlineDiffMaxChars: r.inlineDiffMaxChars,
       sharding: r.sharding,

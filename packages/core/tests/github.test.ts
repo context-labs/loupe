@@ -10760,4 +10760,118 @@ describe("degraded reviews do not advance incremental baseline", () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("logs sanitized structured resolveReviewThread diagnostics (operation, graphqlErrorTypes, httpStatus, latch state) on forbidden and transient errors", async () => {
+    const warnLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      child: vi.fn(),
+    };
+    warnLogger.child.mockReturnValue(warnLogger);
+
+    // 1. Forbidden GraphQL error with embedded token string in error message.
+    const threadRootBody =
+      "#### 🔴 Potential crash\n<sub>**Blocker** · `code`</sub>\n\nBody\n\n<!-- loupe:code sha=1111111111111111111111111111111111111111 -->";
+    const forbiddenApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-forb-1",
+            path: "gone1.ts",
+            viewerCanResolve: true,
+            root: { id: 601, body: threadRootBody, login: bot.login },
+          },
+          {
+            id: "t-forb-2",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 602, body: threadRootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const baseForb = forbiddenApi.graphql.getMockImplementation();
+    forbiddenApi.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(
+          new Error(
+            "Resource not accessible by integration with Bearer ghp_1234567890abcdef1234567890",
+          ),
+          {
+            status: 403,
+            errors: [{ type: "FORBIDDEN", message: "forbidden" }],
+          },
+        );
+      }
+      return baseForb!(query, vars);
+    });
+    await cleanupStrandedThreads(
+      forbiddenApi as never,
+      ref,
+      new Set(),
+      warnLogger as never,
+      { reviewerName: "code" },
+    );
+
+    const cannotResolveCalls = warnLogger.warn.mock.calls.filter(([msg]) =>
+      String(msg).includes("Cannot resolve prior loupe review threads"),
+    );
+    expect(cannotResolveCalls).toHaveLength(1);
+    const meta = cannotResolveCalls[0]?.[1] as Record<string, unknown>;
+    expect(meta.operation).toBe("resolveReviewThread");
+    expect(meta.thread).toBe("t-forb-1");
+    expect(meta.httpStatus).toBe(403);
+    expect(meta.graphqlErrorTypes).toEqual(["FORBIDDEN"]);
+    expect(meta.viewerCanResolve).toBe(true);
+    expect(meta.forbiddenLatched).toBe(false);
+    expect(meta.skippedByLatch).toBe(false);
+    expect(String(meta.error)).not.toContain("ghp_1234567890abcdef1234567890");
+    expect(String(meta.error)).toContain("[REDACTED]");
+
+    // 2. Non-forbidden transient 502 error logs structured diagnostics without latching forbidden.
+    warnLogger.warn.mockClear();
+    const transientApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-502",
+            path: "gone3.ts",
+            viewerCanResolve: true,
+            root: { id: 603, body: threadRootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const baseTransient = transientApi.graphql.getMockImplementation();
+    transientApi.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(new Error("Bad Gateway"), {
+          status: 502,
+          errors: [{ type: "SERVICE_UNAVAILABLE", message: "upstream 502" }],
+        });
+      }
+      return baseTransient!(query, vars);
+    });
+    await cleanupStrandedThreads(
+      transientApi as never,
+      ref,
+      new Set(),
+      warnLogger as never,
+      { reviewerName: "code" },
+    );
+
+    const transientCalls = warnLogger.warn.mock.calls.filter(([msg]) =>
+      String(msg).includes("Could not resolve a prior loupe thread"),
+    );
+    expect(transientCalls).toHaveLength(1);
+    const tMeta = transientCalls[0]?.[1] as Record<string, unknown>;
+    expect(tMeta.operation).toBe("resolveReviewThread");
+    expect(tMeta.thread).toBe("t-502");
+    expect(tMeta.httpStatus).toBe(502);
+    expect(tMeta.graphqlErrorTypes).toEqual(["SERVICE_UNAVAILABLE"]);
+    expect(tMeta.forbiddenLatched).toBe(false);
+    expect(tMeta.skippedByLatch).toBe(false);
+  });
 });

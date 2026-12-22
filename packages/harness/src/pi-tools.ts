@@ -3924,6 +3924,18 @@ export type CreatePiToolsOptions = {
    * so files can be fetched fresh.
    */
   readonly readCacheEpoch?: () => number;
+  /**
+   * Optional getter returning toolCallIds whose toolResult messages have been
+   * folded by compaction. Cached read ranges backed by those ids are dropped
+   * without invalidating unrelated cached ranges.
+   */
+  readonly foldedToolCallIds?: () => ReadonlySet<string>;
+  /**
+   * Optional queue drainer returning newly folded toolCallIds since the last
+   * check. Draining per fold event preserves newer reads if a provider reuses
+   * an earlier toolCallId on a later turn.
+   */
+  readonly drainFoldedToolCallIds?: () => readonly string[];
   /** Optional mutable counters incremented during tool execution for session telemetry. */
   readonly metrics?: PiToolMetrics;
   /**
@@ -3939,12 +3951,18 @@ type ReadRange = {
   readonly clipped: boolean;
   /** UTF-8 byte count returned when `clipped` is true (line exceeded `maxBytes`). */
   readonly clippedBytes?: number;
+  /** Tool call id that delivered this range into the conversation context. */
+  readonly toolCallId?: string;
 };
 
 type FileReadCacheEntry = {
   readonly fileHash: string;
   readonly displayPath: string;
   readonly totalLines: number;
+  /**
+   * Individual read ranges retaining their originating `toolCallId` so context
+   * compaction can evict only ranges whose tool results were actually folded.
+   */
   readonly ranges: ReadRange[];
 };
 
@@ -4088,62 +4106,66 @@ function findCoveringReadRange(
   return undefined;
 }
 
-function insertMergedReadRange(
-  ranges: readonly ReadRange[],
-  next: ReadRange,
-): ReadRange[] {
+function mergeActiveReadRanges(ranges: readonly ReadRange[]): ReadRange[] {
   const unclipped: ReadRange[] = [];
   const clipped: ReadRange[] = [];
   for (const r of ranges) {
-    if (r.clipped) clipped.push(r);
-    else unclipped.push(r);
-  }
-  if (next.clipped) {
-    const existingIdx = clipped.findIndex(
-      (r) => r.start === next.start && r.end === next.end,
-    );
-    if (existingIdx === -1) {
-      clipped.push(next);
-    } else {
-      const existing = clipped[existingIdx];
-      if (existing && (next.clippedBytes ?? 0) > (existing.clippedBytes ?? 0)) {
-        clipped[existingIdx] = next;
-      }
-    }
-  } else {
-    unclipped.push(next);
-    unclipped.sort((a, b) => a.start - b.start || a.end - b.end);
-    const merged: ReadRange[] = [];
-    for (const r of unclipped) {
-      const prev = merged[merged.length - 1];
-      if (prev && r.start <= prev.end + 1) {
-        merged[merged.length - 1] = {
-          start: prev.start,
-          end: Math.max(prev.end, r.end),
-          clipped: false,
-        };
+    if (r.clipped) {
+      const existingIdx = clipped.findIndex(
+        (c) => c.start === r.start && c.end === r.end,
+      );
+      if (existingIdx === -1) {
+        clipped.push(r);
       } else {
-        merged.push(r);
+        const existing = clipped[existingIdx];
+        if (existing && (r.clippedBytes ?? 0) > (existing.clippedBytes ?? 0)) {
+          clipped[existingIdx] = r;
+        }
       }
+    } else {
+      unclipped.push(r);
     }
-    unclipped.length = 0;
-    unclipped.push(...merged);
   }
+  unclipped.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: ReadRange[] = [];
+  for (const r of unclipped) {
+    const prev = merged[merged.length - 1];
+    if (prev && r.start <= prev.end + 1) {
+      merged[merged.length - 1] = {
+        start: prev.start,
+        end: Math.max(prev.end, r.end),
+        clipped: false,
+      };
+    } else {
+      merged.push(r);
+    }
+  }
+  return [...merged, ...clipped];
+}
 
-  const combined = [...unclipped, ...clipped];
-  while (combined.length > MAX_CACHED_RANGES_PER_FILE) {
+function recordProvenanceReadRange(
+  ranges: readonly ReadRange[],
+  next: ReadRange,
+): ReadRange[] {
+  const nextList = ranges.filter((r) => {
+    if (r.toolCallId !== next.toolCallId) return true;
+    if (r.clipped !== next.clipped) return true;
+    if (r.clipped) {
+      return (
+        r.start !== next.start ||
+        r.end !== next.end ||
+        (r.clippedBytes ?? 0) > (next.clippedBytes ?? 0)
+      );
+    }
+    return !(next.start <= r.start && r.end <= next.end);
+  });
+  nextList.push(next);
+  while (nextList.length > MAX_CACHED_RANGES_PER_FILE) {
     let evictIdx = -1;
     let smallestSpan = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < combined.length; i++) {
-      const r = combined[i];
-      if (!r) continue;
-      if (
-        r.start === next.start &&
-        r.end === next.end &&
-        r.clipped === next.clipped
-      ) {
-        continue;
-      }
+    for (let i = 0; i < nextList.length; i++) {
+      const r = nextList[i];
+      if (!r || r === next) continue;
       const span = r.end - r.start;
       if (span < smallestSpan) {
         smallestSpan = span;
@@ -4151,9 +4173,9 @@ function insertMergedReadRange(
       }
     }
     if (evictIdx === -1) break;
-    combined.splice(evictIdx, 1);
+    nextList.splice(evictIdx, 1);
   }
-  return combined;
+  return nextList;
 }
 
 const MIN_BATCH_TRUNCATION_NOTE_BYTES = 128;
@@ -4421,15 +4443,41 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   const metrics = opts.metrics;
 
   // Session-local read dedup cache shared by read_file and read_files,
-  // keyed by canonical file path with merged line ranges and full-file SHA-256.
+  // keyed by canonical file path with per-toolCallId range provenance and full-file SHA-256.
   const readCache = new Map<string, FileReadCacheEntry>();
   let lastReadCacheEpoch = opts.readCacheEpoch?.();
+  const pruneFoldedIds = (foldedIds: ReadonlySet<string>): void => {
+    if (foldedIds.size === 0) return;
+    for (const [key, entry] of readCache.entries()) {
+      const retained = entry.ranges.filter(
+        (r) => r.toolCallId === undefined || !foldedIds.has(r.toolCallId),
+      );
+      if (retained.length === 0) {
+        readCache.delete(key);
+      } else if (retained.length !== entry.ranges.length) {
+        readCache.set(key, { ...entry, ranges: retained });
+      }
+    }
+  };
   const syncReadCacheEpoch = (): void => {
-    if (!opts.readCacheEpoch) return;
-    const epoch = opts.readCacheEpoch();
-    if (epoch !== lastReadCacheEpoch) {
-      readCache.clear();
-      lastReadCacheEpoch = epoch;
+    if (opts.readCacheEpoch) {
+      const epoch = opts.readCacheEpoch();
+      if (epoch !== lastReadCacheEpoch) {
+        readCache.clear();
+        lastReadCacheEpoch = epoch;
+      }
+    }
+    if (opts.drainFoldedToolCallIds) {
+      const drained = opts.drainFoldedToolCallIds();
+      if (drained.length > 0) {
+        pruneFoldedIds(new Set(drained));
+      }
+    }
+    if (opts.foldedToolCallIds) {
+      const folded = opts.foldedToolCallIds();
+      if (folded.size > 0) {
+        pruneFoldedIds(folded);
+      }
     }
   };
   const invalidateReadCache = (resolved: string): void => {
@@ -4842,6 +4890,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     startLine: number | undefined,
     endLine: number | undefined,
     maxBytes: number = MAX_READ_BYTES,
+    toolCallId?: string,
   ): ReadSliceResult => {
     const fail = (text: string): ReadSliceResult => ({
       text: redactSecrets(text, secrets),
@@ -4975,7 +5024,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         cached.totalLines === totalLines
       ) {
         const covering = findCoveringReadRange(
-          cached.ranges,
+          mergeActiveReadRanges(cached.ranges),
           start,
           lastLine,
           lineClipped,
@@ -5011,6 +5060,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         end: lastLine,
         clipped: lineClipped,
         ...(clippedBytes !== undefined ? { clippedBytes } : {}),
+        ...(toolCallId ? { toolCallId } : {}),
       };
       const commitCache = (): void => {
         const current = readCache.get(resolved);
@@ -5024,7 +5074,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           fileHash,
           displayPath,
           totalLines,
-          ranges: insertMergedReadRange(existingRanges, nextRange),
+          ranges: recordProvenanceReadRange(existingRanges, nextRange),
         });
       };
 
@@ -5048,12 +5098,14 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       "Read a line-numbered slice of a file inside the repository workdir or an explicitly allowed read-only diff file.",
     parameters: readFileSchema,
     executionMode: "parallel",
-    execute: async (_id, params) => {
+    execute: async (toolCallId, params) => {
       if (metrics) metrics.readFileCalls += 1;
       const res = readSingleFileSlice(
         params.path,
         params.startLine,
         params.endLine,
+        MAX_READ_BYTES,
+        toolCallId,
       );
       res.commitCache?.();
       if (metrics && !res.isError) {
@@ -5070,7 +5122,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
     description: `Read line-numbered slices of up to ${MAX_READ_FILES_BATCH} files in one call (same rules and per-file caps as read_file; total output capped at ${MAX_READ_FILES_BATCH_BYTES / 1024} KiB, so later slices are clipped). Request targeted startLine/endLine ranges instead of whole files. Prefer this over many sequential read_file calls.`,
     parameters: readFilesSchema,
     executionMode: "parallel",
-    execute: async (_id, params) => {
+    execute: async (toolCallId, params) => {
       const files = params.files ?? [];
       if (files.length === 0) {
         return textResult(
@@ -5128,6 +5180,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           entry.startLine,
           entry.endLine,
           sliceCapBytes,
+          toolCallId,
         );
         const part = res.isError
           ? `Error reading ${entry.path}: ${res.text}`

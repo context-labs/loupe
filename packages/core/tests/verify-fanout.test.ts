@@ -455,7 +455,8 @@ describe("verify fanout optimizations", () => {
           "anthropic/claude-opus-4-6",
           "google/gemini-2.5-pro",
         ],
-        verifyModel: "google/gemini-2.5-pro",
+        // Independent verifier outside the ensemble so every item can share 1 call.
+        verifyModel: "deepseek/deepseek-r1",
       }),
     );
 
@@ -707,7 +708,8 @@ describe("verify fanout optimizations", () => {
           "anthropic/claude-opus-4-6",
           "google/gemini-2.5-pro",
         ],
-        verifyModel: "google/gemini-2.5-pro",
+        // Independent verifier outside the ensemble so all items route to the same verifier.
+        verifyModel: "deepseek/deepseek-r1",
       }),
     );
 
@@ -892,7 +894,8 @@ describe("verify fanout optimizations", () => {
           "anthropic/claude-opus-4-6",
           "google/gemini-2.5-pro",
         ],
-        verifyModel: "google/gemini-2.5-pro",
+        // Independent verifier outside the ensemble so every item can share 1 call.
+        verifyModel: "deepseek/deepseek-r1",
       }),
     );
 
@@ -903,5 +906,465 @@ describe("verify fanout optimizations", () => {
     expect(produced.inline).toHaveLength(2);
     expect(produced.inline[1]?.severity).toBe("blocker");
     expect(produced.diagnostics.minorityDeduped).toBe(1);
+  });
+
+  it("enforces author exclusion even when explicit verifyModel matches an ensemble leg or failover target", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: {
+      model: string | undefined;
+      fallbackModels?: readonly string[];
+      userPrompt: string;
+    }[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push({
+            model: ctx.model,
+            fallbackModels: ctx.whipConfig?.fallbackModels,
+            userPrompt: ctx.userPrompt,
+          });
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        if (ctx.model === "litellm:gemini-4-neon") {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "blocker",
+              title: "Neon solo blocker",
+              body: "x.trim() throws when x is null.",
+            },
+          ]);
+        }
+        // Second ensemble leg reports a different file; simulates producer failover
+        // onto litellm:gemini-4-neon on one leg if needed.
+        return reviewJson([
+          {
+            path: "svc/b.ts",
+            line: 2,
+            severity: "warning",
+            title: "Peer solo warning",
+            body: "items[0] is undefined on empty array.",
+          },
+        ]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: ["litellm:gemini-4-neon", "openai/gpt-5.4"],
+        verifyModel: "litellm:gemini-4-neon",
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["openai/gpt-5.4"],
+          fallbackModels: [
+            "litellm:gemini-4-neon",
+            "anthropic/claude-opus-4-6",
+          ],
+        },
+      }),
+    );
+
+    expect(produced.diagnostics.verify).toBe("passed");
+    expect(verifyCalls).toHaveLength(2);
+    const neonFindingVerify = verifyCalls.find((c) =>
+      c.userPrompt.includes("Neon solo blocker"),
+    );
+    const peerFindingVerify = verifyCalls.find((c) =>
+      c.userPrompt.includes("Peer solo warning"),
+    );
+    // Neon MUST NOT verify its own solo blocker; routed to independent peer openai/gpt-5.4.
+    expect(neonFindingVerify?.model).toBe("openai/gpt-5.4");
+    // Verifier fallbackModels must strip the batch author model (litellm:gemini-4-neon).
+    expect(neonFindingVerify?.fallbackModels).toEqual([
+      "anthropic/claude-opus-4-6",
+    ]);
+    // Peer solo warning is not authored by Neon, so explicit verifyModel (Neon) verifies it.
+    expect(peerFindingVerify?.model).toBe("litellm:gemini-4-neon");
+    expect(peerFindingVerify?.fallbackModels).toEqual([
+      "litellm:gemini-4-neon",
+      "anthropic/claude-opus-4-6",
+    ]);
+  });
+
+  it("excludes author after producer failover onto explicit verifyModel and warns when no independent model exists", async () => {
+    const octokit = makeOctokit();
+    const verifyModels: (string | undefined)[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyModels.push(ctx.model);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        // Single-model producer requested openai/gpt-5.4, but failed over to
+        // litellm:gemini-4-neon (which equals explicit verifyModel).
+        ctx.onResolvedModel?.("litellm:gemini-4-neon");
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Failover finding",
+            body: "x.trim() throws on missing argument.",
+          },
+        ]);
+      },
+    };
+
+    // With an independent fallback model available, routes away from self-verification.
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        model: "openai/gpt-5.4",
+        verifyModel: "litellm:gemini-4-neon",
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["openai/gpt-5.4"],
+          fallbackModels: [
+            "litellm:gemini-4-neon",
+            "anthropic/claude-sonnet-4-6",
+          ],
+        },
+      }),
+    );
+    expect(verifyModels).toEqual(["anthropic/claude-sonnet-4-6"]);
+
+    // When literally no independent model exists, falls back with a warning.
+    verifyModels.length = 0;
+    const warnSpy = vi.fn();
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: warnSpy,
+      error: vi.fn(),
+      child: vi.fn(),
+    } as unknown as Logger;
+    (logger.child as ReturnType<typeof vi.fn>).mockReturnValue(logger);
+
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        model: "litellm:gemini-4-neon",
+        verifyModel: "litellm:gemini-4-neon",
+        logger,
+      }),
+    );
+    expect(verifyModels).toEqual(["litellm:gemini-4-neon"]);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "No independent verifier model available; falling back to author model",
+      expect.objectContaining({ verifierModel: "litellm:gemini-4-neon" }),
+    );
+  });
+
+  it("honors explicit verifyMaxTurns instead of clamping to 6 while clamping when unset", async () => {
+    const octokit = makeOctokit();
+    const observedMaxTurns: (number | undefined)[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          observedMaxTurns.push(ctx.maxTurns);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        return reviewJson([
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Nullable input",
+            body: "x.trim() throws on null input.",
+          },
+        ]);
+      },
+    };
+
+    // Unset verifyMaxTurns with maxTurns: 14 clamps verifier to 6.
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        maxTurns: 14,
+      }),
+    );
+    // Explicit verifyMaxTurns: 10 is honored directly without clamping to 6.
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        maxTurns: 14,
+        verifyMaxTurns: 10,
+      }),
+    );
+    expect(observedMaxTurns).toEqual([6, 10]);
+  });
+
+  it("preserves per-shard resolved fallback model provenance on findings and agreedModels", async () => {
+    const octokit = makeOctokit();
+    const verifyCalls: { model: string | undefined; userPrompt: string }[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyCalls.push({ model: ctx.model, userPrompt: ctx.userPrompt });
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          // Shard covering svc/b.ts falls back to fallback/model-x; shard covering svc/a.ts stays on gpt-5.4.
+          if (
+            ctx.userPrompt.includes("svc/b.ts") &&
+            !ctx.userPrompt.includes("Review shard 1/")
+          ) {
+            ctx.onResolvedModel?.("fallback/model-x");
+            return reviewJson([
+              {
+                path: "svc/b.ts",
+                line: 2,
+                severity: "warning",
+                title: "Shard fallback bug",
+                body: "items[0] returns undefined when array is empty.",
+              },
+            ]);
+          }
+          if (
+            ctx.userPrompt.includes("svc/a.ts") &&
+            ctx.userPrompt.includes("Review shard 1/")
+          ) {
+            ctx.onResolvedModel?.("openai/gpt-5.4");
+            return reviewJson([
+              {
+                path: "svc/a.ts",
+                line: 2,
+                severity: "warning",
+                title: "Shard primary bug",
+                body: "x.trim() throws when x is undefined.",
+              },
+            ]);
+          }
+          return reviewJson([]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        verifyModel: "fallback/model-x",
+        sharding: {
+          maxFiles: 1,
+          maxDiffChars: 10,
+          maxShards: 3,
+          concurrency: 2,
+        },
+      }),
+    );
+
+    const shardFallbackFinding = produced.inline.find(
+      (f) => f.title === "Shard fallback bug",
+    );
+    expect(shardFallbackFinding?.model).toBe("fallback/model-x");
+    expect(shardFallbackFinding?.consensus?.agreedModels).toEqual([
+      "fallback/model-x",
+    ]);
+    // Because shard fallback finding originated from fallback/model-x (same as verifyModel),
+    // author exclusion routes its verification to an independent peer!
+    const fallbackVerify = verifyCalls.find((c) =>
+      c.userPrompt.includes("Shard fallback bug"),
+    );
+    expect(fallbackVerify?.model).not.toBe("fallback/model-x");
+  });
+
+  it("enforces compactionMaxTokensOverride over ensemble leg compactionMaxTokens", async () => {
+    const octokit = makeOctokit();
+    const observedByModel = new Map<string, number | undefined>();
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.model) observedByModel.set(ctx.model, ctx.compactionMaxTokens);
+        return reviewJson([]);
+      },
+    };
+
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        verify: false,
+        compactionMaxTokens: 80_000,
+        compactionMaxTokensOverride: 25_000,
+        ensembleModels: [
+          { model: "openai/gpt-5.4", compactionMaxTokens: 120_000 },
+          { model: "anthropic/claude-opus-4-6" },
+        ],
+      }),
+    );
+    expect(observedByModel.get("openai/gpt-5.4")).toBe(25_000);
+    expect(observedByModel.get("anthropic/claude-opus-4-6")).toBe(25_000);
+
+    observedByModel.clear();
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        verify: false,
+        compactionMaxTokens: 80_000,
+        ensembleModels: [
+          { model: "openai/gpt-5.4", compactionMaxTokens: 120_000 },
+          { model: "anthropic/claude-opus-4-6" },
+        ],
+      }),
+    );
+    expect(observedByModel.get("openai/gpt-5.4")).toBe(120_000);
+    expect(observedByModel.get("anthropic/claude-opus-4-6")).toBe(80_000);
+  });
+
+  it("prefers an independent fallback model over a same-model different-reasoning peer leg for verification", async () => {
+    const octokit = makeOctokit();
+    const verifyModels: (string | undefined)[] = [];
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyModels.push(ctx.model);
+          return confirmAllInPrompt(ctx.userPrompt);
+        }
+        if (ctx.reasoning === "high") {
+          return reviewJson([
+            {
+              path: "svc/a.ts",
+              line: 2,
+              severity: "warning",
+              title: "Solo high-reasoning bug",
+              body: "x.trim() throws when x is undefined.",
+            },
+          ]);
+        }
+        return reviewJson([]);
+      },
+    };
+
+    await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          { model: "openai/gpt-5.4", reasoning: "high" },
+          { model: "openai/gpt-5.4", reasoning: "low" },
+        ],
+        verifyModel: "openai/gpt-5.4",
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["openai/gpt-5.4"],
+          fallbackModels: ["anthropic/claude-opus-4-6"],
+        },
+      }),
+    );
+
+    expect(verifyModels).toEqual(["anthropic/claude-opus-4-6"]);
+  });
+
+  it("excludes concern author models from verifier fallbackModels on both primary and fallback verify calls", async () => {
+    const octokit = makeOctokit();
+    const seenVerifyFallbacks: {
+      model: string | undefined;
+      fallbacks: readonly string[] | undefined;
+    }[] = [];
+    let verifyAttempt = 0;
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          verifyAttempt += 1;
+          seenVerifyFallbacks.push({
+            model: ctx.model,
+            fallbacks: ctx.whipConfig?.fallbackModels,
+          });
+          // Fail the first verifier target (including its retry) so panel fallback runs.
+          if (ctx.model === "anthropic/claude-opus-4-6") {
+            throw new Error("transient verifier outage");
+          }
+          return JSON.stringify({
+            verdicts: [],
+            concernVerdicts: [{ id: 1, real: true, reason: "confirmed" }],
+          });
+        }
+        if (ctx.model === "openai/gpt-5.4") {
+          return JSON.stringify({
+            summary: "found concern",
+            findings: [],
+            concerns: [
+              {
+                title: "Missing migration rollback",
+                detail: "Schema change drops column without rollback path.",
+                severity: "warning",
+              },
+            ],
+            highlights: [],
+          });
+        }
+        return reviewJson([]);
+      },
+    };
+
+    const produced = await produceReview(
+      makeRequest(octokit, harness, makeCheckout(), {
+        ensembleModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-4-neon",
+        ],
+        verifyModel: "anthropic/claude-opus-4-6",
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["openai/gpt-5.4"],
+          fallbackModels: ["openai/gpt-5.4", "xai/grok-4"],
+        },
+      }),
+    );
+
+    expect(verifyAttempt).toBeGreaterThanOrEqual(2);
+    // Primary verifier (claude-opus-4-6) and panel fallback verifier (gemini-4-neon)
+    // must both exclude concern author openai/gpt-5.4 from fallbackModels.
+    const primarySeen = seenVerifyFallbacks.find(
+      (c) => c.model === "anthropic/claude-opus-4-6",
+    );
+    const panelFallbackSeen = seenVerifyFallbacks.find(
+      (c) => c.model === "google/gemini-4-neon",
+    );
+    expect(primarySeen?.fallbacks).toEqual(["xai/grok-4"]);
+    expect(panelFallbackSeen?.fallbacks).toEqual(["xai/grok-4"]);
+    expect(produced.review.concerns).toHaveLength(1);
   });
 });

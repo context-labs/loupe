@@ -90,10 +90,11 @@ export type WhipProviderCompat = {
   readonly supportsLongCacheRetention?: boolean;
 };
 
-/** Optional per-model context window, output token, and compat overrides for custom or newly released models. */
+/** Optional per-model context window, output token, compaction, and compat overrides for custom or newly released models. */
 export type WhipModelOverride = {
   readonly contextWindow?: number;
   readonly maxTokens?: number;
+  readonly compactionMaxTokens?: number;
   readonly compat?: WhipProviderCompat;
 };
 
@@ -378,6 +379,8 @@ export type HarnessContext = {
   readonly whipConfig?: WhipConfig;
   /** Cap on the agentic tool loop; harness default (10) when unset. */
   readonly maxTurns?: number;
+  /** Optional discretionary context compaction trigger ceiling in tokens (harness default 64000). */
+  readonly compactionMaxTokens?: number;
   /**
    * Native reasoning effort. Unset leaves the harness's own default in place
    * (whip picks a model-aware default; claude/codex use their config).

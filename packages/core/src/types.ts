@@ -85,6 +85,7 @@ export type EnsembleLegConfig = {
   readonly harness?: HarnessName;
   readonly reasoning?: ReasoningEffort;
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly cacheRetention?: PromptCacheRetention;
 };
 
@@ -96,6 +97,7 @@ export type EnsembleLeg = {
   readonly harnessEnv?: Record<string, string>;
   readonly reasoning?: ReasoningEffort;
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly cacheRetention?: PromptCacheRetention;
 };
 
@@ -106,6 +108,8 @@ export type FindingConsensus = {
   readonly panelModels: readonly string[];
   readonly agreement: number;
   readonly verifiedMinority?: boolean;
+  /** Originating panel leg voter IDs for summary attribution when shard fallbacks diverge from leg models. */
+  readonly agreedLegs?: readonly string[];
 };
 
 export type Severity = "blocker" | "warning" | "nit";

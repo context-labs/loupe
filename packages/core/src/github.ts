@@ -3859,6 +3859,92 @@ export function isResolveForbiddenError(err: unknown): boolean {
   );
 }
 
+const RESOLVE_ERROR_SECRET_RE =
+  /\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|Bearer\s+\S+|token\s+\S+)\b/gi;
+
+function sanitizeResolveDiagnosticText(raw: string): string {
+  const cleaned = raw
+    .replace(RESOLVE_ERROR_SECRET_RE, "[REDACTED]")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return cleaned.length > 300 ? `${cleaned.slice(0, 297)}...` : cleaned;
+}
+
+function buildResolveThreadErrorMeta(
+  threadId: string,
+  opts: {
+    readonly err?: unknown;
+    readonly path?: string;
+    readonly viewerCanResolve: boolean;
+    readonly forbiddenLatched: boolean;
+    readonly skippedByLatch?: boolean;
+  },
+): Record<string, unknown> {
+  const meta: Record<string, unknown> = {
+    operation: "resolveReviewThread",
+    thread: threadId,
+    viewerCanResolve: opts.viewerCanResolve,
+    forbiddenLatched: opts.forbiddenLatched,
+    skippedByLatch: Boolean(opts.skippedByLatch),
+    ...(opts.path ? { path: opts.path } : {}),
+  };
+  const err = opts.err;
+  if (err === undefined) {
+    return meta;
+  }
+  const rec =
+    typeof err === "object" && err !== null
+      ? (err as {
+          status?: unknown;
+          response?: { status?: unknown };
+          errors?: ReadonlyArray<{ type?: unknown }>;
+        })
+      : undefined;
+  const rawStatus = rec?.status ?? rec?.response?.status;
+  if (
+    typeof rawStatus === "number" &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 100 &&
+    rawStatus <= 599
+  ) {
+    meta["httpStatus"] = rawStatus;
+  }
+  if (Array.isArray(rec?.errors)) {
+    const errorTypes: string[] = [];
+    for (const item of rec.errors) {
+      if (typeof item?.type !== "string") continue;
+      const sanitizedType = item.type
+        .trim()
+        .replace(/[^A-Za-z0-9_.-]/g, "")
+        .toUpperCase()
+        .slice(0, 64);
+      if (sanitizedType && !errorTypes.includes(sanitizedType)) {
+        errorTypes.push(sanitizedType);
+      }
+    }
+    if (errorTypes.length > 0) {
+      meta["graphqlErrorTypes"] = errorTypes;
+    }
+  }
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : (() => {
+            try {
+              return JSON.stringify(err) ?? "unknown error";
+            } catch {
+              return "unserializable error";
+            }
+          })();
+  if (rawMessage) {
+    meta["error"] = sanitizeResolveDiagnosticText(rawMessage);
+  }
+  return meta;
+}
+
 function isBlockingPriorThread(t: PriorThreadSnapshot): boolean {
   return t.severity !== "warning" && t.severity !== "nit";
 }
@@ -4048,20 +4134,25 @@ async function cleanupPriorComments(
     }
   }
   let warnedCannotResolve = false;
+  let resolveForbiddenWhenViewerFalse = false;
   const warnCannotResolveOnce = (
     threadId: string,
+    viewerCanResolve: boolean,
     path?: string,
-    error?: string,
+    err?: unknown,
+    skippedByLatch?: boolean,
   ): void => {
     if (warnedCannotResolve) return;
     warnedCannotResolve = true;
     logger.warn(
       'Cannot resolve prior loupe review threads; leaving them open. Grant `pull-requests: write` and `contents: write`, or set `priorComments: "delete"` to enable cleanup.',
-      {
-        thread: threadId,
-        ...(path ? { path } : {}),
-        ...(error ? { error } : {}),
-      },
+      buildResolveThreadErrorMeta(threadId, {
+        err,
+        path,
+        viewerCanResolve,
+        forbiddenLatched: resolveForbiddenWhenViewerFalse,
+        skippedByLatch,
+      }),
     );
   };
   let activeRequestChangesPromise: Promise<boolean> | undefined;
@@ -4071,13 +4162,13 @@ async function cleanupPriorComments(
       ref,
       logger,
     ));
-  let resolveForbiddenWhenViewerFalse = false;
   let strandedFallbackCount = 0;
   let firstStrandedFallbackThreadId: string | undefined;
   for (const snap of snapshot.threads) {
     const viewerFalse = !snap.viewerCanResolve;
     let forbiddenThisThread = viewerFalse && resolveForbiddenWhenViewerFalse;
-    let forbiddenMsg: string | undefined;
+    const skippedByLatch = forbiddenThisThread;
+    let forbiddenErr: unknown;
     let postedSupersede = false;
     let resolved = false;
     if (!forbiddenThisThread) {
@@ -4102,18 +4193,22 @@ async function cleanupPriorComments(
         resolved = true;
         continue;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
         if (isResolveForbiddenError(err)) {
           if (viewerFalse) {
             resolveForbiddenWhenViewerFalse = true;
           }
           forbiddenThisThread = true;
-          forbiddenMsg = msg;
+          forbiddenErr = err;
         } else {
-          logger.warn("Could not resolve a prior loupe thread", {
-            thread: snap.threadId,
-            error: msg,
-          });
+          logger.warn(
+            "Could not resolve a prior loupe thread",
+            buildResolveThreadErrorMeta(snap.threadId, {
+              err,
+              path: snap.path,
+              viewerCanResolve: snap.viewerCanResolve,
+              forbiddenLatched: resolveForbiddenWhenViewerFalse,
+            }),
+          );
           continue;
         }
       }
@@ -4140,10 +4235,22 @@ async function cleanupPriorComments(
           firstStrandedFallbackThreadId ??= snap.threadId;
         }
         if (snap.viewerCanResolve) {
-          warnCannotResolveOnce(snap.threadId, snap.path, forbiddenMsg);
+          warnCannotResolveOnce(
+            snap.threadId,
+            snap.viewerCanResolve,
+            snap.path,
+            forbiddenErr,
+            skippedByLatch,
+          );
         }
       } else {
-        warnCannotResolveOnce(snap.threadId, snap.path, forbiddenMsg);
+        warnCannotResolveOnce(
+          snap.threadId,
+          snap.viewerCanResolve,
+          snap.path,
+          forbiddenErr,
+          skippedByLatch,
+        );
       }
     }
   }
@@ -10779,24 +10886,23 @@ export async function postReview(
       reconciliation.toResolveStranded.map((t) => t.threadId),
     );
     let warnedCannotResolve = false;
-    const warnCannotResolveOnce = (threadId: string, err?: unknown): void => {
+    let resolveForbiddenWhenViewerFalse = false;
+    const warnCannotResolveOnce = (
+      threadId: string,
+      viewerCanResolve: boolean,
+      err?: unknown,
+      skippedByLatch?: boolean,
+    ): void => {
       if (warnedCannotResolve) return;
       warnedCannotResolve = true;
       logger.warn(
         'Cannot resolve a prior loupe thread; leaving it open. Grant `pull-requests: write` and `contents: write` to allow resolving review threads, or set `priorComments: "delete"`.',
-        {
-          thread: threadId,
-          ...(err !== undefined
-            ? {
-                error:
-                  err instanceof Error
-                    ? err.message
-                    : typeof err === "string"
-                      ? err
-                      : JSON.stringify(err),
-              }
-            : {}),
-        },
+        buildResolveThreadErrorMeta(threadId, {
+          err,
+          viewerCanResolve,
+          forbiddenLatched: resolveForbiddenWhenViewerFalse,
+          skippedByLatch,
+        }),
       );
     };
     const postReopenSupersede = (
@@ -10818,7 +10924,6 @@ export async function postReview(
     // and latch forbidden state after the first genuine permission FORBIDDEN
     // so restricted tokens pay at most one failed mutation per run without
     // suppressing genuinely resolvable `viewerCanResolve: true` threads.
-    let resolveForbiddenWhenViewerFalse = false;
     const shouldSkipResolve = (viewerCanResolve: boolean): boolean =>
       !viewerCanResolve && resolveForbiddenWhenViewerFalse;
     const markResolveForbidden = (viewerCanResolve: boolean): void => {
@@ -10860,6 +10965,7 @@ export async function postReview(
         let forbiddenThisThread = shouldSkipResolve(
           verified.prior.viewerCanResolve,
         );
+        const skippedByLatch = forbiddenThisThread;
         if (!forbiddenThisThread) {
           let canResolve = true;
           if (!repliedVerified && verified.prior.hasPriorDismissalMarker) {
@@ -10875,17 +10981,31 @@ export async function postReview(
               if (isResolveForbiddenError(err)) {
                 markResolveForbidden(verified.prior.viewerCanResolve);
                 forbiddenThisThread = true;
-                warnCannotResolveOnce(verified.prior.threadId, err);
+                warnCannotResolveOnce(
+                  verified.prior.threadId,
+                  verified.prior.viewerCanResolve,
+                  err,
+                  false,
+                );
               } else {
-                logger.warn("Could not resolve a verified-fixed loupe thread", {
-                  thread: verified.prior.threadId,
-                  error: err instanceof Error ? err.message : String(err),
-                });
+                logger.warn(
+                  "Could not resolve a verified-fixed loupe thread",
+                  buildResolveThreadErrorMeta(verified.prior.threadId, {
+                    err,
+                    viewerCanResolve: verified.prior.viewerCanResolve,
+                    forbiddenLatched: resolveForbiddenWhenViewerFalse,
+                  }),
+                );
               }
             }
           }
         } else {
-          warnCannotResolveOnce(verified.prior.threadId);
+          warnCannotResolveOnce(
+            verified.prior.threadId,
+            verified.prior.viewerCanResolve,
+            undefined,
+            skippedByLatch,
+          );
         }
         if (!resolved && forbiddenThisThread) {
           if (repliedVerified || postedSupersede) {
@@ -10928,14 +11048,20 @@ export async function postReview(
           await resolveReviewThread(octokit, priorThread.threadId);
         } catch (err) {
           if (isResolveForbiddenError(err)) {
-            warnCannotResolveOnce(priorThread.threadId, err);
+            warnCannotResolveOnce(
+              priorThread.threadId,
+              priorThread.viewerCanResolve,
+              err,
+              false,
+            );
           } else {
             logger.warn(
               "Could not resolve an outdated re-anchored loupe thread",
-              {
-                thread: priorThread.threadId,
-                error: err instanceof Error ? err.message : String(err),
-              },
+              buildResolveThreadErrorMeta(priorThread.threadId, {
+                err,
+                viewerCanResolve: priorThread.viewerCanResolve,
+                forbiddenLatched: resolveForbiddenWhenViewerFalse,
+              }),
             );
           }
         }
@@ -10943,6 +11069,7 @@ export async function postReview(
         let forbiddenThisThread = shouldSkipResolve(
           priorThread.viewerCanResolve,
         );
+        const skippedByLatch = forbiddenThisThread;
         let resolved = false;
         let postedSupersede = false;
         let forbiddenErr: unknown;
@@ -10961,10 +11088,14 @@ export async function postReview(
               forbiddenThisThread = true;
               forbiddenErr = err;
             } else {
-              logger.warn("Could not resolve a stranded loupe thread", {
-                thread: priorThread.threadId,
-                error: err instanceof Error ? err.message : String(err),
-              });
+              logger.warn(
+                "Could not resolve a stranded loupe thread",
+                buildResolveThreadErrorMeta(priorThread.threadId, {
+                  err,
+                  viewerCanResolve: priorThread.viewerCanResolve,
+                  forbiddenLatched: resolveForbiddenWhenViewerFalse,
+                }),
+              );
             }
           }
         }
@@ -10984,7 +11115,12 @@ export async function postReview(
           ) {
             clearedThreadIds.push(priorThread.threadId);
           }
-          warnCannotResolveOnce(priorThread.threadId, forbiddenErr);
+          warnCannotResolveOnce(
+            priorThread.threadId,
+            priorThread.viewerCanResolve,
+            forbiddenErr,
+            skippedByLatch,
+          );
         }
       }
     }

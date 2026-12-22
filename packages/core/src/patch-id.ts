@@ -103,9 +103,9 @@ const ESM_JS_TO_TS_EXTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const MANIFEST_BASENAME_RE =
-  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|yarn\.lock|[tj]sconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock))$/i;
+  /^(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|yarn\.lock|[tj]sconfig(?:\.[^/]+)?\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|(?:poetry|uv|pdm|Pipfile)\.lock|mix\.(?:exs|lock)|gleam\.toml|manifest\.toml)$/i;
 const NON_SOURCE_CALLER_RE =
-  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
+  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|bun\.lock|yarn\.lock|mix\.lock|Cargo\.lock|manifest\.toml)$|\.(?:lock|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|eot|zip|tar|gz|mp4|webm|wasm)$/i;
 
 /**
  * Resolve the effective `patchIdSkip` mode, honoring an explicit override (such
@@ -1604,6 +1604,359 @@ function stripRustCommentsAndStrings(source: string): string | null {
   return out.join("");
 }
 
+type GleamExternalDep = {
+  readonly target: "erlang" | "javascript";
+  readonly specifier: string;
+};
+
+type ParsedGleamSource =
+  | {
+      readonly ok: true;
+      readonly imports: readonly string[];
+      readonly externals: readonly GleamExternalDep[];
+    }
+  | { readonly ok: false };
+
+const GLEAM_MODULE_PATH_RE = /^[a-z][a-z0-9_]*(?:\/[a-z][a-z0-9_]*)*$/;
+const GLEAM_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
+
+function parseGleamSourceDependencies(source: string): ParsedGleamSource {
+  const n = source.length;
+  const strippedChars: string[] = [];
+  const externals: GleamExternalDep[] = [];
+
+  const skipWsAndComments = (start: number): number => {
+    let idx = start;
+    while (idx < n) {
+      const ch = source[idx];
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        idx += 1;
+        continue;
+      }
+      if (ch === "/" && source[idx + 1] === "/") {
+        idx += 2;
+        while (idx < n && source[idx] !== "\n") idx += 1;
+        continue;
+      }
+      break;
+    }
+    return idx;
+  };
+
+  const readGleamString = (
+    start: number,
+  ): { readonly value: string; readonly end: number } | null => {
+    if (source[start] !== '"') return null;
+    let idx = start + 1;
+    let out = "";
+    while (idx < n) {
+      const ch = source[idx];
+      if (ch === "\\") {
+        if (idx + 1 >= n) return null;
+        const escaped = source[idx + 1] ?? "";
+        if (escaped === "n") {
+          out += "\n";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "r") {
+          out += "\r";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "t") {
+          out += "\t";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "f") {
+          out += "\f";
+          idx += 2;
+          continue;
+        }
+        if (escaped === "\\" || escaped === '"') {
+          out += escaped;
+          idx += 2;
+          continue;
+        }
+        if (escaped === "u" && source[idx + 2] === "{") {
+          const hexStart = idx + 3;
+          let hexEnd = hexStart;
+          while (
+            hexEnd < n &&
+            hexEnd - hexStart < 6 &&
+            /[0-9a-fA-F]/.test(source[hexEnd] ?? "")
+          ) {
+            hexEnd += 1;
+          }
+          const hexLen = hexEnd - hexStart;
+          if (hexLen < 1 || hexLen > 6 || source[hexEnd] !== "}") {
+            return null;
+          }
+          const cp = Number.parseInt(source.slice(hexStart, hexEnd), 16);
+          if (
+            !Number.isFinite(cp) ||
+            cp < 0 ||
+            cp > 0x10ffff ||
+            (cp >= 0xd800 && cp <= 0xdfff)
+          ) {
+            return null;
+          }
+          out += String.fromCodePoint(cp);
+          idx = hexEnd + 1;
+          continue;
+        }
+        return null;
+      }
+      if (ch === '"') {
+        return { value: out, end: idx + 1 };
+      }
+      out += ch;
+      idx += 1;
+    }
+    return null;
+  };
+
+  // Single-pass scan: strip `//` comments and string literals into `stripped`
+  // while extracting `@external(...)` attributes outside comments and strings.
+  let i = 0;
+  while (i < n) {
+    const ch = source[i] ?? "";
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      strippedChars.push(" ", " ");
+      i += 2;
+      while (i < n && source[i] !== "\n") {
+        strippedChars.push(" ");
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      const parsedStr = readGleamString(i);
+      if (!parsedStr) return { ok: false };
+      for (let k = i; k < parsedStr.end; k += 1) {
+        strippedChars.push(source[k] === "\n" ? "\n" : " ");
+      }
+      i = parsedStr.end;
+      continue;
+    }
+    if (
+      ch === "@" &&
+      source.startsWith("@external", i) &&
+      !/[A-Za-z0-9_]/.test(source[i + 9] ?? "")
+    ) {
+      let cursor = skipWsAndComments(i + 9);
+      if (source[cursor] !== "(") {
+        return { ok: false };
+      }
+      cursor = skipWsAndComments(cursor + 1);
+      const targetStart = cursor;
+      while (cursor < n && /[a-z0-9_]/.test(source[cursor] ?? "")) {
+        cursor += 1;
+      }
+      const target = source.slice(targetStart, cursor);
+      if (target !== "erlang" && target !== "javascript") {
+        return { ok: false };
+      }
+      cursor = skipWsAndComments(cursor);
+      if (source[cursor] !== ",") return { ok: false };
+      cursor = skipWsAndComments(cursor + 1);
+      const modStr = readGleamString(cursor);
+      if (!modStr) return { ok: false };
+      cursor = skipWsAndComments(modStr.end);
+      if (source[cursor] !== ",") return { ok: false };
+      cursor = skipWsAndComments(cursor + 1);
+      const fnStr = readGleamString(cursor);
+      if (!fnStr) return { ok: false };
+      cursor = skipWsAndComments(fnStr.end);
+      if (source[cursor] === ",") {
+        cursor = skipWsAndComments(cursor + 1);
+      }
+      if (source[cursor] !== ")") return { ok: false };
+      cursor += 1;
+      externals.push({ target, specifier: modStr.value });
+      for (let k = i; k < cursor; k += 1) {
+        strippedChars.push(source[k] === "\n" ? "\n" : " ");
+      }
+      i = cursor;
+      continue;
+    }
+    strippedChars.push(ch);
+    i += 1;
+  }
+
+  const stripped = strippedChars.join("");
+  const imports: string[] = [];
+  const importHeadRe = /(?:^|\n)[ \t]*import(?![A-Za-z0-9_])/g;
+  for (const match of stripped.matchAll(importHeadRe)) {
+    const matchIndex = match.index;
+    if (matchIndex === undefined) continue;
+    let cursor = matchIndex + match[0].length;
+    while (
+      cursor < stripped.length &&
+      (stripped[cursor] === " " || stripped[cursor] === "\t")
+    ) {
+      cursor += 1;
+    }
+    const modStart = cursor;
+    while (
+      cursor < stripped.length &&
+      /[a-zA-Z0-9_/]/.test(stripped[cursor] ?? "")
+    ) {
+      cursor += 1;
+    }
+    const modPath = stripped.slice(modStart, cursor);
+    if (!modPath || !GLEAM_MODULE_PATH_RE.test(modPath)) {
+      return { ok: false };
+    }
+
+    const skipInlineWs = (): void => {
+      while (
+        cursor < stripped.length &&
+        (stripped[cursor] === " " || stripped[cursor] === "\t")
+      ) {
+        cursor += 1;
+      }
+    };
+
+    const consumeBraceList = (): boolean => {
+      skipInlineWs();
+      if (stripped[cursor] !== ".") return false;
+      cursor += 1;
+      skipInlineWs();
+      if (stripped[cursor] !== "{") {
+        cursor = -1;
+        return false;
+      }
+      let depth = 1;
+      cursor += 1;
+      while (cursor < stripped.length && depth > 0) {
+        const ch = stripped[cursor];
+        if (ch === "{") depth += 1;
+        else if (ch === "}") depth -= 1;
+        cursor += 1;
+      }
+      if (depth !== 0) {
+        cursor = -1;
+        return false;
+      }
+      return true;
+    };
+
+    const consumeAlias = (): boolean => {
+      skipInlineWs();
+      if (
+        stripped.startsWith("as", cursor) &&
+        !/[A-Za-z0-9_]/.test(stripped[cursor + 2] ?? "")
+      ) {
+        cursor += 2;
+        skipInlineWs();
+        const aliasStart = cursor;
+        while (
+          cursor < stripped.length &&
+          /[a-zA-Z0-9_]/.test(stripped[cursor] ?? "")
+        ) {
+          cursor += 1;
+        }
+        const alias = stripped.slice(aliasStart, cursor);
+        if (!alias || !GLEAM_IDENT_RE.test(alias)) {
+          cursor = -1;
+          return false;
+        }
+        return true;
+      }
+      return false;
+    };
+
+    // Gleam supports `import foo/bar`, `import foo/bar as baz`,
+    // `import foo/bar.{a, b}`, `import foo/bar.{a, b} as baz`, and
+    // `import foo/bar as baz.{a, b}`.
+    const sawAliasFirst = consumeAlias();
+    if (cursor < 0) return { ok: false };
+    consumeBraceList();
+    if (cursor < 0) return { ok: false };
+    if (!sawAliasFirst) {
+      consumeAlias();
+      if (cursor < 0) return { ok: false };
+    }
+    skipInlineWs();
+    const tailChar = stripped[cursor];
+    if (tailChar !== undefined && tailChar !== "\n" && tailChar !== "\r") {
+      return { ok: false };
+    }
+    imports.push(modPath);
+  }
+
+  return { ok: true, imports, externals };
+}
+
+function parseGleamTomlLocalDeps(
+  pkgRoot: string,
+  tomlText: string,
+):
+  | { readonly ok: true; readonly depRoots: readonly string[] }
+  | { readonly ok: false } {
+  const depRoots: string[] = [];
+  const seen = new Set<string>();
+  let section = "";
+
+  const addDepPath = (rawPath: string): boolean => {
+    const joined = joinRepoPath(pkgRoot, rawPath);
+    if (joined === undefined) return false;
+    if (!seen.has(joined)) {
+      seen.add(joined);
+      depRoots.push(joined);
+    }
+    return true;
+  };
+
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    // Strip `#` comments outside double-quoted strings.
+    let line = "";
+    let inQuotes = false;
+    for (let i = 0; i < rawLine.length; i += 1) {
+      const ch = rawLine[i] ?? "";
+      if (ch === "\\" && inQuotes) {
+        line += ch + (rawLine[i + 1] ?? "");
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        line += ch;
+        continue;
+      }
+      if (ch === "#" && !inQuotes) break;
+      line += ch;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const sectionMatch = trimmed.match(/^\[([^\]]+)\]$/);
+    if (sectionMatch?.[1]) {
+      section = sectionMatch[1].trim();
+      continue;
+    }
+    if (section === "dependencies" || section === "dev-dependencies") {
+      const inlinePathMatch = trimmed.match(
+        /^[A-Za-z0-9_-]+\s*=\s*\{[^}]*\bpath\s*=\s*"([^"]+)"/,
+      );
+      if (inlinePathMatch?.[1]) {
+        if (!addDepPath(inlinePathMatch[1])) return { ok: false };
+      }
+    } else if (
+      section.startsWith("dependencies.") ||
+      section.startsWith("dev-dependencies.")
+    ) {
+      const tablePathMatch = trimmed.match(/^path\s*=\s*"([^"]+)"/);
+      if (tablePathMatch?.[1]) {
+        if (!addDepPath(tablePathMatch[1])) return { ok: false };
+      }
+    }
+  }
+  return { ok: true, depRoots };
+}
+
 /**
  * Extract repo-relative dependency paths and non-relative import specifiers
  * for a file in `workdir`, following barrel re-exports up to 2 hops for TS/JS
@@ -2039,6 +2392,92 @@ export function extractFileDependencies(
     return { ok: true, resolvedPaths, nonRelativeSpecifiers };
   }
 
+  if (ext === ".gleam") {
+    const parsed = parseGleamSourceDependencies(source);
+    if (!parsed.ok) {
+      return { ok: false, resolvedPaths: new Set(), nonRelativeSpecifiers: [] };
+    }
+
+    let pkgRoot: string | undefined;
+    const localDepRoots: string[] = [];
+    for (const ancestor of ancestorDirs(filePath)) {
+      const manifestPath = ancestor ? `${ancestor}/gleam.toml` : "gleam.toml";
+      const manifest = readWorkdirFileStatus(workdir, manifestPath);
+      if (manifest.status === "unreadable") {
+        return {
+          ok: false,
+          resolvedPaths: new Set(),
+          nonRelativeSpecifiers: [],
+        };
+      }
+      if (manifest.status === "ok") {
+        pkgRoot = ancestor;
+        resolvedPaths.add(manifestPath);
+        const parsedDeps = parseGleamTomlLocalDeps(ancestor, manifest.text);
+        if (!parsedDeps.ok) {
+          return {
+            ok: false,
+            resolvedPaths: new Set(),
+            nonRelativeSpecifiers: [],
+          };
+        }
+        for (const depRoot of parsedDeps.depRoots) {
+          localDepRoots.push(depRoot);
+          resolvedPaths.add(depRoot ? `${depRoot}/gleam.toml` : "gleam.toml");
+        }
+        break;
+      }
+    }
+
+    const searchRoots = [pkgRoot ?? "", ...localDepRoots];
+    const joinRootSubpath = (root: string, sub: string): string =>
+      root ? `${root}/${sub}` : sub;
+
+    for (const modPath of parsed.imports) {
+      addNonRel(modPath);
+      for (const root of searchRoots) {
+        resolvedPaths.add(joinRootSubpath(root, `src/${modPath}.gleam`));
+        resolvedPaths.add(joinRootSubpath(root, `test/${modPath}.gleam`));
+      }
+    }
+
+    for (const extDep of parsed.externals) {
+      if (extDep.target === "erlang") {
+        const erlMod = extDep.specifier.trim();
+        if (!erlMod) continue;
+        addNonRel(erlMod);
+        for (const root of searchRoots) {
+          resolvedPaths.add(joinRootSubpath(root, `src/${erlMod}.erl`));
+          resolvedPaths.add(joinRootSubpath(root, `src/${erlMod}.hrl`));
+          resolvedPaths.add(joinRootSubpath(root, `test/${erlMod}.erl`));
+          resolvedPaths.add(joinRootSubpath(root, `test/${erlMod}.hrl`));
+        }
+      } else {
+        const jsSpec = extDep.specifier.trim();
+        if (!jsSpec) continue;
+        if (jsSpec.startsWith("./") || jsSpec.startsWith("../")) {
+          const { candidates } = resolveRelativeTsJsSpecifiers(
+            workdir,
+            filePath,
+            jsSpec,
+          );
+          for (const target of candidates) {
+            resolvedPaths.add(target);
+          }
+          const fileDir = posix.dirname(filePath);
+          const direct = joinRepoPath(fileDir === "." ? "" : fileDir, jsSpec);
+          if (direct) {
+            resolvedPaths.add(direct);
+          }
+        } else {
+          addNonRel(jsSpec);
+        }
+      }
+    }
+
+    return { ok: true, resolvedPaths, nonRelativeSpecifiers };
+  }
+
   return { ok: true, resolvedPaths, nonRelativeSpecifiers };
 }
 
@@ -2124,7 +2563,13 @@ function nonRelativeSpecifierMatchesDelta(
         deltaPath.endsWith(`/${clean}.rs`) ||
         deltaPath.endsWith(`/${clean}/mod.rs`) ||
         deltaPath === `${clean}.ex` ||
-        deltaPath.endsWith(`/${clean}.ex`)
+        deltaPath.endsWith(`/${clean}.ex`) ||
+        deltaPath === `${clean}.gleam` ||
+        deltaPath.endsWith(`/${clean}.gleam`) ||
+        deltaPath === `${clean}.erl` ||
+        deltaPath.endsWith(`/${clean}.erl`) ||
+        deltaPath === `${clean}.hrl` ||
+        deltaPath.endsWith(`/${clean}.hrl`)
       ) {
         return true;
       }

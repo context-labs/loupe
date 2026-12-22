@@ -1639,6 +1639,8 @@ async function runReviewsInner(
     verify: config.verify,
     whipConfig: config.whipConfig,
     maxTurns: config.maxTurns,
+    compactionMaxTokens: config.compactionMaxTokens,
+    verifyMaxTurns: config.verifyMaxTurns,
     verifyCommand:
       opts.agentic === false || opts.checkoutValid === false
         ? undefined
@@ -1786,6 +1788,8 @@ async function runReviewsInner(
           verifyModel: exp?.verifyModel ?? r.verifyModel ?? config.verifyModel,
           verifyReasoning:
             exp?.verifyReasoning ?? r.verifyReasoning ?? config.verifyReasoning,
+          verifyMaxTurns:
+            exp?.verifyMaxTurns ?? r.verifyMaxTurns ?? config.verifyMaxTurns,
           pathInstructions: r.pathInstructions,
           precedentsText: r.precedentsText ?? config.precedentsText,
           hotspots: r.hotspots ?? config.hotspots,
@@ -1794,6 +1798,13 @@ async function runReviewsInner(
           skills: [...new Set([...(r.skills ?? []), ...config.skills])],
           timezone: config.timezone,
           maxTurns: exp?.maxTurns ?? r.maxTurns ?? config.maxTurns,
+          compactionMaxTokens:
+            exp?.compactionMaxTokens ??
+            config.compactionMaxTokensOverride ??
+            r.compactionMaxTokens ??
+            config.compactionMaxTokens,
+          compactionMaxTokensOverride:
+            exp?.compactionMaxTokens ?? config.compactionMaxTokensOverride,
           maxComments: exp?.maxComments ?? r.maxComments ?? config.maxComments,
           inlineDiffMaxChars: r.inlineDiffMaxChars ?? config.inlineDiffMaxChars,
           sharding: r.sharding ?? config.sharding,
@@ -1839,6 +1850,11 @@ async function runReviewsInner(
         verifyHarnessName: config.verifyHarnessName,
         verifyModel: config.verifyModel,
         verifyReasoning: config.verifyReasoning,
+        verifyMaxTurns: config.verifyMaxTurns,
+        compactionMaxTokens: config.compactionMaxTokens,
+        compactionMaxTokensOverride:
+          config.explicitInputs?.compactionMaxTokens ??
+          config.compactionMaxTokensOverride,
         profile: config.profile,
         guidance: config.guidance,
         precedentsText: config.precedentsText,

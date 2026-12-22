@@ -979,7 +979,6 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       : "";
 
     const tail = [
-      reviewerInstructionsBlock,
       sharedFocusNote,
       sharedOtherShardExportsNote,
       callSitesSupplementNote,
@@ -989,6 +988,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       deltaNote,
       tailDiffSection,
       largePrNote,
+      reviewerInstructionsBlock,
       CLOSING_JSON_REMINDER,
     ]
       .filter(Boolean)
