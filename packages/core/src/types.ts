@@ -108,6 +108,8 @@ export type FindingConsensus = {
   readonly panelModels: readonly string[];
   readonly agreement: number;
   readonly verifiedMinority?: boolean;
+  /** Originating panel leg voter IDs for summary attribution when shard fallbacks diverge from leg models. */
+  readonly agreedLegs?: readonly string[];
 };
 
 export type Severity = "blocker" | "warning" | "nit";
