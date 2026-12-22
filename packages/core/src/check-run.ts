@@ -684,6 +684,7 @@ export type CheckRunPublishResult =
     };
 
 export type CreateInProgressCheckRunOptions = {
+  readonly signal?: AbortSignal;
   readonly headSha: string;
   readonly logger: Logger;
   readonly name?: string;
@@ -841,6 +842,7 @@ export async function createInProgressCheckRun(
     if (!opts.headSha || !/^[0-9a-f]{7,64}$/i.test(opts.headSha)) {
       return { created: false, skippedReason: "no-head-sha" };
     }
+    opts.signal?.throwIfAborted();
     const { data } = await checks.create({
       owner: ref.owner,
       repo: ref.repo,
@@ -860,7 +862,7 @@ export async function createInProgressCheckRun(
           MAX_OUTPUT_CHARS,
         ),
       },
-      request: { retries: 0 },
+      request: { retries: 0, ...(opts.signal ? { signal: opts.signal } : {}) },
     });
     logger.info("Created in-progress check run", {
       name,
@@ -960,7 +962,7 @@ export async function publishReviewCheckRun(
       ...(opts.detailsUrl ? { details_url: opts.detailsUrl } : {}),
       // Check run writes are not idempotent (create duplicates the run, update
       // appends annotations), so never let the shared Octokit blindly retry.
-      request: { retries: 0 },
+      request: { retries: 0, ...(opts.signal ? { signal: opts.signal } : {}) },
     };
 
     let existingId: number | undefined =

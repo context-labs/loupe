@@ -160,7 +160,26 @@ export type PullContext = {
   readonly filesTruncated?: boolean;
 };
 
-const ResilientOctokit = Octokit.plugin(retry, throttling);
+const ResilientOctokit = Octokit.plugin(
+  (octokit) => {
+    // Register inside both retry loops so even an already scheduled attempt
+    // checks cancellation before reaching the transport.
+    octokit.hook.before("request", (options) => {
+      options.request?.signal?.throwIfAborted();
+    });
+    octokit.hook.error("request", (error, options) => {
+      // A cancelled fetch can surface as a retryable HTTP 500.
+      options.request?.signal?.throwIfAborted();
+      throw error;
+    });
+  },
+  retry,
+  throttling,
+);
+
+function requestSignal(signal?: AbortSignal) {
+  return signal ? { request: { signal } } : {};
+}
 
 const MAX_THROTTLE_RETRIES = 3;
 const MAX_THROTTLE_WAIT_SECONDS = 60;
@@ -192,6 +211,7 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
     throttle: {
       onRateLimit: (retryAfter, options, _octokit, retryCount) => {
         const shouldRetry =
+          !options.request?.signal?.aborted &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub primary rate limit hit", {
@@ -205,6 +225,7 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
       },
       onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
         const shouldRetry =
+          !options.request?.signal?.aborted &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub secondary rate limit hit", {
@@ -614,8 +635,10 @@ export async function postIssueComment(
   octokit: Octokit,
   ref: PullRef,
   body: string,
+  signal?: AbortSignal,
 ): Promise<number> {
   const { data } = await octokit.issues.createComment({
+    ...requestSignal(signal),
     owner: ref.owner,
     repo: ref.repo,
     issue_number: ref.pull_number,
@@ -630,8 +653,10 @@ export async function updateIssueComment(
   ref: PullRef,
   commentId: number,
   body: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   await octokit.issues.updateComment({
+    ...requestSignal(signal),
     owner: ref.owner,
     repo: ref.repo,
     comment_id: commentId,
@@ -2996,8 +3021,10 @@ export async function replyToReviewComment(
   ref: PullRef,
   rootCommentId: number,
   body: string,
+  signal?: AbortSignal,
 ): Promise<number> {
   const { data } = await octokit.pulls.createReplyForReviewComment({
+    ...requestSignal(signal),
     owner: ref.owner,
     repo: ref.repo,
     pull_number: ref.pull_number,
@@ -3013,8 +3040,10 @@ export async function updateReviewComment(
   ref: PullRef,
   commentId: number,
   body: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   await octokit.pulls.updateReviewComment({
+    ...requestSignal(signal),
     owner: ref.owner,
     repo: ref.repo,
     comment_id: commentId,
@@ -3026,8 +3055,12 @@ export async function updateReviewComment(
 export async function resolveReviewThread(
   octokit: Octokit,
   threadId: string,
+  signal?: AbortSignal,
 ): Promise<void> {
-  await octokit.graphql(RESOLVE_THREAD_MUTATION, { threadId });
+  await octokit.graphql(RESOLVE_THREAD_MUTATION, {
+    threadId,
+    ...requestSignal(signal),
+  });
 }
 
 const TRANSIENT_NETWORK_CODES = new Set([
@@ -3194,7 +3227,7 @@ export async function submitRequestChangesReview(
         comments: [],
         // Review creation is not idempotent: disable Octokit automatic retries
         // and reconcile against GitHub before deciding whether to retry.
-        request: { retries: 0 },
+        request: { retries: 0, ...(signal ? { signal } : {}) },
       });
       const reviewId = (created as { data?: { id?: unknown } } | undefined)
         ?.data?.id;
@@ -4249,6 +4282,7 @@ async function postStrandedClearedReply(
       ref,
       t.rootCommentId,
       formatStrandedClearedReply(reason, headSha),
+      signal,
     );
     return true;
   } catch (err) {
@@ -4273,6 +4307,7 @@ async function postReopenSupersedeReply(
   t: PriorThreadSnapshot,
   logger: Logger,
   headSha?: string,
+  signal?: AbortSignal,
 ): Promise<{ readonly ok: boolean; readonly posted: boolean }> {
   if (!t.hasPriorDismissalMarker) {
     return { ok: true, posted: false };
@@ -4296,6 +4331,7 @@ async function postReopenSupersedeReply(
       ref,
       t.rootCommentId,
       formatDismissalSupersededReply(headSha),
+      signal,
     );
     return { ok: true, posted: true };
   } catch (err) {
@@ -4375,6 +4411,7 @@ async function cleanupPriorComments(
     signal?.throwIfAborted();
     try {
       await octokit.pulls.deleteReviewComment({
+        ...requestSignal(signal),
         owner: ref.owner,
         repo: ref.repo,
         comment_id: id,
@@ -4434,6 +4471,7 @@ async function cleanupPriorComments(
         snap,
         logger,
         strandedCleared?.headSha,
+        signal,
       );
       if (!supersede.ok) {
         continue;
@@ -4444,9 +4482,7 @@ async function cleanupPriorComments(
       if (!(await isFresh())) break;
       signal?.throwIfAborted();
       try {
-        await octokit.graphql(RESOLVE_THREAD_MUTATION, {
-          threadId: snap.threadId,
-        });
+        await resolveReviewThread(octokit, snap.threadId, signal);
         sweptCount += 1;
         resolved = true;
         continue;
@@ -8116,6 +8152,7 @@ export async function clearScopeClearedStandaloneSummary(
   opts.signal?.throwIfAborted();
   if (prior) {
     await octokit.issues.updateComment({
+      ...requestSignal(opts.signal),
       owner: ref.owner,
       repo: ref.repo,
       comment_id: prior.id,
@@ -8126,6 +8163,7 @@ export async function clearScopeClearedStandaloneSummary(
     });
   } else {
     await octokit.issues.createComment({
+      ...requestSignal(opts.signal),
       owner: ref.owner,
       repo: ref.repo,
       issue_number: ref.pull_number,
@@ -8143,6 +8181,7 @@ export async function clearScopeClearedStandaloneSummary(
     opts.signal?.throwIfAborted();
     try {
       await octokit.issues.updateComment({
+        ...requestSignal(opts.signal),
         owner: ref.owner,
         repo: ref.repo,
         comment_id: scopedComment.id,
@@ -9593,6 +9632,7 @@ export async function upsertCombinedSummary(
   opts?.signal?.throwIfAborted();
   if (prior) {
     await octokit.issues.updateComment({
+      ...requestSignal(opts?.signal),
       owner: ref.owner,
       repo: ref.repo,
       comment_id: prior.id,
@@ -9600,6 +9640,7 @@ export async function upsertCombinedSummary(
     });
   } else {
     await octokit.issues.createComment({
+      ...requestSignal(opts?.signal),
       owner: ref.owner,
       repo: ref.repo,
       issue_number: ref.pull_number,
@@ -9634,6 +9675,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
       opts?.signal?.throwIfAborted();
       try {
         await octokit.issues.updateComment({
+          ...requestSignal(opts?.signal),
           owner: ref.owner,
           repo: ref.repo,
           comment_id: comment.id,
@@ -9652,6 +9694,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
         opts?.signal?.throwIfAborted();
         try {
           await octokit.graphql(MINIMIZE_COMMENT_MUTATION, {
+            ...requestSignal(opts?.signal),
             subjectId: nodeId,
           });
         } catch {
@@ -9912,6 +9955,7 @@ export async function postReview(
           ref,
           t.rootCommentId,
           formatReflagReply(shortSha),
+          opts.signal,
         );
       } catch (err) {
         logger.warn(
@@ -9974,6 +10018,7 @@ export async function postReview(
             ref,
             outdatedPrior.rootCommentId,
             formatReflagReply(shortSha),
+            opts.signal,
           );
           reflagged = true;
         } catch (err) {
@@ -10061,6 +10106,7 @@ export async function postReview(
             ref,
             entry.prior.rootCommentId,
             updatedBody,
+            opts.signal,
           );
         } catch (err) {
           logger.warn("Could not update an existing loupe thread in place", {
@@ -10475,7 +10521,10 @@ export async function postReview(
           event: wantChanges ? "REQUEST_CHANGES" : "COMMENT",
           // Review creation is not idempotent: disable Octokit automatic retries
           // so ambiguous 5xx/timeout errors reconcile before retrying missing items.
-          request: { retries: 0 },
+          request: {
+            retries: 0,
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          },
         });
         if (typeof created?.data?.id === "number") {
           recordReviewId(created.data.id, wantChanges);
@@ -11113,6 +11162,7 @@ export async function postReview(
     opts.signal?.throwIfAborted();
     if (priorStandaloneSummary) {
       await octokit.issues.updateComment({
+        ...requestSignal(opts.signal),
         owner: ref.owner,
         repo: ref.repo,
         comment_id: priorStandaloneSummary.id,
@@ -11120,6 +11170,7 @@ export async function postReview(
       });
     } else {
       await octokit.issues.createComment({
+        ...requestSignal(opts.signal),
         owner: ref.owner,
         repo: ref.repo,
         issue_number: ref.pull_number,
@@ -11130,6 +11181,7 @@ export async function postReview(
       opts.signal?.throwIfAborted();
       try {
         await octokit.issues.updateComment({
+          ...requestSignal(opts.signal),
           owner: ref.owner,
           repo: ref.repo,
           comment_id: staleScoped.id,
@@ -11185,7 +11237,14 @@ export async function postReview(
       t: PriorThreadSnapshot,
     ): Promise<{ readonly ok: boolean; readonly posted: boolean }> => {
       opts.signal?.throwIfAborted();
-      return postReopenSupersedeReply(octokit, ref, t, logger, opts.headSha);
+      return postReopenSupersedeReply(
+        octokit,
+        ref,
+        t,
+        logger,
+        opts.headSha,
+        opts.signal,
+      );
     };
 
     let activeRequestChangesPromise: Promise<boolean> | undefined;
@@ -11226,6 +11285,7 @@ export async function postReview(
               ref,
               verified.prior.rootCommentId,
               `✅ Verified fixed in \`${shortSha}\`.`,
+              opts.signal,
             );
             repliedVerified = true;
           } catch (err) {
@@ -11255,7 +11315,11 @@ export async function postReview(
           if (canResolve) {
             opts.signal?.throwIfAborted();
             try {
-              await resolveReviewThread(octokit, verified.prior.threadId);
+              await resolveReviewThread(
+                octokit,
+                verified.prior.threadId,
+                opts.signal,
+              );
               resolved = true;
             } catch (err) {
               if (isResolveForbiddenError(err)) {
@@ -11305,6 +11369,7 @@ export async function postReview(
                 ref,
                 verified.prior.rootCommentId,
                 `✅ Verified fixed in \`${shortSha}\`.`,
+                opts.signal,
               );
               clearedThreadIds.push(verified.prior.threadId);
             } catch (err) {
@@ -11326,7 +11391,7 @@ export async function postReview(
         // `formatReflagReply` before `pulls.createReview`, so resolve directly
         // without consulting an earlier forbidden latch.
         try {
-          await resolveReviewThread(octokit, priorThread.threadId);
+          await resolveReviewThread(octokit, priorThread.threadId, opts.signal);
         } catch (err) {
           if (isResolveForbiddenError(err)) {
             warnCannotResolveOnce(
@@ -11362,7 +11427,11 @@ export async function postReview(
           postedSupersede = supersede.posted;
           opts.signal?.throwIfAborted();
           try {
-            await resolveReviewThread(octokit, priorThread.threadId);
+            await resolveReviewThread(
+              octokit,
+              priorThread.threadId,
+              opts.signal,
+            );
             resolved = true;
           } catch (err) {
             if (isResolveForbiddenError(err)) {
@@ -12999,6 +13068,7 @@ export async function dismissStaleLoupeRequestChanges(
     opts.signal?.throwIfAborted();
     try {
       await octokit.pulls.dismissReview({
+        ...requestSignal(opts.signal),
         owner: ref.owner,
         repo: ref.repo,
         pull_number: ref.pull_number,

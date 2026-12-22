@@ -1231,6 +1231,7 @@ describe("runReviews streamingPublication mode", () => {
       expect.anything(),
       1100,
       expect.stringContaining("**Blocker**"),
+      expect.any(AbortSignal),
     );
     // Critical: editing a COMMENT review cannot upgrade its verdict; must fire REQUEST_CHANGES.
     expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
@@ -4701,6 +4702,7 @@ describe("runReviews native check run", () => {
         head_sha: head,
         status: "in_progress",
         external_id: "loupe-review",
+        request: { retries: 0, signal: expect.any(AbortSignal) },
       }),
     );
     expect(listForRef).not.toHaveBeenCalled();
@@ -4712,6 +4714,7 @@ describe("runReviews native check run", () => {
         status: "completed",
         conclusion: "success",
         external_id: "loupe-review",
+        request: { retries: 0, signal: expect.any(AbortSignal) },
       }),
     );
   });

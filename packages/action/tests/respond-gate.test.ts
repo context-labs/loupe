@@ -4888,9 +4888,9 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
     }
   });
 
-  it.each([false, true])(
-    "automatically runs incremental delta re-review after a successful @loupe fix push (confirmation fails %s)",
-    async (confirmationFails) => {
+  it.each(["posted", "post failed", "post and edits failed"])(
+    "automatically runs incremental delta re-review after a successful @loupe fix push (confirmation %s)",
+    async (confirmation) => {
       state.merged = false;
       state.closed = false;
       const { root, bareDir, workDir, headSha } = setupRepo();
@@ -4904,10 +4904,17 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
         { name: "trusted-code", guidance: "base rules" },
       ];
       loadReviewers.mockReturnValueOnce(trustedReviewers as never);
-      if (confirmationFails) {
-        postIssueComment
-          .mockResolvedValueOnce(42)
-          .mockRejectedValueOnce(new Error("confirmation failed"));
+      postIssueComment.mockResolvedValueOnce(123);
+      if (confirmation !== "posted") {
+        postIssueComment.mockRejectedValueOnce(
+          new Error("confirmation failed"),
+        );
+      }
+      if (confirmation === "post and edits failed") {
+        updateIssueComment
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new Error("ack edit failed"))
+          .mockRejectedValueOnce(new Error("completion edit failed"));
       }
       try {
         harnessReview.mockImplementationOnce(async (ctx) => {
@@ -4941,14 +4948,22 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
             prefetchedReviewers: trustedReviewers,
           }),
         );
-        if (confirmationFails) {
+        if (confirmation !== "posted") {
           expect(loggerWarn).toHaveBeenCalledWith(
             expect.stringContaining("confirmation"),
             expect.objectContaining({ error: "confirmation failed" }),
           );
-          expect(updateIssueComment).toHaveBeenCalledTimes(1);
-          return;
+          expect(updateIssueComment.mock.calls[1]?.slice(2)).toEqual([
+            123,
+            postIssueComment.mock.calls[1]?.[2],
+          ]);
+          expect(updateIssueComment.mock.invocationCallOrder[1]).toBeLessThan(
+            runReviews.mock.invocationCallOrder[0]!,
+          );
         }
+        expect(updateIssueComment.mock.calls.at(-1)?.[2]).toBe(
+          confirmation === "posted" ? 42 : 123,
+        );
         const updatedBody = String(updateIssueComment.mock.calls.at(-1)?.[3]);
         expect(updatedBody).toContain("Pushed a fix to `feat/test`");
         expect(updatedBody).toContain(

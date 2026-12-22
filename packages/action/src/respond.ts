@@ -1544,7 +1544,6 @@ type FixRunResult =
       readonly headRef: string;
       readonly verifyNote: string;
       readonly modelFooter: string;
-      readonly replyCommentId?: number;
     }
   | {
       readonly pushed: false;
@@ -2209,26 +2208,13 @@ async function runFix(
     pushed = true;
     const shortSha =
       git(repoRoot, ["rev-parse", "--short", "HEAD"]) || newHead.slice(0, 7);
-    const modelFooter = formatModelFooter();
-    let replyCommentId: number | undefined;
-    try {
-      replyCommentId = await reply.post(
-        `✅ Pushed a fix to \`${headRef}\` (\`${shortSha}\`)${verifyNote}. Re-review with \`@loupe review delta\`.${modelFooter}`,
-      );
-    } catch (err) {
-      logger.warn("Could not post fix confirmation after successful push", {
-        shortSha,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
     return {
       pushed: true,
       headSha: newHead,
       shortSha,
       headRef,
       verifyNote,
-      modelFooter,
-      replyCommentId,
+      modelFooter: formatModelFooter(),
     };
   } finally {
     const modelUsed = resolvedModel ?? config.model;
@@ -3209,6 +3195,28 @@ export async function handleComment(
         fixResult: FixRunResult,
       ): Promise<void> => {
         if (!fixResult.pushed) return;
+        const { headRef, shortSha, verifyNote, modelFooter } = fixResult;
+        const pushed = `✅ Pushed a fix to \`${headRef}\` (\`${shortSha}\`)${verifyNote}.`;
+        const confirmation = `${pushed} Re-review with \`@loupe review delta\`.${modelFooter}`;
+        let replyCommentId = ackId;
+        try {
+          replyCommentId = await reply.post(confirmation);
+        } catch (err) {
+          logger.warn("Could not post fix confirmation after successful push", {
+            shortSha,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          try {
+            await reply.update(ackId, confirmation);
+          } catch (updateErr) {
+            logger.warn("Could not update fix acknowledgement after push", {
+              error:
+                updateErr instanceof Error
+                  ? updateErr.message
+                  : String(updateErr),
+            });
+          }
+        }
         if (config.configPath && !trustedReviewers) {
           logger.warn(
             "Skipping automatic post-fix incremental re-review: trusted reviewer config unavailable",
@@ -3233,7 +3241,6 @@ export async function handleComment(
               summarySkippedReason = reason;
             },
           });
-          if (fixResult.replyCommentId === undefined) return;
           const reviewedHeadSha =
             outcomes.find(
               (o): o is Extract<ReviewerOutcome, { ok: true }> =>
@@ -3247,8 +3254,8 @@ export async function handleComment(
           );
           try {
             await reply.update(
-              fixResult.replyCommentId,
-              `✅ Pushed a fix to \`${fixResult.headRef}\` (\`${fixResult.shortSha}\`)${fixResult.verifyNote}.\n\n${completion}${fixResult.modelFooter}`,
+              replyCommentId,
+              `${pushed}\n\n${completion}${modelFooter}`,
             );
           } catch (updateErr: unknown) {
             logger.warn(

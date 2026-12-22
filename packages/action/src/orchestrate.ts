@@ -656,6 +656,7 @@ async function produceOne(
           octokit,
           ref,
           `⚠️ loupe · ${label} could not complete this review - ${reason.split("\n")[0]?.slice(0, 300)}\n\nSee the Actions run logs for details.`,
+          input.signal,
         );
       } catch (postErr) {
         logger.warn(`[${label}] could not post the failure comment`, {
@@ -1408,6 +1409,7 @@ async function startInProgressCheckRunFailOpen(
         {
           headSha,
           logger,
+          signal,
           ...(checkName ? { name: checkName } : {}),
           ...(config.commentScope ? { scope: config.commentScope } : {}),
           summary,
@@ -2848,6 +2850,7 @@ async function runReviewsInner(
                     ref,
                     upgrade.existing.commentId,
                     upgradedBody,
+                    signal,
                   );
                   const idx = dedupState.entries.findIndex(
                     (entry) =>
@@ -4001,6 +4004,7 @@ async function runReviewsInner(
                 ref,
                 upgrade.existing.commentId,
                 upgradedBody,
+                signal,
               );
               const idx = batchDedupState.entries.findIndex(
                 (entry) =>
