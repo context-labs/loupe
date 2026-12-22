@@ -53,6 +53,7 @@ import {
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   makeBaselineResetMarker,
+  makeMarker,
   normalizeFindingBody,
   type PostReviewPublishMeta,
   parseDismissalMarker,
@@ -316,6 +317,7 @@ function octokit({
       deleteComment: vi.fn(async () => ({})),
     },
     pulls: {
+      ...pullOctokit({ head: "2".repeat(40) }).pulls,
       listReviewComments: vi.fn(),
       listCommentsForReview: vi.fn(async () => ({ data: [] })),
       listReviews: vi.fn(),
@@ -330,6 +332,58 @@ let api: ReturnType<typeof octokit>;
 const bot = { login: "loupe-bot" };
 
 describe("GitHub review publishing", () => {
+  it("skips summary and thread mutations when cancelled during createReview", async () => {
+    const controller = new AbortController();
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "prior",
+            path: "gone.ts",
+            root: {
+              body: makeMarker("code", "a".repeat(40)),
+              login: bot.login,
+            },
+          },
+        ],
+      ],
+    });
+    api.pulls.createReview.mockImplementationOnce(async () => {
+      controller.abort(new Error("cancel after post"));
+      return {};
+    });
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        output,
+        [
+          {
+            path: "src/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "Check this",
+          },
+        ],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: "b".repeat(40),
+          fileCount: 1,
+          signal: controller.signal,
+        },
+      ),
+    ).rejects.toThrow("cancel after post");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+    expect(
+      api.graphql.mock.calls.some(([query]) =>
+        query.includes("resolveReviewThread"),
+      ),
+    ).toBe(false);
+  });
+
   it("creates a persistent summary and an inline-only review", async () => {
     api = octokit();
     await postReview(
@@ -1366,6 +1420,50 @@ describe("stranded-thread cleanup", () => {
       headPaths: new Set(["src/z.ts", "src/a.ts"]),
     });
     expect(resolveCalls()).toEqual([]);
+  });
+
+  it("leaves a new head's blocker open when the head moves during the empty-scope snapshot", async () => {
+    const headA = "a".repeat(40);
+    const headB = "b".repeat(40);
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "new-blocker",
+            path: "new.ts",
+            root: {
+              body:
+                "🔴 **blocker** New blocker\n\n<!-- loupe:code sha=" +
+                headB +
+                " -->",
+              login: "loupe-bot",
+            },
+          },
+        ],
+      ],
+    });
+    api.pulls.get.mockResolvedValue({ data: { head: { sha: headA } } });
+    expect(await checkPublishable(api as never, ref, headA)).toEqual({
+      publishable: true,
+    });
+    const graphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementationOnce(async (query, vars) => {
+      api.pulls.get.mockResolvedValue({ data: { head: { sha: headB } } });
+      return graphql(query, vars);
+    });
+    const result = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(),
+      logger,
+      {
+        reviewerName: "code",
+        headSha: headA,
+      },
+    );
+    expect(resolveCalls()).toEqual([]);
+    expect(result.sweptCount).toBe(0);
+    expect(api.pulls.get).toHaveBeenCalledTimes(2);
   });
 
   it("cleanupStrandedThreads resolves only stranded threads when nothing is reassessed", async () => {

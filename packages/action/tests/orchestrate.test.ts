@@ -98,7 +98,7 @@ const mockProduce = vi.fn(async (input: RunInput): Promise<ProducedReview> => {
       : {}),
     dropped: droppedScript[name] ?? [],
     diagnostics: clean,
-    headSha: "b".repeat(40),
+    headSha: headScript[name] ?? "b".repeat(40),
     refreshPaths: new Set(["svc/billing.ts"]),
     headPaths: new Set(["svc/billing.ts"]),
     fileCount: 1,
@@ -292,6 +292,7 @@ const f = (
 // Findings each reviewer produces. backend-critical and tests raise the same
 // claim on the same file within 3 lines, with different wording.
 let findingsScript: Record<string, Finding[]> = {};
+let headScript: Record<string, string> = {};
 let uncertainScript: Record<string, Finding[]> = {};
 let droppedScript: Record<string, Note[]> = {};
 let diagnosticsScript: Record<string, Partial<ReviewDiagnostics>> = {};
@@ -353,6 +354,7 @@ const logger = {
 logger.child.mockReturnValue(logger);
 
 function reset() {
+  headScript = {};
   findingsScript = {};
   emptyScript = {};
   uncertainScript = {};
@@ -709,6 +711,102 @@ describe("runReviews per-reviewer skipTitlePatterns and onlyTitlePatterns", () =
 });
 
 describe("runReviews streamingPublication mode", () => {
+  it("isolates streaming duplicates and blocker upgrades by head when shared prefetch fails", async () => {
+    reset();
+    const path = writeConfig([
+      { name: "first" },
+      { name: "second" },
+      { name: "third" },
+    ]);
+    headScript = { first: "a".repeat(40) };
+    const blocker = f(
+      "svc/billing.ts",
+      42,
+      "blocker",
+      "existing duplicate rows break unique index creation",
+    );
+    const warning = f(
+      "svc/billing.ts",
+      92,
+      "warning",
+      "retry loop can charge customers twice",
+    );
+    findingsScript = {
+      first: [blocker],
+      second: [warning],
+      third: [blocker, { ...warning, severity: "blocker" }],
+    };
+    await runReviews(
+      { ...baseConfig(path, true), streamingPublication: true },
+      logger,
+    );
+    expect(producedCalls.every(({ input }) => !input.prefetchedPull)).toBe(
+      true,
+    );
+    expect(publishCalls.map(({ inline }) => inline)).toEqual([
+      [blocker],
+      [warning],
+      [blocker],
+    ]);
+    expect(mockUpdateReviewComment).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not count an earlier head's request changes toward a streaming upgrade", async () => {
+    reset();
+    const path = writeConfig([
+      { name: "first" },
+      { name: "second" },
+      { name: "third" },
+    ]);
+    headScript = { first: "a".repeat(40) };
+    const warning = f(
+      "svc/billing.ts",
+      92,
+      "warning",
+      "retry loop can charge customers twice",
+    );
+    findingsScript = {
+      first: [
+        f(
+          "svc/billing.ts",
+          42,
+          "blocker",
+          "existing duplicate rows break unique index creation",
+        ),
+      ],
+      second: [warning],
+      third: [{ ...warning, severity: "blocker" }],
+    };
+    await runReviews(
+      { ...baseConfig(path, true), streamingPublication: true },
+      logger,
+    );
+    expect(mockSubmitRequestChangesReview).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    "stops publication when aborted during freshness checks (streaming %s)",
+    async (streamingPublication) => {
+      reset();
+      const controller = new AbortController();
+      const path = writeConfig([{ name: "first" }, { name: "second" }]);
+      checkPublishableScript = async () => {
+        controller.abort(new Error("cancel during publish"));
+        return { publishable: true };
+      };
+      await expect(
+        runReviews(
+          { ...baseConfig(path, true), streamingPublication },
+          logger,
+          { signal: controller.signal, publishCheckRun: false },
+        ),
+      ).rejects.toThrow("cancel during publish");
+      expect(mockPublish).not.toHaveBeenCalled();
+      expect(mockUpsertCombinedSummary).not.toHaveBeenCalled();
+      expect(mockDismissStaleLoupeRequestChanges).not.toHaveBeenCalled();
+    },
+  );
+
   it("flushes a queued result after an empty peer while another reviewer is still running", async () => {
     reset();
     const path = writeConfig([
@@ -4616,6 +4714,29 @@ describe("runReviews native check run", () => {
         external_id: "loupe-review",
       }),
     );
+  });
+
+  it("does not publish a new check if cancelled while looking up existing checks", async () => {
+    reset();
+    const controller = new AbortController();
+    const create = vi.fn(async () => ({ data: { id: 701 } }));
+    mockChecks = {
+      create,
+      listForRef: async () => {
+        controller.abort(new Error("cancel during check lookup"));
+        return { data: { check_runs: [] } };
+      },
+    };
+    const path = writeConfig([{ name: "code" }]);
+    const result = await runReviews(baseConfig(path, true), logger, {
+      signal: controller.signal,
+    }).catch((err: unknown) => err);
+    expect(controller.signal.aborted).toBe(true);
+    expect(create).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      name: "AbortError",
+      message: "cancel during check lookup",
+    });
   });
 
   it("applies reviewerFilter suffix to both in_progress creation and in-place completion", async () => {

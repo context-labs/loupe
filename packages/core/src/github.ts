@@ -3102,6 +3102,7 @@ export async function submitRequestChangesReview(
   logger: Logger,
   onReviewCreated?: (reviewId: number) => void,
   scope?: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const normalizedScope = normalizeCommentScope(scope);
   const trimmed = body.trim();
@@ -3183,6 +3184,7 @@ export async function submitRequestChangesReview(
   };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    signal?.throwIfAborted();
     try {
       const created = await octokit.pulls.createReview({
         ...ref,
@@ -4220,6 +4222,8 @@ async function postStrandedClearedReply(
   reason?: StrandedClearedReason,
   headSha?: string,
   checkActiveRequestChanges?: () => Promise<boolean>,
+  signal?: AbortSignal,
+  isFresh?: () => Promise<boolean>,
 ): Promise<boolean> {
   if (t.lastSelfReplyBotClearance) {
     const needsFreshClearance =
@@ -4237,6 +4241,8 @@ async function postStrandedClearedReply(
   ) {
     return false;
   }
+  if (isFresh && !(await isFresh())) return false;
+  signal?.throwIfAborted();
   try {
     await replyToReviewComment(
       octokit,
@@ -4325,16 +4331,48 @@ async function cleanupPriorComments(
   ref: PullRef,
   snapshot: PriorSnapshot,
   logger: Logger,
+  signal?: AbortSignal,
   strandedCleared?: {
     readonly reason?: StrandedClearedReason;
     /** Head SHA stamped on stranded-cleared replies. */
     readonly headSha?: string;
   },
 ): Promise<CleanupPriorResult> {
+  // The snapshot can include blockers posted after the initial scope check.
+  // Fail closed and stop the sweep as soon as its head is no longer current.
+  let fresh = true;
+  const isFresh = async (): Promise<boolean> => {
+    if (!fresh || !strandedCleared?.headSha) return fresh;
+    signal?.throwIfAborted();
+    try {
+      const verdict = await checkPublishable(
+        octokit,
+        ref,
+        strandedCleared.headSha,
+      );
+      fresh = verdict.publishable;
+      if (!verdict.publishable) {
+        logger.info("Stopping stranded thread cleanup", {
+          reason: verdict.reason,
+        });
+      }
+    } catch (err) {
+      fresh = false;
+      logger.warn(
+        "Could not verify PR freshness before stranded thread cleanup",
+        {
+          error: err instanceof Error ? err.message : String(err),
+        },
+      );
+    }
+    return fresh;
+  };
   // Threads that received a fresh `sha=`-stamped clearance reply in this call.
   const clearedThreadIds: string[] = [];
   let sweptCount = 0;
   for (const id of snapshot.commentIds) {
+    if (!(await isFresh())) break;
+    signal?.throwIfAborted();
     try {
       await octokit.pulls.deleteReviewComment({
         owner: ref.owner,
@@ -4388,6 +4426,8 @@ async function cleanupPriorComments(
     let postedSupersede = false;
     let resolved = false;
     if (!forbiddenThisThread) {
+      if (snap.hasPriorDismissalMarker && !(await isFresh())) break;
+      signal?.throwIfAborted();
       const supersede = await postReopenSupersedeReply(
         octokit,
         ref,
@@ -4401,6 +4441,8 @@ async function cleanupPriorComments(
       if (supersede.posted) {
         postedSupersede = true;
       }
+      if (!(await isFresh())) break;
+      signal?.throwIfAborted();
       try {
         await octokit.graphql(RESOLVE_THREAD_MUTATION, {
           threadId: snap.threadId,
@@ -4444,6 +4486,8 @@ async function cleanupPriorComments(
             strandedCleared.reason,
             strandedCleared.headSha,
             checkActiveRequestChanges,
+            signal,
+            isFresh,
           ))
         ) {
           clearedThreadIds.push(snap.threadId);
@@ -7853,11 +7897,12 @@ export async function cleanupStrandedThreads(
   headPaths: ReadonlySet<string>,
   logger: Logger,
   options?: {
+    signal?: AbortSignal;
     reviewerName?: string;
     priorComments?: PriorComments;
     /** Reason rendered in the `loupe:stranded-cleared` reply on unresolvable threads. */
     clearedReason?: StrandedClearedReason;
-    /** Head SHA stamped on stranded-cleared replies (`sha=<headSha>`). */
+    /** Revalidate this head before cleanup and stamp it on clearance replies. */
     headSha?: string;
     /** Optional comment scope isolating thread ownership across concurrent workflows. */
     commentScope?: string;
@@ -7874,7 +7919,7 @@ export async function cleanupStrandedThreads(
     (path) => !headPaths.has(path),
     options?.commentScope,
   );
-  return cleanupPriorComments(octokit, ref, snapshot, logger, {
+  return cleanupPriorComments(octokit, ref, snapshot, logger, options?.signal, {
     ...(options?.clearedReason ? { reason: options.clearedReason } : {}),
     ...(options?.headSha ? { headSha: options.headSha } : {}),
   });
@@ -7893,6 +7938,7 @@ export async function clearScopeClearedStandaloneSummary(
   octokit: Octokit,
   ref: PullRef,
   opts: {
+    readonly signal?: AbortSignal;
     readonly reviewerName?: string;
     readonly headSha: string;
     /** Unmatched `whenChanged`: also reset the delta baseline. */
@@ -8067,6 +8113,7 @@ export async function clearScopeClearedStandaloneSummary(
         : makeSummaryMarker(opts.reviewerName, opts.headSha, normalizedScope),
     ].join("\n"),
   ].join("\n\n");
+  opts.signal?.throwIfAborted();
   if (prior) {
     await octokit.issues.updateComment({
       owner: ref.owner,
@@ -8093,6 +8140,7 @@ export async function clearScopeClearedStandaloneSummary(
   }
   for (const scopedComment of activeScopedSummaries) {
     if (typeof scopedComment.body !== "string") continue;
+    opts.signal?.throwIfAborted();
     try {
       await octokit.issues.updateComment({
         owner: ref.owner,
@@ -8148,6 +8196,7 @@ export type PostReviewPublishMeta = {
  * `Verified fixed` reply before resolving.
  */
 export type PostReviewOptions = {
+  readonly signal?: AbortSignal;
   readonly reviewerName?: string;
   /** PR head SHA to stamp in the marker (for incremental review next time). */
   readonly headSha: string;
@@ -8483,6 +8532,7 @@ function preserveSkippedSummarySections(
 }
 
 export type UpsertCombinedSummaryOptions = {
+  readonly signal?: AbortSignal;
   /** Numeric GitHub review IDs created with `event: "REQUEST_CHANGES"` in this run. */
   readonly createdReviewIds?: readonly number[];
   /** Optional comment scope isolating this combined summary from sibling workflows. */
@@ -9540,6 +9590,7 @@ export async function upsertCombinedSummary(
       .join("\n\n");
   }
   opts?.onPreparedBody?.(markedBody);
+  opts?.signal?.throwIfAborted();
   if (prior) {
     await octokit.issues.updateComment({
       owner: ref.owner,
@@ -9580,6 +9631,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
         : consolidatedScopedCommentIds.has(comment.id)
           ? "> ℹ️ This scoped Loupe summary has been consolidated into the main summary."
           : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
+      opts?.signal?.throwIfAborted();
       try {
         await octokit.issues.updateComment({
           owner: ref.owner,
@@ -9597,6 +9649,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
         nodeId.length > 0 &&
         typeof octokit.graphql === "function"
       ) {
+        opts?.signal?.throwIfAborted();
         try {
           await octokit.graphql(MINIMIZE_COMMENT_MUTATION, {
             subjectId: nodeId,
@@ -9687,6 +9740,7 @@ export async function postReview(
   logger: Logger,
   opts: PostReviewOptions,
 ): Promise<string> {
+  opts.signal?.throwIfAborted();
   const policy = opts.priorComments ?? "resolve";
   const degraded = opts.diagnostics ? isDegraded(opts.diagnostics) : false;
   const commentScope = normalizeCommentScope(opts.commentScope);
@@ -9851,6 +9905,7 @@ export async function postReview(
           `Cannot re-flag still-active Loupe thread ${t.threadId} carrying a stale clearance reply`,
         );
       }
+      opts.signal?.throwIfAborted();
       try {
         await replyToReviewComment(
           octokit,
@@ -9912,6 +9967,7 @@ export async function postReview(
           },
         );
       } else {
+        opts.signal?.throwIfAborted();
         try {
           await replyToReviewComment(
             octokit,
@@ -9998,6 +10054,7 @@ export async function postReview(
             formatFixCallout: true,
           },
         );
+        opts.signal?.throwIfAborted();
         try {
           await updateReviewComment(
             octokit,
@@ -10411,6 +10468,7 @@ export async function postReview(
         body: wantChanges || batch.length === 0 ? reviewTag : "",
         comments: batch.map((s) => s.comment),
       };
+      opts.signal?.throwIfAborted();
       try {
         const created = await octokit.pulls.createReview({
           ...payload,
@@ -11052,6 +11110,7 @@ export async function postReview(
   });
 
   if (!opts.deferSummary) {
+    opts.signal?.throwIfAborted();
     if (priorStandaloneSummary) {
       await octokit.issues.updateComment({
         owner: ref.owner,
@@ -11068,6 +11127,7 @@ export async function postReview(
       });
     }
     for (const staleScoped of activeScopedToRetire) {
+      opts.signal?.throwIfAborted();
       try {
         await octokit.issues.updateComment({
           owner: ref.owner,
@@ -11123,8 +11183,10 @@ export async function postReview(
     };
     const postReopenSupersede = (
       t: PriorThreadSnapshot,
-    ): Promise<{ readonly ok: boolean; readonly posted: boolean }> =>
-      postReopenSupersedeReply(octokit, ref, t, logger, opts.headSha);
+    ): Promise<{ readonly ok: boolean; readonly posted: boolean }> => {
+      opts.signal?.throwIfAborted();
+      return postReopenSupersedeReply(octokit, ref, t, logger, opts.headSha);
+    };
 
     let activeRequestChangesPromise: Promise<boolean> | undefined;
     const checkActiveRequestChanges = (): Promise<boolean> =>
@@ -11149,6 +11211,7 @@ export async function postReview(
     };
 
     for (const priorThread of prior.threads) {
+      opts.signal?.throwIfAborted();
       const verified = verifiedById.get(priorThread.threadId);
       if (verified) {
         let repliedVerified = false;
@@ -11190,6 +11253,7 @@ export async function postReview(
             postedSupersede = supersede.posted;
           }
           if (canResolve) {
+            opts.signal?.throwIfAborted();
             try {
               await resolveReviewThread(octokit, verified.prior.threadId);
               resolved = true;
@@ -11234,6 +11298,7 @@ export async function postReview(
             typeof octokit.pulls?.createReplyForReviewComment === "function" &&
             (await checkActiveRequestChanges())
           ) {
+            opts.signal?.throwIfAborted();
             try {
               await replyToReviewComment(
                 octokit,
@@ -11295,6 +11360,7 @@ export async function postReview(
             continue;
           }
           postedSupersede = supersede.posted;
+          opts.signal?.throwIfAborted();
           try {
             await resolveReviewThread(octokit, priorThread.threadId);
             resolved = true;
@@ -11327,6 +11393,7 @@ export async function postReview(
               undefined,
               opts.headSha,
               checkActiveRequestChanges,
+              opts.signal,
             )
           ) {
             clearedThreadIds.push(priorThread.threadId);
@@ -11341,7 +11408,7 @@ export async function postReview(
       }
     }
   } else {
-    await cleanupPriorComments(octokit, ref, prior, logger);
+    await cleanupPriorComments(octokit, ref, prior, logger, opts.signal);
   }
 
   if (opts.onPublishMeta) {
@@ -11377,6 +11444,7 @@ export async function postReview(
 }
 
 export type DismissStaleRequestChangesOptions = {
+  readonly signal?: AbortSignal;
   /** PR head SHA this clearance decision was computed against. */
   readonly runHeadSha: string;
   /** True when this run still has any active blocker (inline, overflow, concern, or 422-demoted). */
@@ -12928,6 +12996,7 @@ export async function dismissStaleLoupeRequestChanges(
       break;
     }
 
+    opts.signal?.throwIfAborted();
     try {
       await octokit.pulls.dismissReview({
         owner: ref.owner,

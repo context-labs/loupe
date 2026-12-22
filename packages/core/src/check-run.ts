@@ -711,6 +711,7 @@ export type CreateInProgressCheckRunResult =
 
 export type PublishCheckRunOptions = {
   readonly logger: Logger;
+  readonly signal?: AbortSignal;
   /** Head to annotate when no reviewer published one (e.g. all empty scope). */
   readonly fallbackHeadSha?: string;
   /** False when the PR was found closed/merged at the end of the run. */
@@ -1001,6 +1002,7 @@ export async function publishReviewCheckRun(
       ) => Promise<{ data: { id: number } }>,
       extra: Record<string, unknown>,
     ): Promise<{ id: number; annotations: number }> => {
+      opts.signal?.throwIfAborted();
       try {
         const { data } = await call({ ...base, ...extra, output });
         return { id: data.id, annotations: output.annotations.length };
@@ -1012,6 +1014,7 @@ export async function publishReviewCheckRun(
             error: messageOf(err),
           },
         );
+        opts.signal?.throwIfAborted();
         const { data } = await call({
           ...base,
           ...extra,
@@ -1041,6 +1044,7 @@ export async function publishReviewCheckRun(
           annotations: sent.annotations,
         };
       } catch (err: unknown) {
+        opts.signal?.throwIfAborted();
         if (!isDefinitiveRejection(err)) {
           // Ambiguous (5xx/network): the update may have landed. Re-read
           // instead of creating, so a lost response never yields a duplicate

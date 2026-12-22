@@ -1544,7 +1544,7 @@ type FixRunResult =
       readonly headRef: string;
       readonly verifyNote: string;
       readonly modelFooter: string;
-      readonly replyCommentId: number;
+      readonly replyCommentId?: number;
     }
   | {
       readonly pushed: false;
@@ -2210,9 +2210,17 @@ async function runFix(
     const shortSha =
       git(repoRoot, ["rev-parse", "--short", "HEAD"]) || newHead.slice(0, 7);
     const modelFooter = formatModelFooter();
-    const replyCommentId = await reply.post(
-      `✅ Pushed a fix to \`${headRef}\` (\`${shortSha}\`)${verifyNote}. Re-review with \`@loupe review delta\`.${modelFooter}`,
-    );
+    let replyCommentId: number | undefined;
+    try {
+      replyCommentId = await reply.post(
+        `✅ Pushed a fix to \`${headRef}\` (\`${shortSha}\`)${verifyNote}. Re-review with \`@loupe review delta\`.${modelFooter}`,
+      );
+    } catch (err) {
+      logger.warn("Could not post fix confirmation after successful push", {
+        shortSha,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     return {
       pushed: true,
       headSha: newHead,
@@ -2922,10 +2930,8 @@ export async function handleComment(
       )
       .map((r) => parseTrustedDismissalReply(r.body))
       .findLast((parsed) => parsed !== undefined);
-    // The idempotent retry ack must not bypass authorization: a prior
-    // confirmation only short-circuits when its recorded actor is positively
-    // authorized now. Otherwise post a fresh confirmation for the current
-    // (gate-authorized) commenter so the thread carries a valid record.
+    // Only the final reply counts. Repeat the original confirmation on retry
+    // only if the recorded actor is still authorized.
     let alreadyHasDismissalMarker = false;
     if (priorDismissal && typeof isAuthorizedDismissalActor === "function") {
       try {
@@ -2957,21 +2963,21 @@ export async function handleComment(
         });
       }
     };
-    if (threadCtx.loupeThread.isResolved && alreadyHasDismissalMarker) {
-      await reply.post("This Loupe review thread is already dismissed.");
-      await maybeDismissStaleRequestChanges();
-      return;
-    }
-    const rawReason = dismissMatch[1]?.trim() || undefined;
+    const retry =
+      loupeThread.isResolved && alreadyHasDismissalMarker
+        ? priorDismissal
+        : undefined;
+    const actor = retry?.actor ?? comment.login;
+    const rawReason = retry ? retry.reason : dismissMatch[1]?.trim();
     const cleanReason = rawReason
       ?.replace(/<!--|-->/g, "")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 200);
-    const marker = formatDismissalMarker(comment.login, cleanReason);
+    const marker = formatDismissalMarker(actor, cleanReason);
     const confirmation = cleanReason
-      ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
-      : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+      ? `✅ Dismissed by @${actor} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
+      : `✅ Dismissed by @${actor}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
     let dismissedThread = false;
     try {
       // An unresolved thread always gets a FRESH confirmation (never a reused
@@ -3227,6 +3233,7 @@ export async function handleComment(
               summarySkippedReason = reason;
             },
           });
+          if (fixResult.replyCommentId === undefined) return;
           const reviewedHeadSha =
             outcomes.find(
               (o): o is Extract<ReviewerOutcome, { ok: true }> =>
