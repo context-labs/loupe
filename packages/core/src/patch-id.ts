@@ -2244,14 +2244,27 @@ export function extractFileDependencies(
     ) {
       return { ok: false, resolvedPaths, nonRelativeSpecifiers };
     }
+    const baseName = posix.basename(filePath);
+    const stem = baseName.slice(0, -ext.length);
+    const isSiblingModRoot =
+      baseName === "lib.rs" || baseName === "main.rs" || baseName === "mod.rs";
+    const modChildDir = dir === "." ? stem : `${dir}/${stem}`;
     for (const match of strippedSource.matchAll(
       /\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
     )) {
       const name = match[1];
       if (!name) continue;
-      const base = dir === "." ? name : `${dir}/${name}`;
-      resolvedPaths.add(`${base}.rs`);
-      resolvedPaths.add(`${base}/mod.rs`);
+      // Always track sibling modules (covers lib.rs/main.rs/mod.rs plus any
+      // custom Cargo target root declared in Cargo.toml, e.g. examples/foo/bench.rs).
+      const siblingBase = dir === "." ? name : `${dir}/${name}`;
+      resolvedPaths.add(`${siblingBase}.rs`);
+      resolvedPaths.add(`${siblingBase}/mod.rs`);
+      // Non-root files (e.g. src/foo.rs) resolve `mod child;` under src/foo/.
+      if (!isSiblingModRoot) {
+        const nestedBase = `${modChildDir}/${name}`;
+        resolvedPaths.add(`${nestedBase}.rs`);
+        resolvedPaths.add(`${nestedBase}/mod.rs`);
+      }
     }
     const RUST_IDENT_RE = /^(?:r#)?[A-Za-z_][A-Za-z0-9_]*$/;
     const normalizeRustIdent = (seg: string): string =>

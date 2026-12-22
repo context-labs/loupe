@@ -1178,6 +1178,7 @@ export async function changedFilesBetweenDetailed(
       }[]
     | undefined;
   let compareStatus: string | undefined;
+  let compareMergeBaseSha: string | undefined;
   let compareErr: unknown;
   try {
     const { data } = await octokit.repos.compareCommits({
@@ -1188,10 +1189,32 @@ export async function changedFilesBetweenDetailed(
     });
     files = data.files ?? [];
     compareStatus = data.status;
+    compareMergeBaseSha = data.merge_base_commit?.sha;
   } catch (err) {
     compareErr = err;
   }
-  if (compareErr !== undefined || (files && files.length >= COMPARE_FILE_CAP)) {
+  const normBase = base.trim().toLowerCase();
+  const normMergeBase = compareMergeBaseSha?.trim().toLowerCase();
+  const mergeBaseDiffersFromBase =
+    normMergeBase !== undefined &&
+    normMergeBase.length > 0 &&
+    normBase.length > 0 &&
+    normMergeBase !== normBase &&
+    !(normBase.length >= 7 && normMergeBase.startsWith(normBase));
+  // GitHub's three-dot compare diffs from `merge_base(base, head)..head`. On
+  // force-push rollbacks (`behind`) or rewrites (`diverged`), three-dot omits
+  // reverted/dropped files (often returning `files: []`). Never trust its file
+  // list as `base..head`; compute an exact two-tree diff via local git or fail
+  // open to full review.
+  const nonLinearCompare =
+    compareStatus === "behind" ||
+    compareStatus === "diverged" ||
+    mergeBaseDiffersFromBase;
+  if (
+    compareErr !== undefined ||
+    nonLinearCompare ||
+    (files && files.length >= COMPARE_FILE_CAP)
+  ) {
     const gitDelta = opts?.workdir
       ? changedFilesBetweenViaGit(
           opts.workdir,
@@ -1205,10 +1228,13 @@ export async function changedFilesBetweenDetailed(
       opts?.logger?.info(
         compareErr !== undefined
           ? "GitHub compare failed; computed incremental delta via local git"
-          : "GitHub compare hit 300-file cap; computed incremental delta via local git",
+          : nonLinearCompare
+            ? "GitHub compare was non-linear; computed exact incremental delta via local git"
+            : "GitHub compare hit 300-file cap; computed incremental delta via local git",
         {
           base: base.slice(0, 7),
           head: head.slice(0, 7),
+          ...(compareStatus ? { status: compareStatus } : {}),
           changedFiles: gitDelta.size,
         },
       );
@@ -1216,6 +1242,11 @@ export async function changedFilesBetweenDetailed(
     }
     if (compareErr !== undefined) {
       throw compareErr;
+    }
+    if (nonLinearCompare) {
+      throw new Error(
+        `compare ${base.slice(0, 7)}..${head.slice(0, 7)} is non-linear (${compareStatus ?? "merge_base mismatch"}); three-dot file list may omit rolled-back changes`,
+      );
     }
     throw new Error(
       `compare ${base.slice(0, 7)}..${head.slice(0, 7)} returned ${files?.length ?? COMPARE_FILE_CAP} files (GitHub cap); delta may be incomplete`,
@@ -3594,6 +3625,129 @@ export function reconcilePriorThreads(input: {
     matchedByFinding.set(finding, prior);
   };
 
+  const normalizeComparableTitle = (raw: string | undefined): string =>
+    (raw ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+
+  const isTitleWordSubset = (a: string, b: string): boolean => {
+    const wordsA = new Set(a.match(/[a-z0-9_]+/g) ?? []);
+    const wordsB = new Set(b.match(/[a-z0-9_]+/g) ?? []);
+    if (wordsA.size === 0 || wordsB.size === 0) return false;
+    const [smaller, larger] =
+      wordsA.size <= wordsB.size ? [wordsA, wordsB] : [wordsB, wordsA];
+    for (const word of smaller) {
+      if (!larger.has(word)) return false;
+    }
+    return true;
+  };
+
+  type Pass2Score = {
+    readonly titleGroup: number;
+    readonly lineDist: number;
+    readonly titleTier: number;
+    readonly titleSim: number;
+    readonly isOutdatedRank: number;
+  };
+
+  type Pass2Pair = {
+    readonly finding: Finding;
+    readonly prior: PriorThreadSnapshot;
+    readonly score: Pass2Score;
+    readonly isRetained: boolean;
+  };
+
+  const scorePass2Pair = (
+    finding: Finding,
+    prior: PriorThreadSnapshot,
+  ): Pass2Score => {
+    const newTitle = normalizeComparableTitle(finding.title);
+    const oldTitle = normalizeComparableTitle(
+      prior.title ?? parseRootSeverityAndTitle(prior.body).title,
+    );
+    const titleSim =
+      newTitle.length >= 3 && oldTitle.length >= 3
+        ? bodySimilarity(newTitle, oldTitle)
+        : 0;
+    let titleTier: number;
+    let titleGroup: number;
+    if (newTitle.length > 0 && oldTitle.length > 0) {
+      if (newTitle === oldTitle) {
+        titleTier = 4;
+        titleGroup = 2;
+      } else if (
+        titleSim >= FINGERPRINT_TITLE_SIMILARITY &&
+        isTitleWordSubset(newTitle, oldTitle)
+      ) {
+        // Pure refinement without contradicting tokens (e.g. "Null pointer
+        // dereference" vs "Null pointer dereference in export") stays in the
+        // same strong title group so exact line proximity wins over a far-away
+        // thread with the shorter generic title.
+        titleTier = 3;
+        titleGroup = 2;
+      } else if (titleSim >= FINGERPRINT_TITLE_SIMILARITY) {
+        // Similar phrasing with differing distinguishing tokens (e.g. "Delete
+        // handler skips auth" vs "Update handler skips auth") loses to an exact
+        // or pure-refinement title match even if the active handler moved onto
+        // the fixed handler's former line.
+        titleTier = 2;
+        titleGroup = 1;
+      } else {
+        titleTier = 0;
+        titleGroup = 0;
+      }
+    } else {
+      titleTier = 1;
+      titleGroup = 1;
+    }
+    const lineDist =
+      prior.line !== null
+        ? Math.abs(finding.line - prior.line)
+        : Number.POSITIVE_INFINITY;
+    return {
+      titleGroup,
+      lineDist,
+      titleTier,
+      titleSim,
+      isOutdatedRank: prior.isOutdated ? 1 : 0,
+    };
+  };
+
+  const comparePass2Pairs = (a: Pass2Pair, b: Pass2Pair): number => {
+    if (a.score.titleGroup !== b.score.titleGroup) {
+      return b.score.titleGroup - a.score.titleGroup;
+    }
+    if (a.score.lineDist !== b.score.lineDist) {
+      return a.score.lineDist - b.score.lineDist;
+    }
+    if (a.score.titleTier !== b.score.titleTier) {
+      return b.score.titleTier - a.score.titleTier;
+    }
+    if (a.score.titleSim !== b.score.titleSim) {
+      return b.score.titleSim - a.score.titleSim;
+    }
+    if (a.score.isOutdatedRank !== b.score.isOutdatedRank) {
+      return a.score.isOutdatedRank - b.score.isOutdatedRank;
+    }
+    if (a.isRetained !== b.isRetained) {
+      return a.isRetained ? 1 : -1;
+    }
+    if (a.finding.path !== b.finding.path) {
+      return a.finding.path < b.finding.path ? -1 : 1;
+    }
+    if (a.finding.line !== b.finding.line) {
+      return a.finding.line - b.finding.line;
+    }
+    const aTitle = normalizeComparableTitle(a.finding.title);
+    const bTitle = normalizeComparableTitle(b.finding.title);
+    if (aTitle !== bTitle) {
+      return aTitle < bTitle ? -1 : 1;
+    }
+    return a.prior.threadId < b.prior.threadId
+      ? -1
+      : a.prior.threadId > b.prior.threadId
+        ? 1
+        : 0;
+  };
+
   const findBestMatch = (
     finding: Finding,
     pass: 1 | 2 | 3,
@@ -3619,11 +3773,21 @@ export function reconcilePriorThreads(input: {
     }
     if (pass === 2) {
       const key = dismissalKey(finding.path, finding.body);
-      return priorThreads.find(
-        (t) =>
-          !claimedThreadIds.has(t.threadId) &&
-          dismissalKey(t.path, t.body) === key,
-      );
+      let best: Pass2Pair | undefined;
+      for (const t of priorThreads) {
+        if (claimedThreadIds.has(t.threadId)) continue;
+        if (dismissalKey(t.path, t.body) !== key) continue;
+        const candidate: Pass2Pair = {
+          finding,
+          prior: t,
+          score: scorePass2Pair(finding, t),
+          isRetained: false,
+        };
+        if (!best || comparePass2Pairs(candidate, best) < 0) {
+          best = candidate;
+        }
+      }
+      return best?.prior;
     }
     let best: { prior: PriorThreadSnapshot; score: number } | undefined;
     for (const t of priorThreads) {
@@ -3642,17 +3806,67 @@ export function reconcilePriorThreads(input: {
     return best?.prior;
   };
 
+  const matchedRetainedFindings = new Set<Finding>();
+
   // Pass 1: stable code-context fingerprint + semantic similarity check.
   for (const finding of inline) {
     const match = findBestMatch(finding, 1);
     if (match) claimThread(finding, match);
   }
+  for (const finding of retainedFindings) {
+    const match = findBestMatch(finding, 1);
+    if (match) {
+      claimedThreadIds.add(match.threadId);
+      matchedRetainedFindings.add(finding);
+    }
+  }
 
-  // Pass 2: exact normalized body match on the same path.
+  // Pass 2: exact normalized body match on the same path, disambiguated
+  // globally across both inline and retained (overflow/dedup) findings by title
+  // match and line proximity so identical bodies on different lines match
+  // deterministically regardless of thread or finding order, and a weaker
+  // inline match never steals a retained finding's active thread.
+  const pass2Pairs: Pass2Pair[] = [];
   for (const finding of inline) {
     if (matchedByFinding.has(finding)) continue;
-    const match = findBestMatch(finding, 2);
-    if (match) claimThread(finding, match);
+    const key = dismissalKey(finding.path, finding.body);
+    for (const t of priorThreads) {
+      if (claimedThreadIds.has(t.threadId)) continue;
+      if (dismissalKey(t.path, t.body) !== key) continue;
+      pass2Pairs.push({
+        finding,
+        prior: t,
+        score: scorePass2Pair(finding, t),
+        isRetained: false,
+      });
+    }
+  }
+  for (const finding of retainedFindings) {
+    if (matchedRetainedFindings.has(finding)) continue;
+    const key = dismissalKey(finding.path, finding.body);
+    for (const t of priorThreads) {
+      if (claimedThreadIds.has(t.threadId)) continue;
+      if (dismissalKey(t.path, t.body) !== key) continue;
+      pass2Pairs.push({
+        finding,
+        prior: t,
+        score: scorePass2Pair(finding, t),
+        isRetained: true,
+      });
+    }
+  }
+  pass2Pairs.sort(comparePass2Pairs);
+  for (const pair of pass2Pairs) {
+    if (pair.isRetained) {
+      if (matchedRetainedFindings.has(pair.finding)) continue;
+      if (claimedThreadIds.has(pair.prior.threadId)) continue;
+      claimedThreadIds.add(pair.prior.threadId);
+      matchedRetainedFindings.add(pair.finding);
+      continue;
+    }
+    if (matchedByFinding.has(pair.finding)) continue;
+    if (claimedThreadIds.has(pair.prior.threadId)) continue;
+    claimThread(pair.finding, pair.prior);
   }
 
   // Pass 3: same path + line proximity (<= 15) + tightened body/title similarity.
@@ -3662,14 +3876,16 @@ export function reconcilePriorThreads(input: {
     if (match) claimThread(finding, match);
   }
 
-  // Protect prior threads whose findings remain active via overflow, cross-reviewer
-  // dedup, or PR-level concerns so they are never falsely marked Verified fixed.
+  // Protect remaining prior threads whose findings stay active via overflow,
+  // cross-reviewer dedup, or PR-level concerns so they are never falsely marked
+  // Verified fixed.
   for (const finding of retainedFindings) {
-    const match =
-      findBestMatch(finding, 1) ??
-      findBestMatch(finding, 2) ??
-      findBestMatch(finding, 3);
-    if (match) claimedThreadIds.add(match.threadId);
+    if (matchedRetainedFindings.has(finding)) continue;
+    const match = findBestMatch(finding, 3);
+    if (match) {
+      claimedThreadIds.add(match.threadId);
+      matchedRetainedFindings.add(finding);
+    }
   }
   if (concerns.length > 0) {
     for (const t of priorThreads) {

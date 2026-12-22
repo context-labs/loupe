@@ -1281,4 +1281,116 @@ describe("selectEnsembleSummary", () => {
     );
     expect(selectedFallbackOnly).toBe("Leg B summary: cache map is unbounded.");
   });
+
+  it("caps agreement at 1.0 even when duplicate panel leg models emit findings from distinct resolved models", () => {
+    const sharedFinding: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing signature check",
+      body: "Webhook payload is parsed without verifying the HMAC signature.",
+    };
+    const merged = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          findings: [{ ...sharedFinding, model: "openai/gpt-5.4" }],
+        },
+        {
+          model: "openai/gpt-5.4",
+          findings: [{ ...sharedFinding, model: "anthropic/claude-opus-4-6" }],
+        },
+      ],
+      undefined,
+      {
+        panelModels: ["openai/gpt-5.4", "openai/gpt-5.4"],
+      },
+    );
+    expect(merged.confirmed).toHaveLength(1);
+    expect(merged.confirmed[0]?.consensus?.agreement).toBeLessThanOrEqual(1);
+  });
+
+  it("never lets a single leg satisfy quorum by emitting the same finding under two distinct resolved models", () => {
+    const sharedFinding: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing signature check",
+      body: "Webhook payload is parsed without verifying the HMAC signature.",
+    };
+    const merged = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          findings: [
+            { ...sharedFinding, model: "openai/gpt-5.4" },
+            { ...sharedFinding, model: "anthropic/claude-opus-4-6" },
+          ],
+        },
+        {
+          model: "anthropic/claude-opus-4-6",
+          findings: [],
+        },
+      ],
+      undefined,
+      {
+        panelModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+      },
+    );
+    expect(merged.confirmed).toHaveLength(0);
+    expect(merged.uncertain).toHaveLength(1);
+    expect(merged.uncertain[0]?.consensus?.agreement).toBe(0.5);
+  });
+
+  it("uses maximum bipartite matching over (leg, voter) edges so overlapping fallbacks across legs cannot overcount quorum", () => {
+    const sharedFinding: Finding = {
+      path: "src/auth.ts",
+      line: 10,
+      severity: "blocker",
+      title: "Missing signature check",
+      body: "Webhook payload is parsed without verifying the HMAC signature.",
+    };
+    // 4-leg panel (quorum = 3):
+    // - Leg 0 reports under both X and Y -> edges (0, X), (0, Y)
+    // - Leg 1 falls back to Z -> edge (1, Z)
+    // - Leg 2 falls back to Z -> edge (2, Z)
+    // - Leg 3 reports nothing
+    // Distinct models = 3 ({X, Y, Z}) and distinct legs = 3 ({0, 1, 2}),
+    // but maximum independent (leg, voter) matching is only 2 -> must stay uncertain.
+    const merged = mergeEnsemble(
+      [
+        {
+          model: "openai/gpt-5.4",
+          findings: [
+            { ...sharedFinding, model: "openai/gpt-5.4" },
+            { ...sharedFinding, model: "anthropic/claude-opus-4-6" },
+          ],
+        },
+        {
+          model: "anthropic/claude-opus-4-6",
+          findings: [{ ...sharedFinding, model: "google/gemini-4-neon" }],
+        },
+        {
+          model: "google/gemini-4-neon",
+          findings: [{ ...sharedFinding, model: "google/gemini-4-neon" }],
+        },
+        {
+          model: "xai/grok-4",
+          findings: [],
+        },
+      ],
+      undefined,
+      {
+        panelModels: [
+          "openai/gpt-5.4",
+          "anthropic/claude-opus-4-6",
+          "google/gemini-4-neon",
+          "xai/grok-4",
+        ],
+      },
+    );
+    expect(merged.confirmed).toHaveLength(0);
+    expect(merged.uncertain).toHaveLength(1);
+    expect(merged.uncertain[0]?.consensus?.agreement).toBe(0.5);
+  });
 });

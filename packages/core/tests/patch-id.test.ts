@@ -3266,6 +3266,129 @@ describe("produceReview patch-id incremental skip integration", () => {
       });
       expect(rsTracedEval.wouldSkipFiles).toEqual(["crates/api/src/traced.rs"]);
 
+      // 10d) Non-root Rust file `crates/api/src/foo.rs` with `mod limits;` resolves child
+      //      modules under `crates/api/src/foo/limits.rs` and `crates/api/src/foo/limits/mod.rs`.
+      writeRepoFile(
+        dir,
+        "crates/api/src/foo.rs",
+        "mod limits;\npub fn run() { limits::check(); }\n",
+      );
+      const rsNestedFile: DiffFile = {
+        path: "crates/api/src/foo.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n mod limits;\n-pub fn run() {}\n+pub fn run() { limits::check(); }",
+      };
+      const rsNestedChildEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsNestedFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/foo.rs": computeFileSkipFingerprint(rsNestedFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/foo/limits.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsNestedChildEval.wouldSkipFiles).toEqual([]);
+      expect(rsNestedChildEval.guardReasons["crates/api/src/foo.rs"]).toContain(
+        "base_modified_dependency",
+      );
+
+      const rsNestedModChildEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsNestedFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/foo.rs": computeFileSkipFingerprint(rsNestedFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/foo/limits/mod.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsNestedModChildEval.wouldSkipFiles).toEqual([]);
+      expect(
+        rsNestedModChildEval.guardReasons["crates/api/src/foo.rs"],
+      ).toContain("base_modified_dependency");
+
+      // Root/dir module files (`lib.rs`, `main.rs`, `mod.rs`) keep sibling resolution.
+      writeRepoFile(
+        dir,
+        "crates/api/src/lib.rs",
+        "mod limits;\npub fn boot() { limits::check(); }\n",
+      );
+      const rsLibFile: DiffFile = {
+        path: "crates/api/src/lib.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n mod limits;\n-pub fn boot() {}\n+pub fn boot() { limits::check(); }",
+      };
+      const rsLibSiblingEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsLibFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "crates/api/src/lib.rs": computeFileSkipFingerprint(rsLibFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["crates/api/src/limits.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsLibSiblingEval.wouldSkipFiles).toEqual([]);
+      expect(rsLibSiblingEval.guardReasons["crates/api/src/lib.rs"]).toContain(
+        "base_modified_dependency",
+      );
+
+      // Custom Cargo target roots (e.g. examples/arithmetic/bench.rs) also keep sibling resolution.
+      writeRepoFile(
+        dir,
+        "examples/arithmetic/bench.rs",
+        "mod parser;\nfn main() { parser::run(); }\n",
+      );
+      const rsCustomTargetFile: DiffFile = {
+        path: "examples/arithmetic/bench.rs",
+        patch:
+          "@@ -1,2 +1,2 @@\n mod parser;\n-fn main() {}\n+fn main() { parser::run(); }",
+      };
+      const rsCustomTargetEval = evaluatePatchIdSkip({
+        mode: "on",
+        candidateFiles: [rsCustomTargetFile],
+        priorPatches: {
+          baseSha: SHA_BASE_1,
+          filePatchIds: {
+            "examples/arithmetic/bench.rs":
+              computeFileSkipFingerprint(rsCustomTargetFile)!,
+          },
+        },
+        currentBaseSha: SHA_BASE_2,
+        mergeBaseDelta: {
+          status: "ok",
+          files: new Set(["examples/arithmetic/parser.rs"]),
+        },
+        openThreadPaths: { status: "ok", paths: new Set() },
+        workdir: dir,
+      });
+      expect(rsCustomTargetEval.wouldSkipFiles).toEqual([]);
+      expect(
+        rsCustomTargetEval.guardReasons["examples/arithmetic/bench.rs"],
+      ).toContain("base_modified_dependency");
+
       // 11) Same-base force push: unchanged consumer `src/consumer.ts` must NOT skip when
       //     its dependency `src/helper.ts` changed in `headDelta` (or when `headDelta` fails).
       writeRepoFile(
