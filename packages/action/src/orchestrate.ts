@@ -28,6 +28,7 @@ import {
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  fetchReviewThreadsSnapshot,
   filterScopedPaths,
   findDuplicateEnsembleLeg,
   findingFingerprintMarker,
@@ -2637,6 +2638,17 @@ async function runReviewsInner(
                 producedReview.inline.length > 0 ||
                 producedReview.uncertain.length > 0 ||
                 producedReview.dropped.length > 0;
+              const shouldPrefetchPublishThreads =
+                hasDismissableItems &&
+                (config.priorComments ?? "resolve") === "resolve" &&
+                producedReview.refreshPaths?.size !== 0 &&
+                typeof sharedOctokit.graphql === "function" &&
+                typeof fetchReviewThreadsSnapshot === "function";
+              let publishReviewThreadsSnapshot = shouldPrefetchPublishThreads
+                ? await fetchReviewThreadsSnapshot(sharedOctokit, ref).catch(
+                    () => undefined,
+                  )
+                : undefined;
               const publishResolved =
                 hasDismissableItems &&
                 typeof listResolvedLoupeFindings === "function"
@@ -2649,6 +2661,9 @@ async function runReviewsInner(
                           ? { scope: config.commentScope }
                           : {}),
                         matchScopeExactly: true,
+                        ...(publishReviewThreadsSnapshot
+                          ? { prefetchedThreads: publishReviewThreadsSnapshot }
+                          : {}),
                       },
                     ).catch((err: unknown) => {
                       logger.debug(
@@ -2852,6 +2867,12 @@ async function runReviewsInner(
                     upgradedBody,
                     signal,
                   );
+                  if (
+                    (liveEntry?.ownerReviewer ?? upgrade.existing.reviewer) ===
+                    label
+                  ) {
+                    publishReviewThreadsSnapshot = undefined;
+                  }
                   const idx = dedupState.entries.findIndex(
                     (entry) =>
                       entry === upgrade.existing ||
@@ -2968,6 +2989,9 @@ async function runReviewsInner(
               const publishInput: RunInput = {
                 ...input,
                 prefetchedResolved: publishResolved,
+                ...(publishReviewThreadsSnapshot
+                  ? { prefetchedReviewThreads: publishReviewThreadsSnapshot }
+                  : {}),
                 ...(mutableSuppressedFindings.length > 0
                   ? { suppressedFindings: mutableSuppressedFindings }
                   : {}),

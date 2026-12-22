@@ -1521,6 +1521,95 @@ function supportsOffThinking(model: Model<Api>): boolean {
   return true;
 }
 
+function getGeminiMajorVersion(id: string): number | undefined {
+  const match = /\bgemini-(\d+)(?:\.\d+)?(?:-|$)/.exec(id);
+  if (!match?.[1]) return undefined;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) ? major : undefined;
+}
+
+/**
+ * Mirror `@earendil-works/pi-ai`'s Google wire-format split: Gemini 3+,
+ * Gemini 4+, Gemma 4, and the flash-latest aliases use discrete
+ * `thinkingLevel`; all other Google reasoning models (Gemini 2.5 and aliases
+ * like `gemini-pro-latest`) use token-based `thinkingBudget`.
+ */
+function usesGoogleThinkingLevel(model: Model<Api>): boolean {
+  const id = model.id.toLowerCase();
+  return (
+    /gemini-3(?:\.\d+)?-(?:pro|flash)/.test(id) ||
+    (getGeminiMajorVersion(id) ?? 0) >= 4 ||
+    id === "gemini-flash-latest" ||
+    id === "gemini-flash-lite-latest" ||
+    /gemma-?4/.test(id)
+  );
+}
+
+function isKnownGemini25BudgetModelId(id: string): boolean {
+  const lower = id.toLowerCase();
+  return (
+    lower.includes("2.5-pro") ||
+    lower.includes("2.5-flash-lite") ||
+    lower.includes("2.5-flash")
+  );
+}
+
+/**
+ * Google reasoning models that serialize `thinkingBudget` on the wire but have
+ * no built-in per-level table in `pi-ai`'s `getGoogleBudget`, which otherwise
+ * emits `thinkingBudget: -1` (unbounded dynamic thinking) whenever
+ * `customBudgets[level]` is omitted.
+ */
+function isDynamicGoogleBudgetModel(model: Model<Api> | undefined): boolean {
+  if (!model || !model.reasoning) return false;
+  if (model.api !== "google-generative-ai" && model.api !== "google-vertex") {
+    return false;
+  }
+  return (
+    !usesGoogleThinkingLevel(model) && !isKnownGemini25BudgetModelId(model.id)
+  );
+}
+
+/**
+ * Gemini 2.5 models routed through OpenRouter (`compat.thinkingFormat ===
+ * "openrouter"`), where `pi-ai` emits `reasoning: { effort }` and ignores
+ * `thinkingBudgets` even though OpenRouter accepts `reasoning: { max_tokens }`
+ * to cap Gemini 2.5's `thinkingBudget`.
+ */
+function isOpenRouterGemini25BudgetModel(
+  model: Model<Api> | undefined,
+): boolean {
+  if (!model || !model.reasoning || model.api !== "openai-completions") {
+    return false;
+  }
+  const compat = (model as Model<"openai-completions">).compat;
+  const isOpenRouter =
+    compat?.thinkingFormat === "openrouter" ||
+    model.provider === "openrouter" ||
+    (typeof model.baseUrl === "string" &&
+      model.baseUrl.toLowerCase().includes("openrouter.ai"));
+  return isOpenRouter && /(?:^|\/)gemini-2\.5-(?:pro|flash)/i.test(model.id);
+}
+
+function isBedrockAdaptiveThinkingModel(model: Model<Api>): boolean {
+  const values = model.name ? [model.id, model.name] : [model.id];
+  const candidates = values.flatMap((value) => {
+    const lower = value.toLowerCase();
+    return [lower, lower.replace(/[\s_.:]+/g, "-")];
+  });
+  return candidates.some(
+    (s) =>
+      s.includes("opus-4-6") ||
+      s.includes("opus-4-7") ||
+      s.includes("opus-4-8") ||
+      s.includes("opus-5") ||
+      s.includes("sonnet-4-6") ||
+      s.includes("sonnet-5") ||
+      s.includes("haiku-5") ||
+      s.includes("fable-5"),
+  );
+}
+
 function usesTokenBudgetThinking(model: Model<Api>): boolean {
   if (!model.reasoning) return false;
   if (model.api === "anthropic-messages") {
@@ -1529,12 +1618,18 @@ function usesTokenBudgetThinking(model: Model<Api>): boolean {
       true
     );
   }
+  if (model.api === "bedrock-converse-stream") {
+    return !isBedrockAdaptiveThinkingModel(model);
+  }
   if (model.api === "google-generative-ai" || model.api === "google-vertex") {
-    const id = model.id.toLowerCase();
-    return (
-      id.includes("2.5-pro") ||
-      id.includes("2.5-flash-lite") ||
-      id.includes("2.5-flash")
+    return !usesGoogleThinkingLevel(model);
+  }
+  if (isOpenRouterGemini25BudgetModel(model)) {
+    return true;
+  }
+  if (model.api === "openai-completions") {
+    return Boolean(
+      (model as Model<"openai-completions">).compat?.thinkingTokenBudgetField,
     );
   }
   return false;
@@ -1626,7 +1721,9 @@ function nativeThinkingBudgetsForModel(
 ): NativeThinkingBudgets {
   if (
     model &&
-    (model.api === "google-generative-ai" || model.api === "google-vertex")
+    (model.api === "google-generative-ai" ||
+      model.api === "google-vertex" ||
+      isOpenRouterGemini25BudgetModel(model))
   ) {
     const id = model.id.toLowerCase();
     if (id.includes("2.5-pro")) {
@@ -1638,6 +1735,9 @@ function nativeThinkingBudgetsForModel(
     if (id.includes("2.5-flash")) {
       return { minimal: 128, low: 2048, medium: 8192, high: 24576 };
     }
+    if (isDynamicGoogleBudgetModel(model)) {
+      return { minimal: 128, low: 2048, medium: 8192, high: 32768 };
+    }
   }
   return PI_AI_DEFAULT_THINKING_BUDGETS;
 }
@@ -1645,10 +1745,13 @@ function nativeThinkingBudgetsForModel(
 /**
  * Provider-native thinking budgets aligned with the client-side thinking char
  * guard, so token-budget providers (Anthropic budget thinking, Gemini 2.5,
+ * dynamic-budget Google models like `gemini-pro-latest`, OpenRouter Gemini 2.5,
  * Bedrock, budget-style OpenAI-compatible APIs) stop thinking on their own
  * before the guard has to abort a paid stream. Only levels whose native default
- * for `model` would exceed the guard are capped, so generous guards preserve
- * higher per-model defaults (such as Gemini 2.5 Pro's 32,768 high budget).
+ * for `model` would exceed the guard are capped (except dynamic-default Google
+ * models where omitting a level sends `thinkingBudget: -1` unbounded, so all
+ * levels are explicitly bounded), preserving higher per-model defaults (such as
+ * Gemini 2.5 Pro's 32,768 high budget) when the guard is generous.
  * Effort-based providers ignore budgets. Returns `undefined` when the guard is
  * disabled or already above every native level for `model`.
  */
@@ -1664,6 +1767,17 @@ export function thinkingBudgetsForCharLimit(
     native.minimal,
     Math.floor(maxTurnThinkingChars / THINKING_CHARS_PER_TOKEN),
   );
+  if (isDynamicGoogleBudgetModel(model)) {
+    if (cap >= native.high) {
+      return undefined;
+    }
+    return {
+      minimal: Math.min(native.minimal, cap),
+      low: Math.min(native.low, cap),
+      medium: Math.min(native.medium, cap),
+      high: Math.min(native.high, cap),
+    };
+  }
   const budgets: ThinkingBudgets = {};
   if (native.high > cap) budgets.high = cap;
   if (native.medium > cap) budgets.medium = cap;
@@ -2169,6 +2283,66 @@ export function applySharedPrefixCacheControl(
   };
 }
 
+/**
+ * Align OpenRouter Gemini 2.5 payloads with Loupe's active token thinking
+ * budget when `thinkingBudgets` caps the current level. OpenRouter accepts
+ * `reasoning.max_tokens` (mutually exclusive with `reasoning.effort`) and
+ * forwards it to Gemini's `thinkingBudget`, preventing `effort: "high"` from
+ * allocating 80% of `max_tokens` and tripping Loupe's client-side turn guard.
+ * No-op for non-OpenRouter models, Gemini 3+/4+, or when the guard does not
+ * cap the active level.
+ */
+export function applyOpenRouterThinkingBudgetPayload(
+  payload: unknown,
+  model: Model<Api>,
+  reasoningLevel: ThinkingLevel,
+  thinkingBudgets: ThinkingBudgets | undefined,
+): unknown {
+  if (
+    reasoningLevel === "off" ||
+    !thinkingBudgets ||
+    !isOpenRouterGemini25BudgetModel(model) ||
+    !payload ||
+    typeof payload !== "object"
+  ) {
+    return undefined;
+  }
+  const key =
+    reasoningLevel === "xhigh" || reasoningLevel === "max"
+      ? "high"
+      : reasoningLevel;
+  const cappedBudget = thinkingBudgets[key];
+  if (cappedBudget === undefined || !Number.isFinite(cappedBudget)) {
+    return undefined;
+  }
+  const record = payload as Record<string, unknown>;
+  const existingReasoning = record["reasoning"];
+  if (!existingReasoning || typeof existingReasoning !== "object") {
+    return undefined;
+  }
+  const native = nativeThinkingBudgetsForModel(model);
+  const maxTokensVal = record["max_tokens"] ?? record["max_completion_tokens"];
+  let budget = Math.max(native.minimal, Math.floor(cappedBudget));
+  if (typeof maxTokensVal === "number" && Number.isFinite(maxTokensVal)) {
+    const answerFloor = Math.floor(maxTokensVal) - 1024;
+    if (answerFloor < native.minimal) {
+      return undefined;
+    }
+    budget = Math.min(budget, answerFloor);
+  }
+  const { effort: _effort, ...restReasoning } = existingReasoning as Record<
+    string,
+    unknown
+  >;
+  return {
+    ...record,
+    reasoning: {
+      ...restReasoning,
+      max_tokens: budget,
+    },
+  };
+}
+
 function applyPiCacheKeyCompat(
   resolved: ResolvedPiModel,
   hasCacheKey: boolean,
@@ -2235,6 +2409,48 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         return ctx.model?.trim().toLowerCase() || "(default)";
       }
     },
+    supportsPrewarm: (ctx): boolean => {
+      const cacheRetention: CacheRetention =
+        ctx.cacheRetention ?? options?.cacheRetention ?? "short";
+      if (cacheRetention === "none") return false;
+      try {
+        const resolved = applyPiCacheKeyCompat(
+          resolvePiModel(
+            ctx.model,
+            {
+              env: ctx.env,
+              whipConfig: ctx.whipConfig,
+            },
+            options?.modelOverrides,
+          ),
+          true,
+        );
+        if (
+          resolved.model.api === "openai-completions" &&
+          (resolved.model as Model<"openai-completions">).compat
+            ?.promptCacheKeyMode === "disabled" &&
+          !supportsAnthropicCacheControl(resolved.model)
+        ) {
+          return false;
+        }
+        const prewarmThinking: ThinkingLevel = ctx.reasoning
+          ? clampThinkingLevel(resolved.model, ctx.reasoning)
+          : "off";
+        const prewarmReasoning =
+          prewarmThinking === "off" ? undefined : prewarmThinking;
+        if (
+          !isCacheWarmingReplayable(resolved.model, {
+            reasoning: prewarmReasoning,
+          })
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        // Fail open so review() surfaces model/auth errors cleanly.
+        return true;
+      }
+    },
     prewarm: async (
       ctx: HarnessPrewarmContext,
     ): Promise<HarnessPrewarmResult | void> => {
@@ -2265,6 +2481,21 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           ),
           ctx.cacheKey !== undefined,
         );
+        if (
+          resolved.model.api === "openai-completions" &&
+          (resolved.model as Model<"openai-completions">).compat
+            ?.promptCacheKeyMode === "disabled" &&
+          !supportsAnthropicCacheControl(resolved.model)
+        ) {
+          ctx.logger.debug(
+            "Skipping shared-prefix pre-warm for promptCacheKeyMode=disabled model",
+            {
+              provider: resolved.model.provider,
+              model: resolved.model.id,
+            },
+          );
+          return { skipped: true, reason: "prompt-cache-key-disabled" };
+        }
         if (
           resolved.apiKey &&
           resolved.apiKey.length >= MIN_SECRET_LENGTH &&
@@ -2964,23 +3195,42 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             ]);
             const baseOnPayload = streamOptions?.onPayload;
             const sharedPrefixLength = ctx.sharedUserPrefixLength ?? 0;
+            const needsSharedPrefixCacheControl =
+              sharedPrefixLength > 0 && cacheRetention !== "none";
+            const needsOpenRouterBudgetAlign =
+              currentThinking !== "off" &&
+              Boolean(effectiveThinkingBudgets) &&
+              isOpenRouterGemini25BudgetModel(currentResolved.model);
             const effectiveOptions: SimpleStreamOptions = {
               ...streamOptions,
               apiKey: currentResolved.apiKey,
               cacheRetention,
               ...(ctx.sharedCacheKey ? { disableContinuation: true } : {}),
-              ...(sharedPrefixLength > 0 && cacheRetention !== "none"
+              ...(needsSharedPrefixCacheControl || needsOpenRouterBudgetAlign
                 ? {
                     onPayload: async (payload, model) => {
-                      const afterBase = baseOnPayload
+                      let next = baseOnPayload
                         ? ((await baseOnPayload(payload, model)) ?? payload)
                         : payload;
-                      return applySharedPrefixCacheControl(
-                        afterBase,
-                        model,
-                        sharedPrefixLength,
-                        cacheRetention,
-                      );
+                      if (needsSharedPrefixCacheControl) {
+                        next =
+                          applySharedPrefixCacheControl(
+                            next,
+                            model,
+                            sharedPrefixLength,
+                            cacheRetention,
+                          ) ?? next;
+                      }
+                      if (needsOpenRouterBudgetAlign) {
+                        next =
+                          applyOpenRouterThinkingBudgetPayload(
+                            next,
+                            model,
+                            currentThinking,
+                            effectiveThinkingBudgets,
+                          ) ?? next;
+                      }
+                      return next;
                     },
                   }
                 : {}),

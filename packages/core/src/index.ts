@@ -35,9 +35,10 @@ import {
   clearScopeClearedStandaloneSummary,
   dismissalKey,
   dismissStaleLoupeRequestChanges,
-  ensureGitCommit,
+  ensureGitCommitAsync,
   fetchConventions,
   fetchPullContext,
+  fetchReviewThreadsSnapshot,
   getLastReviewedCheckpoint,
   isBotLogin,
   isBoundedRecoverableDegraded,
@@ -49,7 +50,7 @@ import {
   normalizeFindingBody,
   parseSummaryRow,
   postReview,
-  resolveGitFileModes,
+  resolveGitFileModesAsync,
   resolvePullMergeBaseSha,
   resolveTruncatedCheckpointDecision,
   type ChangedFilesBetweenResult,
@@ -62,6 +63,7 @@ import {
   type PullHistory,
   type PullRef,
   type ReviewDiagnostics,
+  type ReviewThreadsSnapshot,
   type SkipReason,
 } from "./github";
 import { computeFindingFingerprint } from "./fingerprint";
@@ -1080,12 +1082,96 @@ function stripNullSections(raw: string): string | undefined {
   return clean.trim() ? clean : undefined;
 }
 
+async function cachedEnsureGitCommit(
+  cwd: string,
+  sha: string,
+  opts?: {
+    readonly token?: string;
+    readonly fallbackRef?: string;
+    readonly runCache?: ReviewRunCache;
+  },
+): Promise<boolean> {
+  const cache = opts?.runCache?.gitCommits;
+  if (!cache) {
+    return ensureGitCommitAsync(cwd, sha, {
+      ...(opts?.token ? { token: opts.token } : {}),
+      ...(opts?.fallbackRef ? { fallbackRef: opts.fallbackRef } : {}),
+    });
+  }
+  const key = `${cwd}\0${sha.toLowerCase()}`;
+  const existing = cache.get(key);
+  if (existing) return existing;
+  const promise = ensureGitCommitAsync(cwd, sha, {
+    ...(opts?.token ? { token: opts.token } : {}),
+    ...(opts?.fallbackRef ? { fallbackRef: opts.fallbackRef } : {}),
+  })
+    .then((ok) => {
+      if (!ok && cache.get(key) === promise) {
+        cache.delete(key);
+      }
+      return ok;
+    })
+    .catch((err) => {
+      if (cache.get(key) === promise) {
+        cache.delete(key);
+      }
+      throw err;
+    });
+  cache.set(key, promise);
+  return promise;
+}
+
+async function cachedResolveGitFileModes(
+  cwd: string,
+  rev: string,
+  paths: readonly string[],
+  token: string | undefined,
+  runCache?: ReviewRunCache,
+  canonicalAllPaths?: readonly string[],
+): Promise<Map<string, string>> {
+  if (paths.length === 0) return new Map();
+  const cache = runCache?.gitFileModes;
+  if (!cache) {
+    return resolveGitFileModesAsync(cwd, rev, paths, token);
+  }
+  const hasCanonical =
+    canonicalAllPaths !== undefined && canonicalAllPaths.length > 0;
+  const queryPaths = hasCanonical ? canonicalAllPaths : paths;
+  const key = hasCanonical
+    ? `${cwd}\0${rev.toLowerCase()}`
+    : `${cwd}\0${rev.toLowerCase()}\0${createHash("sha256")
+        .update([...queryPaths].sort().join("\0"))
+        .digest("hex")}`;
+  let pending = cache.get(key);
+  if (!pending) {
+    pending = resolveGitFileModesAsync(cwd, rev, queryPaths, token)
+      .then((modes) => {
+        if (modes.size === 0 && cache.get(key) === pending) {
+          cache.delete(key);
+        }
+        return modes;
+      })
+      .catch((err) => {
+        if (cache.get(key) === pending) {
+          cache.delete(key);
+        }
+        throw err;
+      });
+    cache.set(key, pending);
+  }
+  return pending;
+}
+
 async function computeIncrementalDeltaDiff(
   workdir: string,
   priorSha: string,
   headSha: string,
   focusPaths: readonly string[],
-  opts?: { readonly token?: string; readonly pullNumber?: number },
+  opts?: {
+    readonly token?: string;
+    readonly pullNumber?: number;
+    readonly runCache?: ReviewRunCache;
+  },
 ): Promise<string | undefined> {
   if (
     !isSafeGitRev(priorSha) ||
@@ -1094,15 +1180,20 @@ async function computeIncrementalDeltaDiff(
   ) {
     return undefined;
   }
-  if (
-    !ensureGitCommit(workdir, priorSha, { token: opts?.token }) ||
-    !ensureGitCommit(workdir, headSha, {
+  const [hasPrior, hasHead] = await Promise.all([
+    cachedEnsureGitCommit(workdir, priorSha, {
+      token: opts?.token,
+      runCache: opts?.runCache,
+    }),
+    cachedEnsureGitCommit(workdir, headSha, {
       token: opts?.token,
       ...(opts?.pullNumber
         ? { fallbackRef: `refs/pull/${opts.pullNumber}/head` }
         : {}),
-    })
-  ) {
+      runCache: opts?.runCache,
+    }),
+  ]);
+  if (!hasPrior || !hasHead) {
     return undefined;
   }
   const runForPaths = (paths: readonly string[]) =>
@@ -1199,6 +1290,16 @@ export type ReviewRunCache = {
    */
   readonly mergeBaseShas?: Map<string, Promise<string | undefined>>;
   /**
+   * Memoized local git commit availability (`cwd\0sha`) shared across
+   * concurrent reviewers so identical `cat-file`/`fetch` subprocesses run once.
+   */
+  readonly gitCommits?: Map<string, Promise<boolean>>;
+  /**
+   * Memoized `git ls-tree` file mode maps (`cwd\0rev`) shared across
+   * concurrent reviewers so identical tree scans run once per PR head.
+   */
+  readonly gitFileModes?: Map<string, Promise<Map<string, string>>>;
+  /**
    * Shared per-(harness, model) concurrency limiters for sharded reviews so
    * concurrent reviewers do not stampede a single model provider.
    */
@@ -1239,6 +1340,8 @@ export function createReviewRunCache(): ReviewRunCache {
     resolvedThreads: new Map(),
     openThreads: new Map(),
     mergeBaseShas: new Map(),
+    gitCommits: new Map(),
+    gitFileModes: new Map(),
     shardLimiters: new Map(),
     // Removes only idle shared files: a sibling still holding a lease (for
     // example after an early Promise.all rejection) keeps its `pr.diff`, and
@@ -1914,6 +2017,8 @@ export type PublishOptions = {
   readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
+  /** Optional point-in-time `REVIEW_THREADS_QUERY` snapshot shared across dismissal filtering and prior-comment reconciliation inside one serialized publish step. */
+  readonly prefetchedReviewThreads?: ReviewThreadsSnapshot;
 };
 
 const DISMISSAL_LINE_WINDOW = 15;
@@ -2127,6 +2232,7 @@ async function resolveDismissedThreads(
   logger: Logger,
   commentScope?: string,
   prefetchedResolved?: readonly OpenLoupeFinding[],
+  prefetchedThreads?: ReviewThreadsSnapshot,
 ): Promise<readonly OpenLoupeFinding[] | undefined> {
   if (prefetchedResolved !== undefined) {
     return filterResolvedByCommentScope(prefetchedResolved, commentScope);
@@ -2136,6 +2242,7 @@ async function resolveDismissedThreads(
     return await listResolvedLoupeFindings(octokit, ref, undefined, {
       ...(normalizedScope ? { scope: normalizedScope } : {}),
       matchScopeExactly: true,
+      ...(prefetchedThreads ? { prefetchedThreads } : {}),
     });
   } catch (err) {
     logger.warn("Could not load resolved findings; skipping dismissal filter", {
@@ -2177,6 +2284,19 @@ async function publishReviewDetailed(
     rawInline.length > 0 ||
     produced.dropped.length > 0 ||
     produced.uncertain.length > 0;
+  let sharedReviewThreads = opts?.prefetchedReviewThreads;
+  if (
+    !sharedReviewThreads &&
+    opts?.prefetchedResolved === undefined &&
+    needsLookup &&
+    (opts?.priorComments ?? "resolve") === "resolve" &&
+    produced.refreshPaths?.size !== 0 &&
+    typeof octokit.graphql === "function"
+  ) {
+    sharedReviewThreads = await fetchReviewThreadsSnapshot(octokit, ref).catch(
+      () => undefined,
+    );
+  }
   const rawResolved =
     opts?.prefetchedResolved !== undefined
       ? opts.prefetchedResolved
@@ -2186,6 +2306,8 @@ async function publishReviewDetailed(
             ref,
             logger,
             produced.commentScope,
+            undefined,
+            sharedReviewThreads,
           )) ?? produced.resolvedThreads)
         : produced.resolvedThreads;
   const resolved = rawResolved
@@ -2314,6 +2436,9 @@ async function publishReviewDetailed(
         : {}),
       ...(produced.preserveScopedCheckpoint
         ? { preserveScopedCheckpoint: true }
+        : {}),
+      ...(sharedReviewThreads
+        ? { prefetchedReviewThreads: sharedReviewThreads }
         : {}),
       onPublishMeta: (meta) => {
         publishMeta = meta;
@@ -3687,6 +3812,7 @@ async function produceReviewCore(input: {
         collectChurnHotspots({
           workdir: req.workdir,
           files: sharedContextPaths,
+          minRisk: "elevated",
         }).catch(() => [] as readonly FileHotspot[]),
       );
     })();
@@ -3733,6 +3859,7 @@ async function produceReviewCore(input: {
             {
               token: gitToken,
               pullNumber,
+              runCache: req.runCache,
             },
           );
           const resolved = patch ?? compareFallback();
@@ -3792,29 +3919,107 @@ async function produceReviewCore(input: {
     const isTypeCheckCleanForSkip = (tc: TypeCheckResult): boolean =>
       !verifyCommandExpected ||
       (tc.status === "ran" && tc.exit === 0 && !tc.hasDiagnostics);
-    const currentMergeBaseSha =
+    const forceFull = "full" in req && Boolean(req.full);
+    const effectivePriorPatches = forceFull
+      ? undefined
+      : incremental === "delta"
+        ? (priorPatches ?? priorPartialPatches)
+        : priorPartialPatches;
+    const usedPartialPatches = Boolean(
+      effectivePriorPatches &&
+      effectivePriorPatches === priorPartialPatches &&
+      priorPartialPatches !== priorPatches,
+    );
+    const patchSkipHeadBaseSha = usedPartialPatches
+      ? (priorDegradedAttemptSha ?? priorSha)
+      : priorSha;
+    const needsPatchIdSkipEvaluation =
+      patchIdSkipMode !== "off" &&
+      (incremental === "delta" ||
+        (incremental === "full" &&
+          usedPartialPatches &&
+          Boolean(patchSkipHeadBaseSha))) &&
+      !pull.filesTruncated &&
+      Boolean(effectivePriorPatches);
+
+    const preLlmGitStartMs = Date.now();
+    let mergeBaseDurationMs: number | undefined;
+    let fileModesDurationMs: number | undefined;
+    const mergeBaseShaPromise: Promise<string | undefined> =
       patchIdSkipMode !== "off" &&
       !pull.filesTruncated &&
       input.resolveMergeBaseSha
-        ? await input.resolveMergeBaseSha()
+        ? input
+            .resolveMergeBaseSha()
+            .then((sha) => {
+              mergeBaseDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return sha;
+            })
+            .catch(() => {
+              mergeBaseDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return undefined;
+            })
+        : Promise.resolve(undefined);
+    const canonicalPullPaths =
+      req.runCache?.gitFileModes && !pull.filesTruncated
+        ? pull.files.map((f) => f.path)
         : undefined;
-    const headFileModes =
+    const headFileModesPromise: Promise<Map<string, string>> =
       patchIdSkipMode !== "off" && !pull.filesTruncated && hasCheckout
-        ? resolveGitFileModes(
+        ? cachedResolveGitFileModes(
             req.workdir,
             pull.headSha,
             scopedFiles.map((f) => f.path),
             input.gitToken,
+            req.runCache,
+            canonicalPullPaths,
           )
-        : new Map<string, string>();
-    const withFileMode = (file: DiffFile): DiffFile => {
-      const mode = file.mode ?? headFileModes.get(file.path);
-      return mode ? { ...file, mode } : file;
+            .then((modes) => {
+              fileModesDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return modes;
+            })
+            .catch(() => {
+              fileModesDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return new Map<string, string>();
+            })
+        : Promise.resolve(new Map<string, string>());
+
+    let currentMergeBaseSha: string | undefined;
+    let headFileModes = new Map<string, string>();
+    let resolvedPreLlmGitMeta = false;
+    const ensurePreLlmGitMeta = async (): Promise<void> => {
+      if (resolvedPreLlmGitMeta) return;
+      const [mb, fm] = await Promise.all([
+        mergeBaseShaPromise,
+        headFileModesPromise,
+      ]);
+      currentMergeBaseSha = mb;
+      headFileModes = fm;
+      resolvedPreLlmGitMeta = true;
     };
-    const scopedFilesWithModes =
-      patchIdSkipMode !== "off" ? scopedFiles.map(withFileMode) : scopedFiles;
-    const candidateFilesWithModes =
-      patchIdSkipMode !== "off" ? files.map(withFileMode) : files;
+    const attachFileModes = (list: readonly DiffFile[]): readonly DiffFile[] =>
+      patchIdSkipMode !== "off"
+        ? list.map((file) => {
+            const mode = file.mode ?? headFileModes.get(file.path);
+            return mode ? { ...file, mode } : file;
+          })
+        : list;
+
+    if (needsPatchIdSkipEvaluation) {
+      await ensurePreLlmGitMeta();
+      logger.debug("Pre-LLM git metadata resolved", {
+        deferred: false,
+        mergeBaseDurationMs,
+        fileModesDurationMs,
+        totalMs: Math.max(0, Date.now() - preLlmGitStartMs),
+      });
+    } else if (patchIdSkipMode !== "off" && !pull.filesTruncated) {
+      logger.debug(
+        "Deferred pre-LLM git metadata until checkpoint persistence",
+        { deferred: true },
+      );
+    }
+
     let mergeBaseDelta: MergeBaseDeltaResult | undefined;
     let headDelta: MergeBaseDeltaResult | undefined;
     let patchIdSkippedCount = 0;
@@ -3830,29 +4035,9 @@ async function produceReviewCore(input: {
     let activeFocusPaths: readonly string[] | undefined = focusPaths;
     let activeHotspotsText = hotspotsText;
 
-    const forceFull = "full" in req && Boolean(req.full);
-    const effectivePriorPatches = forceFull
-      ? undefined
-      : incremental === "delta"
-        ? (priorPatches ?? priorPartialPatches)
-        : priorPartialPatches;
-    const usedPartialPatches = Boolean(
-      effectivePriorPatches &&
-      effectivePriorPatches === priorPartialPatches &&
-      priorPartialPatches !== priorPatches,
-    );
-    const patchSkipHeadBaseSha = usedPartialPatches
-      ? (priorDegradedAttemptSha ?? priorSha)
-      : priorSha;
-    if (
-      patchIdSkipMode !== "off" &&
-      (incremental === "delta" ||
-        (incremental === "full" &&
-          usedPartialPatches &&
-          Boolean(patchSkipHeadBaseSha))) &&
-      !pull.filesTruncated &&
-      effectivePriorPatches
-    ) {
+    if (needsPatchIdSkipEvaluation && effectivePriorPatches) {
+      const scopedFilesWithModes = attachFileModes(scopedFiles);
+      const candidateFilesWithModes = attachFileModes(files);
       const oldBaseSha = effectivePriorPatches.baseSha?.toLowerCase();
       const currentBaseSha = currentMergeBaseSha?.toLowerCase();
       const hasAnyScopedPatchMatch = scopedFilesWithModes.some(
@@ -4188,26 +4373,6 @@ async function produceReviewCore(input: {
         typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
       });
     const headlessUserPromptParts = buildHeadlessUserPromptParts(req.reasoning);
-    const agenticUserPromptParts = diffPath
-      ? buildUserPromptParts({
-          ...commonPrompt,
-          files: scopedFiles,
-          diffPath,
-          inlineDiffMaxChars: req.inlineDiffMaxChars,
-          shell: hasShell,
-          cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
-          callSites,
-          callSitesSupplement: deltaCallSitesSupplement || undefined,
-          formalSpecs,
-          everystateReport,
-          typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
-          focusPaths: activeFocusPaths,
-          priorSha,
-          headSha: pull.headSha,
-          deltaDiff: activeDeltaDiff,
-        })
-      : headlessUserPromptParts;
-    const agenticUserPrompt = agenticUserPromptParts.prompt;
 
     const enclosingSymbol = hasCheckout
       ? createEnclosingSymbolResolver(
@@ -4252,6 +4417,36 @@ async function produceReviewCore(input: {
         measuredSource: shardDecision.measuredSource,
       });
     }
+    const shareIncrementalFocusInPrefix = Boolean(
+      isSharedPrefix &&
+      activeFocusPaths?.length &&
+      !isSharded &&
+      req.ensembleModels &&
+      req.ensembleModels.length >= 2,
+    );
+    const agenticUserPromptParts = diffPath
+      ? buildUserPromptParts({
+          ...commonPrompt,
+          files: scopedFiles,
+          diffPath,
+          inlineDiffMaxChars: req.inlineDiffMaxChars,
+          shell: hasShell,
+          cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+          callSites,
+          callSitesSupplement: deltaCallSitesSupplement || undefined,
+          formalSpecs,
+          everystateReport,
+          typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+          focusPaths: activeFocusPaths,
+          priorSha,
+          headSha: pull.headSha,
+          deltaDiff: activeDeltaDiff,
+          ...(shareIncrementalFocusInPrefix
+            ? { shareIncrementalFocusInPrefix: true }
+            : {}),
+        })
+      : headlessUserPromptParts;
+    const agenticUserPrompt = agenticUserPromptParts.prompt;
     const unshardedDiffInlined =
       Boolean(diffPath) &&
       willInlineAgenticDiff({
@@ -4544,6 +4739,9 @@ async function produceReviewCore(input: {
               priorSha,
               headSha: pull.headSha,
               deltaDiff: activeDeltaDiff,
+              ...(shareIncrementalFocusInPrefix
+                ? { shareIncrementalFocusInPrefix: true }
+                : {}),
             })
         : legHeadlessParts;
       return {
@@ -5648,6 +5846,17 @@ async function produceReviewCore(input: {
             leg.cacheRetention,
           );
           if (legRetention === "none") continue;
+          if (
+            leg.harness.supportsPrewarm?.({
+              model: leg.model,
+              env: leg.harnessEnv,
+              whipConfig: req.whipConfig,
+              reasoning: leg.reasoning,
+              cacheRetention: legRetention,
+            }) === false
+          ) {
+            continue;
+          }
           const legPrompts = promptsForLeg(leg);
           const legSystemPrompt = agentic
             ? legPrompts.system
@@ -7823,55 +8032,70 @@ async function produceReviewCore(input: {
 
     const patchStateIncremental =
       usedPartialPatches && patchIdSkippedCount > 0 ? "delta" : incremental;
-    const nextPatchState = input.scopeFiltered
-      ? undefined
-      : patchIdSkipMode !== "off" &&
-          !isDegraded(diagnostics) &&
-          truncatedLegs.length === 0 &&
-          uncoveredPaths.length === 0 &&
-          !pull.filesTruncated
-        ? buildNextPersistedPatchState({
-            incremental: patchStateIncremental,
-            currentBaseSha: currentMergeBaseSha,
-            scopedFiles: scopedFilesWithModes,
-            coveredPaths: patchCoveredByAnyLeg,
-            omittedPaths: new Set(
-              [...activeFocus].filter((p) => !patchCoveredByAnyLeg.has(p)),
-            ),
-            priorPatches: effectivePriorPatches,
-            mergeBaseDelta,
-            headDelta,
-            workdir: hasCheckout ? req.workdir : undefined,
-            changedExports: guardChangedExports,
-            callSites: repoCallSites,
-            requireFileMode: true,
-          })
-        : undefined;
+    const shouldBuildNextPatchState =
+      !input.scopeFiltered &&
+      patchIdSkipMode !== "off" &&
+      !isDegraded(diagnostics) &&
+      truncatedLegs.length === 0 &&
+      uncoveredPaths.length === 0 &&
+      !pull.filesTruncated;
+    const shouldBuildNextPartialPatchState =
+      !input.scopeFiltered &&
+      patchIdSkipMode !== "off" &&
+      isBoundedRecoverableDegraded(diagnostics) &&
+      !truncatedCheckpointDecision.advanceCheckpoint &&
+      patchCoveredByAllLegs.size > 0 &&
+      !pull.filesTruncated;
+    if (shouldBuildNextPatchState || shouldBuildNextPartialPatchState) {
+      await ensurePreLlmGitMeta();
+      if (!needsPatchIdSkipEvaluation) {
+        logger.debug("Deferred pre-LLM git metadata awaited for checkpoint", {
+          mergeBaseDurationMs,
+          fileModesDurationMs,
+        });
+      }
+    }
+    const checkpointScopedFilesWithModes =
+      shouldBuildNextPatchState || shouldBuildNextPartialPatchState
+        ? attachFileModes(scopedFiles)
+        : scopedFiles;
+    const nextPatchState = shouldBuildNextPatchState
+      ? buildNextPersistedPatchState({
+          incremental: patchStateIncremental,
+          currentBaseSha: currentMergeBaseSha,
+          scopedFiles: checkpointScopedFilesWithModes,
+          coveredPaths: patchCoveredByAnyLeg,
+          omittedPaths: new Set(
+            [...activeFocus].filter((p) => !patchCoveredByAnyLeg.has(p)),
+          ),
+          priorPatches: effectivePriorPatches,
+          mergeBaseDelta,
+          headDelta,
+          workdir: hasCheckout ? req.workdir : undefined,
+          changedExports: guardChangedExports,
+          callSites: repoCallSites,
+          requireFileMode: true,
+        })
+      : undefined;
 
-    const nextPartialPatchState = input.scopeFiltered
-      ? undefined
-      : patchIdSkipMode !== "off" &&
-          isBoundedRecoverableDegraded(diagnostics) &&
-          !truncatedCheckpointDecision.advanceCheckpoint &&
-          patchCoveredByAllLegs.size > 0 &&
-          !pull.filesTruncated
-        ? buildNextPersistedPatchState({
-            incremental: patchStateIncremental,
-            currentBaseSha: currentMergeBaseSha,
-            scopedFiles: scopedFilesWithModes,
-            coveredPaths: patchCoveredByAllLegs,
-            omittedPaths: new Set(
-              [...activeFocus].filter((p) => !patchCoveredByAllLegs.has(p)),
-            ),
-            priorPatches: effectivePriorPatches,
-            mergeBaseDelta,
-            headDelta,
-            workdir: hasCheckout ? req.workdir : undefined,
-            changedExports: guardChangedExports,
-            callSites: repoCallSites,
-            requireFileMode: true,
-          })
-        : undefined;
+    const nextPartialPatchState = shouldBuildNextPartialPatchState
+      ? buildNextPersistedPatchState({
+          incremental: patchStateIncremental,
+          currentBaseSha: currentMergeBaseSha,
+          scopedFiles: checkpointScopedFilesWithModes,
+          coveredPaths: patchCoveredByAllLegs,
+          omittedPaths: new Set(
+            [...activeFocus].filter((p) => !patchCoveredByAllLegs.has(p)),
+          ),
+          priorPatches: effectivePriorPatches,
+          mergeBaseDelta,
+          headDelta,
+          workdir: hasCheckout ? req.workdir : undefined,
+          changedExports: guardChangedExports,
+          callSites: repoCallSites,
+          requireFileMode: true,
+        })
+      : undefined;
 
     const produced: ProducedReview = {
       reviewerName: req.reviewerName,

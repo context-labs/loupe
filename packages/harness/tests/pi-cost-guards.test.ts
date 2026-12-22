@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_COMPACTION_KEEP_RECENT_TURNS,
   DEFAULT_COMPACTION_MAX_TOKENS,
+  applyOpenRouterThinkingBudgetPayload,
   compactPiContextWithWatermark,
   estimatePiContextTokens,
   piHarness,
@@ -797,6 +798,182 @@ describe("pi thinking-limit recovery stays on the same model", () => {
       "switching pi harness to fallback model",
       expect.anything(),
     );
+  });
+
+  it("bounds dynamic-default Google models across all levels so pi-ai never emits unbounded thinkingBudget=-1", async () => {
+    const geminiProLatest = resolvePiModel("google/gemini-pro-latest", {
+      env: { GEMINI_API_KEY: "gemini-test-key-1234567890" },
+    }).model;
+    const budgets = thinkingBudgetsForCharLimit(60_000, geminiProLatest);
+    expect(budgets).toEqual({
+      minimal: 128,
+      low: 2_048,
+      medium: 8_192,
+      high: 15_000,
+    });
+    // Generous guard (>= 32,768 tokens) preserves native dynamic thinking (-1) instead of capping lower levels.
+    expect(
+      thinkingBudgetsForCharLimit(200_000, geminiProLatest),
+    ).toBeUndefined();
+
+    // Bedrock adaptive Claude models are effort-based, not token-budget models: tight guard must still step high -> low.
+    const bedrockAdaptive = {
+      id: "us.anthropic.claude-opus-4-6-v1:0",
+      name: "Claude Opus 4.6",
+      api: "bedrock-converse-stream" as const,
+      provider: "amazon-bedrock",
+      baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+      reasoning: true,
+      input: ["text"] as const,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 64_000,
+    } as unknown as Model<Api>;
+    const tightBedrockBudgets = thinkingBudgetsForCharLimit(
+      4_096,
+      bedrockAdaptive,
+    );
+    expect(
+      thinkingLimitStepDownLevel(bedrockAdaptive, "high", tightBedrockBudgets),
+    ).toBe("low");
+
+    // Verify pi-ai serializes positive thinkingBudget instead of -1 on gemini-pro-latest.
+    const catalog = builtinModels();
+    let captured: Record<string, unknown> | undefined;
+    const stream = catalog.streamSimple(
+      geminiProLatest,
+      {
+        messages: [{ role: "user", content: "ping", timestamp: 1 }],
+      },
+      {
+        apiKey: "gemini-test-key-1234567890",
+        reasoning: "high",
+        ...(budgets ? { thinkingBudgets: budgets } : {}),
+        onPayload: (payload) => {
+          captured = payload as Record<string, unknown>;
+          throw new Error("stop-before-network");
+        },
+      },
+    );
+    await stream.result().catch(() => undefined);
+    expect(
+      (
+        captured?.["config"] as {
+          thinkingConfig?: { thinkingBudget?: number };
+        }
+      )?.thinkingConfig?.thinkingBudget,
+    ).toBe(15_000);
+  });
+
+  it("aligns OpenRouter Gemini 2.5 reasoning.max_tokens with thinkingBudgets without mutating generous guards or Gemini 3+ models", async () => {
+    const orGemini25 = resolvePiModel("openrouter/google/gemini-2.5-pro", {
+      env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+    }).model;
+    const budgets = thinkingBudgetsForCharLimit(60_000, orGemini25);
+    expect(budgets).toEqual({ high: 15_000 });
+
+    const rewritten = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 65_536,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      budgets,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewritten.reasoning).toEqual({ max_tokens: 15_000 });
+
+    // Respects max_tokens output headroom when maxTokens is small, and skips rewriting when answer reserve cannot fit minimal budget.
+    const clamped = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 8_192,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      budgets,
+    ) as { reasoning?: { max_tokens?: number } };
+    expect(clamped.reasoning).toEqual({ max_tokens: 7_168 });
+
+    const orGemini25FlashLite = {
+      ...orGemini25,
+      id: "google/gemini-2.5-flash-lite",
+    } as Model<Api>;
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini25FlashLite.id,
+          max_tokens: 128,
+          reasoning: { effort: "high" },
+        },
+        orGemini25FlashLite,
+        "high",
+        { high: 15_000 },
+      ),
+    ).toBeUndefined();
+
+    // Generous guard (undefined budgets) leaves effort untouched.
+    expect(thinkingBudgetsForCharLimit(200_000, orGemini25)).toBeUndefined();
+    const untouchedGenerous = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 65_536,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      undefined,
+    );
+    expect(untouchedGenerous).toBeUndefined();
+
+    // Non-2.5 OpenRouter Gemini (3.x thinkingLevel model) is untouched.
+    const orGemini3 = resolvePiModel("openrouter/google/gemini-3-pro-preview", {
+      env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+    }).model;
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini3.id,
+          max_tokens: 65_536,
+          reasoning: { effort: "high" },
+        },
+        orGemini3,
+        "high",
+        { high: 15_000 },
+      ),
+    ).toBeUndefined();
+
+    // End-to-end: piHarness passes onPayload that rewrites OpenRouter Gemini 2.5 reasoning.
+    const workdir = makeTempDir("loupe-or-gemini25-");
+    let transformedPayload: unknown;
+    const streamFn: StreamFn = (model, _context, options) => {
+      transformedPayload = options?.onPayload?.(
+        { model: model.id, reasoning: { effort: "high" } },
+        model,
+      );
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() =>
+        pushDone(
+          stream,
+          makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+        ),
+      );
+      return stream;
+    };
+    await piHarness({ streamFn, maxTurnThinkingChars: 60_000 }).review(
+      makeHarnessContext(workdir, {
+        model: "openrouter/google/gemini-2.5-pro",
+        agentic: false,
+        reasoning: "high",
+        env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+      }),
+    );
+    expect(await transformedPayload).toEqual({
+      model: orGemini25.id,
+      reasoning: { max_tokens: 15_000 },
+    });
   });
 });
 

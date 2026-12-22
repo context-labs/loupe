@@ -63,6 +63,11 @@ export type PrewarmSessionPlan = {
    */
   readonly targetKey?: string;
   readonly sharedPrefixHash: string;
+  /**
+   * Optional provider prompt-cache-key mode. Sessions with `"disabled"` are
+   * skipped immediately without waiting on the pre-warm barrier.
+   */
+  readonly promptCacheKeyMode?: "auto" | "enabled" | "disabled";
   readonly prewarm: (
     signal: AbortSignal,
   ) => Promise<HarnessPrewarmResult | void>;
@@ -204,6 +209,10 @@ async function awaitWithSignal(
  * `(harnessName, normalizedModel, sharedPrefixHash)` shared by `>= 2` sessions
  * before letting sibling legs fan out in parallel.
  */
+function isEligiblePrewarmSession(session: PrewarmSessionPlan): boolean {
+  return session.promptCacheKeyMode !== "disabled";
+}
+
 export function createPrefixPrewarmCoordinator(
   participantIds: readonly string[],
   opts: PrefixPrewarmCoordinatorOptions,
@@ -211,7 +220,15 @@ export function createPrefixPrewarmCoordinator(
   const expected = new Set(participantIds);
   const arrived = new Map<string, readonly PrewarmSessionPlan[]>();
   const left = new Set<string>();
+  const groupCounts = new Map<
+    string,
+    { count: number; first: PrewarmSessionPlan }
+  >();
   const startedGroups = new Map<string, Promise<void>>();
+  const waiters = new Set<{
+    readonly keys: readonly string[];
+    readonly wake: () => void;
+  }>();
   const prewarmTimeoutMs = Math.max(
     1,
     opts.prewarmTimeoutMs ?? DEFAULT_PREWARM_TIMEOUT_MS,
@@ -223,13 +240,49 @@ export function createPrefixPrewarmCoordinator(
 
   let barrierOpened = expected.size === 0;
   let barrierTimer: ReturnType<typeof setTimeout> | undefined;
-  const { promise: barrierPromise, resolve: resolveBarrier } =
-    Promise.withResolvers<void>();
-  if (barrierOpened) {
-    resolveBarrier();
-  }
 
-  const startQualifiedGroups = (
+  const clearBarrierTimer = (): void => {
+    if (barrierTimer !== undefined) {
+      clearTimeout(barrierTimer);
+      barrierTimer = undefined;
+    }
+  };
+
+  const wakeSatisfiedWaiters = (): void => {
+    for (const waiter of [...waiters]) {
+      if (barrierOpened || waiter.keys.every((k) => startedGroups.has(k))) {
+        waiters.delete(waiter);
+        waiter.wake();
+      }
+    }
+    if (waiters.size === 0) {
+      clearBarrierTimer();
+    }
+  };
+
+  const recordAndStartQualifiedGroups = (
+    sessions: readonly PrewarmSessionPlan[],
+  ): void => {
+    for (const session of sessions) {
+      const key = prewarmGroupKey(session);
+      const existing = groupCounts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        groupCounts.set(key, { count: 1, first: session });
+      }
+      const updated = groupCounts.get(key);
+      if (updated && updated.count >= 2 && !startedGroups.has(key)) {
+        startedGroups.set(
+          key,
+          runSinglePrewarm(updated.first, prewarmTimeoutMs, opts.logger),
+        );
+      }
+    }
+    wakeSatisfiedWaiters();
+  };
+
+  const startQualifiedStandaloneGroups = (
     sessions: readonly PrewarmSessionPlan[],
   ): void => {
     const counts = new Map<
@@ -252,23 +305,21 @@ export function createPrefixPrewarmCoordinator(
         runSinglePrewarm(entry.first, prewarmTimeoutMs, opts.logger),
       );
     }
+    wakeSatisfiedWaiters();
   };
 
   const openBarrier = (): void => {
     if (barrierOpened) return;
     barrierOpened = true;
-    if (barrierTimer !== undefined) {
-      clearTimeout(barrierTimer);
-      barrierTimer = undefined;
+    clearBarrierTimer();
+    for (const [key, entry] of groupCounts) {
+      if (entry.count < 2 || startedGroups.has(key)) continue;
+      startedGroups.set(
+        key,
+        runSinglePrewarm(entry.first, prewarmTimeoutMs, opts.logger),
+      );
     }
-    const allSessions: PrewarmSessionPlan[] = [];
-    for (const list of arrived.values()) {
-      for (const session of list) {
-        allSessions.push(session);
-      }
-    }
-    startQualifiedGroups(allSessions);
-    resolveBarrier();
+    wakeSatisfiedWaiters();
   };
 
   const maybeOpenBarrier = (): void => {
@@ -303,7 +354,8 @@ export function createPrefixPrewarmCoordinator(
   };
 
   return {
-    register: async (participantId, sessions, regOpts) => {
+    register: async (participantId, rawSessions, regOpts) => {
+      const sessions = rawSessions.filter(isEligiblePrewarmSession);
       if (regOpts?.signal?.aborted) {
         if (expected.has(participantId) && !arrived.has(participantId)) {
           left.add(participantId);
@@ -312,8 +364,12 @@ export function createPrefixPrewarmCoordinator(
         return;
       }
 
-      if (!expected.has(participantId)) {
-        startQualifiedGroups(sessions);
+      if (!expected.has(participantId) || barrierOpened) {
+        if (expected.has(participantId) && !arrived.has(participantId)) {
+          left.delete(participantId);
+          arrived.set(participantId, sessions);
+        }
+        startQualifiedStandaloneGroups(sessions);
         await awaitOwnedGroups(sessions, regOpts?.signal);
         return;
       }
@@ -321,17 +377,33 @@ export function createPrefixPrewarmCoordinator(
       if (!arrived.has(participantId)) {
         left.delete(participantId);
         arrived.set(participantId, sessions);
+        recordAndStartQualifiedGroups(sessions);
       }
 
-      if (barrierOpened) {
-        // Late arrival after barrier timeout: still warm if this single
-        // participant itself fans out >= 2 sessions on an unwarmed group.
-        startQualifiedGroups(sessions);
-      } else {
-        maybeOpenBarrier();
-        if (!barrierOpened) {
-          armBarrierTimer();
-          await awaitWithSignal(barrierPromise, regOpts?.signal);
+      maybeOpenBarrier();
+
+      if (sessions.length === 0) {
+        // No eligible pre-warm sessions (for example promptCacheKeyMode=disabled):
+        // release immediately without waiting on sibling participants.
+        return;
+      }
+
+      const requiredKeys = [...new Set(sessions.map(prewarmGroupKey))];
+      const allGroupsStarted = requiredKeys.every((k) => startedGroups.has(k));
+
+      if (!barrierOpened && !allGroupsStarted) {
+        const { promise: waitPromise, resolve: wake } =
+          Promise.withResolvers<void>();
+        const waiter = { keys: requiredKeys, wake };
+        waiters.add(waiter);
+        armBarrierTimer();
+        try {
+          await awaitWithSignal(waitPromise, regOpts?.signal);
+        } finally {
+          waiters.delete(waiter);
+          if (waiters.size === 0) {
+            clearBarrierTimer();
+          }
         }
       }
 
@@ -359,10 +431,11 @@ export async function prewarmSharedPrefixes(
     readonly signal?: AbortSignal;
   },
 ): Promise<void> {
-  if (sessions.length < 2) return;
+  const eligible = sessions.filter(isEligiblePrewarmSession);
+  if (eligible.length < 2) return;
   const coordinator = createPrefixPrewarmCoordinator(["single"], {
     logger: opts.logger,
     prewarmTimeoutMs: opts.prewarmTimeoutMs,
   });
-  await coordinator.register("single", sessions, { signal: opts.signal });
+  await coordinator.register("single", eligible, { signal: opts.signal });
 }

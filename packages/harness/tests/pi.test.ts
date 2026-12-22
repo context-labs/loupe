@@ -10074,4 +10074,81 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
       phase: "prewarm:openai/gpt-5.4",
     });
   });
+
+  it("supportsPrewarm returns false when promptCacheKeyMode is disabled or cacheRetention is none, and prewarm skips without calling streamFn", async () => {
+    const workdir = makeTempDir("loupe-pi-prewarm-skip-");
+    const streamFn = vi.fn();
+    const harness = piHarness({ streamFn });
+    const whipConfig: WhipConfig = {
+      ...sampleWhipConfig,
+      providers: [
+        {
+          name: "customgw",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["nocache-model"],
+          compat: { promptCacheKeyMode: "disabled" },
+        },
+        {
+          name: "anthropicgw",
+          baseUrl: "https://anthropic-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["claude-via-gw"],
+          compat: {
+            promptCacheKeyMode: "disabled",
+            cacheControlFormat: "anthropic",
+          },
+        },
+      ],
+    };
+
+    expect(
+      harness.supportsPrewarm?.({
+        model: "customgw/nocache-model",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(false);
+    // Gateways using Anthropic cache_control breakpoints still support prewarm even when promptCacheKeyMode is disabled.
+    expect(
+      harness.supportsPrewarm?.({
+        model: "anthropicgw/claude-via-gw",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "openai/gpt-5.4",
+        env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+        cacheRetention: "none",
+      }),
+    ).toBe(false);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "openai/gpt-5.4",
+        env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+
+    const res = await harness.prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "customgw/nocache-model",
+      agentic: false,
+      workdir,
+      env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+      whipConfig,
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+    expect(res).toEqual({
+      skipped: true,
+      reason: "prompt-cache-key-disabled",
+    });
+    expect(streamFn).not.toHaveBeenCalled();
+  });
 });

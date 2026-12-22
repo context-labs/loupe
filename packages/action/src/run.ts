@@ -25,6 +25,7 @@ import {
   type ReviewRequest,
   type ReviewResult,
   type ReviewRunCache,
+  type ReviewThreadsSnapshot,
   type ShardingConfig,
 } from "@loupe/core";
 import {
@@ -77,6 +78,7 @@ export type RunInput = {
     readonly found: readonly string[];
   };
   readonly prefetchedResolved?: readonly OpenLoupeFinding[];
+  readonly prefetchedReviewThreads?: ReviewThreadsSnapshot;
   readonly prefetchedHistory?: PullHistory;
   readonly runCache?: ReviewRunCache;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
@@ -401,6 +403,9 @@ export async function publishReviewPullRequest(
       priorComments: input.priorComments,
       deferSummary: input.deferSummary,
       prefetchedResolved: input.prefetchedResolved,
+      ...(input.prefetchedReviewThreads
+        ? { prefetchedReviewThreads: input.prefetchedReviewThreads }
+        : {}),
       ...(input.suppressedFindings
         ? { suppressedFindings: input.suppressedFindings }
         : {}),
