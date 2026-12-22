@@ -862,7 +862,7 @@ export async function createInProgressCheckRun(
           MAX_OUTPUT_CHARS,
         ),
       },
-      request: { retries: 0, ...(opts.signal ? { signal: opts.signal } : {}) },
+      request: { retries: 0 },
     });
     logger.info("Created in-progress check run", {
       name,

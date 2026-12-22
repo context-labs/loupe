@@ -4702,7 +4702,7 @@ describe("runReviews native check run", () => {
         head_sha: head,
         status: "in_progress",
         external_id: "loupe-review",
-        request: { retries: 0, signal: expect.any(AbortSignal) },
+        request: { retries: 0 },
       }),
     );
     expect(listForRef).not.toHaveBeenCalled();
