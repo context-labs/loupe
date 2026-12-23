@@ -2030,20 +2030,22 @@ program
           return;
         }
 
-        const singlePromptBytes = opts.promptFile
-          ? readFileSync(opts.promptFile)
-          : undefined;
         const singlePromptAbs = opts.promptFile
           ? guidanceTraversal?.isProcFdPipe
             ? resolve(opts.promptFile)
-            : realpathSync.native(opts.promptFile)
-          : undefined;
-        const singleGuidanceText = singlePromptBytes
-          ? singlePromptBytes.toString("utf8")
+            : (() => {
+                try {
+                  return realpathSync.native(opts.promptFile);
+                } catch {
+                  return undefined;
+                }
+              })()
           : undefined;
         const singlePromptNeedsPullCheck = Boolean(
-          singlePromptAbs &&
-          (!repoRootUsable || isPathInsideDir(repoRootAbs, singlePromptAbs)),
+          opts.promptFile &&
+          (!repoRootUsable ||
+            !singlePromptAbs ||
+            isPathInsideDir(repoRootAbs, singlePromptAbs)),
         );
         await executeCliReview({
           octokit,
@@ -2065,12 +2067,23 @@ program
             {
               agentic: opts.agentic,
               run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
-                const guidanceTrust = singlePromptAbs
+                const singlePromptBytes = opts.promptFile
+                  ? readFileSync(opts.promptFile)
+                  : undefined;
+                const resolvedPromptAbs = opts.promptFile
+                  ? guidanceTraversal?.isProcFdPipe
+                    ? resolve(opts.promptFile)
+                    : realpathSync.native(opts.promptFile)
+                  : undefined;
+                const singleGuidanceText = singlePromptBytes
+                  ? singlePromptBytes.toString("utf8")
+                  : undefined;
+                const guidanceTrust = resolvedPromptAbs
                   ? await evaluateCliGuidanceUntrusted({
                       hasGuidance: singleGuidanceText !== undefined,
                       files: [
                         {
-                          absPath: singlePromptAbs,
+                          absPath: resolvedPromptAbs,
                           loadedBytes: singlePromptBytes,
                         },
                       ],
@@ -2079,11 +2092,11 @@ program
                       prefetchedPull,
                     })
                   : { untrusted: false };
-                if (guidanceTrust.untrusted && singlePromptAbs) {
+                if (guidanceTrust.untrusted && resolvedPromptAbs) {
                   logger.warn(
                     "Custom guidance could not be verified as unmodified base-branch policy; replacing system guidance with the default prompt and fencing custom text as untrusted PR context",
                     {
-                      files: [singlePromptAbs],
+                      files: [resolvedPromptAbs],
                       reason: guidanceTrust.reason,
                     },
                   );

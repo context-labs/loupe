@@ -15,10 +15,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { program } from "../src/cli";
 import { reviewPullRequest } from "../src/run";
 
-vi.mock(import("@loupe/core"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  fetchPullContext: vi.fn().mockRejectedValue(new Error("offline")),
-}));
+vi.mock(import("@loupe/core"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    fetchPullContext: vi.fn().mockRejectedValue(new Error("offline")),
+    makeOctokit: vi.fn(
+      () =>
+        ({
+          pulls: {
+            get: vi.fn().mockResolvedValue({
+              data: { head: { sha: "a".repeat(40), ref: "feat" } },
+            }),
+          },
+        }) as unknown as ReturnType<typeof actual.makeOctokit>,
+    ),
+  };
+});
 vi.mock("../src/run", () => ({
   reviewPullRequest: vi.fn(),
   formatResult: () => "ok",
@@ -134,6 +147,28 @@ describe("review CLI guidance provenance", () => {
     expect(input.workdir).toBe(invalidWorkdir);
     expect(input.untrustedGuidance).toBe(true);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "validates the checkout before reading a blocking FIFO --prompt-file in agentic mode",
+    async () => {
+      const fifoPath = join(policy, "blocking.fifo");
+      execFileSync("mkfifo", [fifoPath]);
+      await expect(
+        program.parseAsync(
+          [
+            "review",
+            "acme/app#1",
+            "--workdir",
+            join(root, "missing-workdir"),
+            "--prompt-file",
+            fifoPath,
+          ],
+          { from: "user" },
+        ),
+      ).rejects.toThrow(/git repository|checkout|workdir/i);
+      expect(reviewPullRequest).not.toHaveBeenCalled();
+    },
+  );
 
   it.skipIf(process.platform !== "linux")(
     "keeps piped /dev/stdin --prompt-file guidance trusted on Linux even when cwd is inside the repo",
