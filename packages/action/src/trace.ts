@@ -50,13 +50,13 @@ function scrubPemPrivateKeys(value: string): string {
       break;
     }
     const labelStart = start + PEM_BEGIN_PREFIX.length;
-    const rawLineEnd = value.indexOf("\n", labelStart);
-    const lineEnd = rawLineEnd === -1 ? value.length : rawLineEnd;
-    const windowEnd = Math.min(
-      lineEnd,
+    const maxWindowEnd = Math.min(
+      value.length,
       labelStart + MAX_PEM_LABEL_LEN + PEM_KEY_SUFFIX.length,
     );
-    const headerWindow = value.slice(labelStart, windowEnd);
+    const rawHeader = value.slice(labelStart, maxWindowEnd);
+    const nlIdx = rawHeader.indexOf("\n");
+    const headerWindow = nlIdx === -1 ? rawHeader : rawHeader.slice(0, nlIdx);
     const relSuffixIdx = headerWindow.indexOf(PEM_KEY_SUFFIX);
     if (relSuffixIdx === -1) {
       out += value.slice(cursor, labelStart);

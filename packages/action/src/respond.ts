@@ -3043,6 +3043,58 @@ export async function handleComment(
     return;
   }
 
+  // Verify whether the initial chat checkout in `config.workdir` is actually
+  // a clean trusted base-branch revision (never inferring provenance from the
+  // GitHub event name, since even `issue_comment` / `workflow_dispatch`
+  // workflows can explicitly check out the PR head/merge ref).
+  const verifyTrustedBaseCheckout = async (): Promise<boolean> => {
+    if (!config.configPath) return false;
+    const baseDir = resolve(config.workdir);
+    if (!existsSync(join(baseDir, ".git"))) return false;
+    const absConfig = resolve(config.configPath);
+    const relConfig = relative(baseDir, absConfig).replace(/\\/g, "/");
+    if (!relConfig || relConfig.startsWith("..")) return false;
+    // Reject any symlink segment along configPath.
+    let cur = baseDir;
+    for (const part of relConfig.split("/").filter(Boolean)) {
+      cur = join(cur, part);
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return false;
+      } catch {
+        return false;
+      }
+    }
+    // Reject uncommitted local edits to the config file.
+    const dirty = spawnSync(
+      "git",
+      ["-C", baseDir, "status", "--porcelain", "--", relConfig],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (dirty.status !== 0 || dirty.stdout.trim().length > 0) return false;
+    const headRes = spawnSync(
+      "git",
+      ["-C", baseDir, "rev-parse", "--verify", "HEAD"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const localHead = headRes.status === 0 ? headRes.stdout.trim() : "";
+    if (!localHead) return false;
+    const baseSha = initialPr.base?.sha;
+    if (baseSha && localHead === baseSha) return true;
+    const defaultBranch = initialPr.base?.repo?.default_branch;
+    const compareApi = octokit.repos?.compareCommitsWithBasehead;
+    if (!defaultBranch || typeof compareApi !== "function") return false;
+    try {
+      const { data: cmp } = await compareApi({
+        owner: ref.owner,
+        repo: ref.repo,
+        basehead: `${localHead}...${defaultBranch}`,
+      });
+      return cmp.status === "ahead" || cmp.status === "identical";
+    } catch {
+      return false;
+    }
+  };
+
   if (isReviewCommand) {
     logger.info("Chat command: review", { delta: isDeltaReview });
     const ackId = await reply.post(
@@ -3064,9 +3116,10 @@ export async function handleComment(
         await reply.update(ackId, initialClosure);
         return [];
       }
-      // Load reviewers from the trusted base checkout BEFORE switching workdir
-      // to the PR head, so a PR branch cannot tamper with reviewer definitions
-      // or break older branches that predate `.loupe/config.json`.
+      // Verify base-checkout provenance and load reviewers BEFORE switching
+      // workdir to the PR head, so a PR branch cannot tamper with reviewer
+      // definitions or bypass the harness guard.
+      const trustedConfig = await verifyTrustedBaseCheckout();
       const prefetchedReviewers = config.configPath
         ? loadReviewers(config.configPath)
         : undefined;
@@ -3094,12 +3147,7 @@ export async function handleComment(
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
             prefetchedReviewers,
-            // Direct `pull_request_review_comment` workflows check out
-            // `refs/pull/N/merge` by default (PR head merged), whereas
-            // `issue_comment` and `workflow_dispatch` start on the base branch.
-            trustedConfig:
-              (config.rawEventName ?? config.eventName) !==
-              "pull_request_review_comment",
+            trustedConfig,
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },
@@ -3210,11 +3258,15 @@ export async function handleComment(
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
       let extraInstruction: string | undefined;
-      // Reviewer definitions are only ever read here, from the trusted base
-      // checkout, before runFix switches the working tree to the PR head.
+      // Reviewer definitions and checkout trust are captured BEFORE runFix
+      // switches the working tree to the PR head.
       let trustedReviewers: readonly Reviewer[] | undefined;
       let trustedReviewersFailed = false;
+      let initialCheckoutVerifiedBasePromise: Promise<boolean> | undefined;
       const preloadTrustedReviewers = (): void => {
+        if (!initialCheckoutVerifiedBasePromise) {
+          initialCheckoutVerifiedBasePromise = verifyTrustedBaseCheckout();
+        }
         if (!config.configPath || trustedReviewers || trustedReviewersFailed) {
           return;
         }
@@ -3275,14 +3327,15 @@ export async function handleComment(
               headSha: fixResult.headSha.slice(0, 9),
             },
           );
+          const trustedConfig = initialCheckoutVerifiedBasePromise
+            ? await initialCheckoutVerifiedBasePromise
+            : false;
           const outcomes = await runReviews(config, logger, {
             full: false,
             checkoutValid: true,
             checkedOutSha: fixResult.headSha,
             prefetchedReviewers: trustedReviewers,
-            trustedConfig:
-              (config.rawEventName ?? config.eventName) !==
-              "pull_request_review_comment",
+            trustedConfig,
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },

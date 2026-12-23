@@ -788,5 +788,14 @@ describe("safe GITHUB_STEP_SUMMARY trace output", () => {
     expect(scrubbedMany).toContain("before [REDACTED] after");
     expect(scrubbedMany).not.toContain("MIIEowIBAAKCAQEAsecret");
     expect(elapsedMs).toBeLessThan(500);
+
+    // Many BEGIN markers on a single long line (no newlines) must also stay linear.
+    const singleLinePrefix = "-----BEGIN CERTIFICATE----- ".repeat(10_000);
+    const t1 = Date.now();
+    const scrubbedSingleLine = redactTraceText(`${singleLinePrefix}${pem}`);
+    const singleLineMs = Date.now() - t1;
+    expect(scrubbedSingleLine).toContain("before [REDACTED] after");
+    expect(scrubbedSingleLine).not.toContain("MIIEowIBAAKCAQEAsecret");
+    expect(singleLineMs).toBeLessThan(500);
   });
 });
