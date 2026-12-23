@@ -1728,4 +1728,44 @@ describe("promptLayout and prewarmPrefix config", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("reads a shared promptFile once across reviewers so concurrent mutations cannot skew provenance bytes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-shared-prompt-once-"));
+    try {
+      const promptPath = join(dir, "shared.md");
+      const v1 = "Original shared prompt.\n";
+      const v2 = "Mutated shared prompt.\n";
+      writeFileSync(promptPath, v1);
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          reviewers: [
+            { name: "first", promptFile: "shared.md" },
+            { name: "second", promptFile: "./shared.md" },
+          ],
+        }),
+      );
+
+      let mutated = false;
+      const seen = new Map<string, Buffer>();
+      const reviewers = loadReviewers(cfgPath, {
+        onFileRead: (absPath, bytes, lexicalPath) => {
+          seen.set(absPath, bytes);
+          if (lexicalPath) seen.set(lexicalPath, bytes);
+          if (!mutated && absPath === promptPath) {
+            mutated = true;
+            writeFileSync(promptPath, v2);
+          }
+        },
+      });
+
+      expect(reviewers).toHaveLength(2);
+      expect(reviewers[0]?.guidance).toBe(v1);
+      expect(reviewers[1]?.guidance).toBe(v1);
+      expect(seen.get(promptPath)?.toString("utf8")).toBe(v1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

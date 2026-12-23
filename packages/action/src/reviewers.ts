@@ -931,6 +931,26 @@ export function loadReviewers(
   const topIncidentMemory = config.incidentMemoryFile
     ? readPrecedentsFromConfigDir(dir, config.incidentMemoryFile)
     : undefined;
+  // Cache promptFile reads per canonical path so multiple reviewers sharing a
+  // promptFile always decode and verify the exact same snapshot read once.
+  const promptReadCache = new Map<
+    string,
+    { readonly text: string; readonly bytes: Buffer }
+  >();
+  const readCachedPromptFile = (promptFile: string): string => {
+    const absPath = resolveWithin(dir, promptFile);
+    const lexicalPath = resolve(dir, promptFile);
+    const cached = promptReadCache.get(absPath);
+    if (cached) {
+      opts?.onFileRead?.(absPath, cached.bytes, lexicalPath);
+      return cached.text;
+    }
+    const bytes = readFileSync(absPath);
+    const text = bytes.toString("utf8");
+    promptReadCache.set(absPath, { text, bytes });
+    opts?.onFileRead?.(absPath, bytes, lexicalPath);
+    return text;
+  };
   return config.reviewers.map((r) => {
     const reviewerPrecedents = r.precedentsFile
       ? readPrecedentsFromConfigDir(dir, r.precedentsFile)
@@ -960,7 +980,7 @@ export function loadReviewers(
       guidance:
         r.prompt ??
         (!opts?.lazyPrompts && r.promptFile
-          ? readReviewerPromptFile(absConfigPath, r.promptFile, opts)
+          ? readCachedPromptFile(r.promptFile)
           : undefined),
       promptFile: r.promptFile,
       include: r.include,
