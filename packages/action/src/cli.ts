@@ -1583,8 +1583,13 @@ program
           readonly prefetchedPull:
             | Awaited<ReturnType<typeof fetchPullContext>>
             | undefined;
-        }): Promise<boolean> => {
-          if (!params.hasGuidance || params.files.length === 0) return false;
+        }): Promise<{
+          readonly untrusted: boolean;
+          readonly reason?: string;
+        }> => {
+          if (!params.hasGuidance || params.files.length === 0) {
+            return { untrusted: false };
+          }
           const trackedTargets = params.files.map((f) => {
             const inRepo = isPathInsideDir(repoRootAbs, f.absPath);
             const rel = toGitRelPath(f.absPath);
@@ -1592,17 +1597,44 @@ program
           });
           // Explicit files outside a usable repo checkout stay trusted.
           if (repoRootUsable && trackedTargets.every((t) => !t.inRepo)) {
-            return false;
+            return { untrusted: false };
           }
-          if (
-            !repoRootUsable ||
-            !params.checkoutValid ||
-            !params.verifiedHeadSha ||
-            params.prefetchedPull === undefined ||
-            params.prefetchedPull.filesTruncated === true ||
-            params.prefetchedPull.headSha !== params.verifiedHeadSha
-          ) {
-            return true;
+          if (!repoRootUsable) {
+            return {
+              untrusted: true,
+              reason: "could not determine a trusted git repository root",
+            };
+          }
+          if (!params.checkoutValid) {
+            return {
+              untrusted: true,
+              reason:
+                "agentic checkout verification did not run or failed (for example, --no-agentic mode)",
+            };
+          }
+          if (!params.verifiedHeadSha) {
+            return {
+              untrusted: true,
+              reason: "PR head commit could not be verified",
+            };
+          }
+          if (params.prefetchedPull === undefined) {
+            return {
+              untrusted: true,
+              reason: "shared PR context prefetch was unavailable",
+            };
+          }
+          if (params.prefetchedPull.filesTruncated === true) {
+            return {
+              untrusted: true,
+              reason: "PR changed-file list was truncated",
+            };
+          }
+          if (params.prefetchedPull.headSha !== params.verifiedHeadSha) {
+            return {
+              untrusted: true,
+              reason: "checked-out commit does not match live PR head",
+            };
           }
           const changedSet = new Set<string>();
           for (const file of params.prefetchedPull.files) {
@@ -1611,40 +1643,73 @@ program
           }
           for (const t of trackedTargets) {
             if (!t.inRepo) continue;
+            if (!t.rel || t.rel === ".." || t.rel.startsWith("../")) {
+              return {
+                untrusted: true,
+                reason: "guidance file path is outside the git repository root",
+              };
+            }
+            if (hasSymlinkAlongRepo(t.absPath)) {
+              return {
+                untrusted: true,
+                reason: "guidance file path traverses a symlink",
+              };
+            }
             if (
-              !t.rel ||
-              t.rel === ".." ||
-              t.rel.startsWith("../") ||
-              hasSymlinkAlongRepo(t.absPath) ||
               !verifyLoadedBytesAtCommit(
                 params.verifiedHeadSha,
                 t.rel,
                 t.loadedBytes,
-              ) ||
-              matchesPathInSet(t.rel, changedSet)
+              )
             ) {
-              return true;
+              return {
+                untrusted: true,
+                reason:
+                  "loaded guidance bytes do not match the committed file at the verified PR head",
+              };
+            }
+            if (matchesPathInSet(t.rel, changedSet)) {
+              return {
+                untrusted: true,
+                reason: "guidance file is modified by this PR",
+              };
             }
           }
           const immutableSet = await fetchImmutableChangedSet(
             params.prefetchedPull.baseSha,
             params.prefetchedPull.headSha,
           );
-          if (immutableSet === undefined) return true;
-          return trackedTargets.some(
-            (t) => t.inRepo && matchesPathInSet(t.rel, immutableSet),
-          );
+          if (immutableSet === undefined) {
+            return {
+              untrusted: true,
+              reason:
+                "immutable base/head comparison was unavailable or incomplete",
+            };
+          }
+          if (
+            trackedTargets.some(
+              (t) => t.inRepo && matchesPathInSet(t.rel, immutableSet),
+            )
+          ) {
+            return {
+              untrusted: true,
+              reason:
+                "guidance file is modified in the immutable base/head diff",
+            };
+          }
+          return { untrusted: false };
         };
 
         if (opts.config) {
           const configAbs = resolve(opts.config);
-          let capturedConfigBytes: Buffer | undefined;
-          try {
-            capturedConfigBytes = readFileSync(configAbs);
-          } catch {
-            capturedConfigBytes = undefined;
-          }
-          let reviewers = loadReviewers(opts.config);
+          const loadedGuidanceBytes = new Map<string, Buffer>();
+          let reviewers = loadReviewers(configAbs, {
+            onFileRead: (absPath, bytes, lexicalPath) => {
+              loadedGuidanceBytes.set(absPath, bytes);
+              if (lexicalPath) loadedGuidanceBytes.set(lexicalPath, bytes);
+            },
+          });
+          const capturedConfigBytes = loadedGuidanceBytes.get(configAbs);
           const configuredReviewers = reviewers.length;
           const results: ReviewResult[] = [];
           if (opts.reviewer) {
@@ -1663,14 +1728,9 @@ program
             const promptAbs = r.promptFile
               ? resolve(dirname(configAbs), r.promptFile)
               : undefined;
-            let capturedPromptBytes: Buffer | undefined;
-            if (promptAbs) {
-              try {
-                capturedPromptBytes = readFileSync(promptAbs);
-              } catch {
-                capturedPromptBytes = undefined;
-              }
-            }
+            const capturedPromptBytes = promptAbs
+              ? loadedGuidanceBytes.get(promptAbs)
+              : undefined;
             return {
               reviewer: r,
               promptAbs,
@@ -1754,29 +1814,42 @@ program
                 label: r.name,
                 agentic: reviewerOpts.agentic,
                 run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
-                  const untrustedGuidance = await evaluateCliGuidanceUntrusted({
+                  const guidanceFiles = [
+                    { absPath: configAbs, loadedBytes: capturedConfigBytes },
+                    ...(promptAbs
+                      ? [
+                          {
+                            absPath: promptAbs,
+                            loadedBytes: capturedPromptBytes,
+                          },
+                        ]
+                      : []),
+                  ];
+                  const guidanceTrust = await evaluateCliGuidanceUntrusted({
                     hasGuidance:
                       reviewerOpts.guidance !== undefined ||
                       (reviewerOpts.pathInstructions?.length ?? 0) > 0,
-                    files: [
-                      { absPath: configAbs, loadedBytes: capturedConfigBytes },
-                      ...(promptAbs
-                        ? [
-                            {
-                              absPath: promptAbs,
-                              loadedBytes: capturedPromptBytes,
-                            },
-                          ]
-                        : []),
-                    ],
+                    files: guidanceFiles,
                     checkoutValid,
                     verifiedHeadSha,
                     prefetchedPull,
                   });
+                  if (guidanceTrust.untrusted) {
+                    logger.warn(
+                      "Custom guidance could not be verified as unmodified base-branch policy; replacing system guidance with the default prompt and fencing custom text as untrusted PR context",
+                      {
+                        reviewer: r.name,
+                        files: guidanceFiles.map((f) => f.absPath),
+                        reason: guidanceTrust.reason,
+                      },
+                    );
+                  }
                   return reviewPullRequest({
                     ...base,
                     ...reviewerOpts,
-                    ...(untrustedGuidance ? { untrustedGuidance: true } : {}),
+                    ...(guidanceTrust.untrusted
+                      ? { untrustedGuidance: true }
+                      : {}),
                     checkoutValid,
                     verifiedHeadSha,
                     ...(prefetchedPull ? { prefetchedPull } : {}),
@@ -1854,7 +1927,7 @@ program
             {
               agentic: opts.agentic,
               run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
-                const untrustedGuidance = singlePromptAbs
+                const guidanceTrust = singlePromptAbs
                   ? await evaluateCliGuidanceUntrusted({
                       hasGuidance: singleGuidanceText !== undefined,
                       files: [
@@ -1867,7 +1940,16 @@ program
                       verifiedHeadSha,
                       prefetchedPull,
                     })
-                  : false;
+                  : { untrusted: false };
+                if (guidanceTrust.untrusted && singlePromptAbs) {
+                  logger.warn(
+                    "Custom guidance could not be verified as unmodified base-branch policy; replacing system guidance with the default prompt and fencing custom text as untrusted PR context",
+                    {
+                      files: [singlePromptAbs],
+                      reason: guidanceTrust.reason,
+                    },
+                  );
+                }
                 return reviewPullRequest({
                   ...base,
                   checkoutValid,
@@ -1878,7 +1960,9 @@ program
                   reasoning,
                   profile,
                   guidance: singleGuidanceText,
-                  ...(untrustedGuidance ? { untrustedGuidance: true } : {}),
+                  ...(guidanceTrust.untrusted
+                    ? { untrustedGuidance: true }
+                    : {}),
                   precedentsText: settings.precedentsText,
                   hotspots: settings.hotspots,
                   incidentMemoryText: settings.incidentMemoryText,

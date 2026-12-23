@@ -176,6 +176,12 @@ tool-access directive, repo conventions, and the JSON output contract, plus a
 reasoning note when `reasoning` is set — so a custom prompt can't break parsing
 or trigger tool loops. Write
 only persona/priorities; never the JSON schema. See `examples/loupe-prompt.md`.
+When `--prompt-file` points inside a reviewed repository checkout, Loupe applies
+the same policy-isolation rules as `promptFile` in
+[docs/configuration.md](docs/configuration.md): unmodified base-branch files stay
+in the trusted system prompt, while PR-modified or unverified in-repo files (for
+example under `--no-agentic`) are fenced as untrusted PR context; explicit files
+outside a usable repo checkout remain trusted.
 
 ## GitHub integration
 

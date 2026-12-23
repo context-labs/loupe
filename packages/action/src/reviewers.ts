@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
   COMMENT_SCOPE_RE,
@@ -884,10 +884,21 @@ export function asDirs(
 export function readReviewerPromptFile(
   configPath: string,
   promptFile: string,
+  opts?: {
+    readonly onFileRead?: (
+      absPath: string,
+      bytes: Buffer,
+      lexicalPath?: string,
+    ) => void;
+  },
 ): string {
   // promptFile comes from the reviewed PR's config, so contain it to the
   // config's own directory before reading it as a reviewer system prompt.
-  return readFileSync(resolveWithin(dirname(configPath), promptFile), "utf8");
+  const dir = dirname(configPath);
+  const absPath = resolveWithin(dir, promptFile);
+  const bytes = readFileSync(absPath);
+  opts?.onFileRead?.(absPath, bytes, resolve(dir, promptFile));
+  return bytes.toString("utf8");
 }
 
 /**
@@ -898,11 +909,21 @@ export function readReviewerPromptFile(
  */
 export function loadReviewers(
   configPath: string,
-  opts?: { readonly lazyPrompts?: boolean },
+  opts?: {
+    readonly lazyPrompts?: boolean;
+    readonly onFileRead?: (
+      absPath: string,
+      bytes: Buffer,
+      lexicalPath?: string,
+    ) => void;
+  },
 ): Reviewer[] {
-  const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
+  const absConfigPath = resolve(configPath);
+  const configBytes = readFileSync(absConfigPath);
+  opts?.onFileRead?.(absConfigPath, configBytes, absConfigPath);
+  const raw: unknown = JSON.parse(configBytes.toString("utf8"));
   const config = configSchema.parse(raw);
-  const dir = dirname(configPath);
+  const dir = dirname(absConfigPath);
   const topSkills = config.skills ?? [];
   const topPrecedents = config.precedentsFile
     ? readPrecedentsFromConfigDir(dir, config.precedentsFile)
@@ -939,7 +960,7 @@ export function loadReviewers(
       guidance:
         r.prompt ??
         (!opts?.lazyPrompts && r.promptFile
-          ? readReviewerPromptFile(configPath, r.promptFile)
+          ? readReviewerPromptFile(absConfigPath, r.promptFile, opts)
           : undefined),
       promptFile: r.promptFile,
       include: r.include,

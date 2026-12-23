@@ -1699,4 +1699,33 @@ describe("promptLayout and prewarmPrefix config", () => {
       expect(() => loadSettings(config(invalid))).toThrow();
     }
   });
+
+  it("reports exact config and promptFile bytes via onFileRead in a single pass", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-on-file-read-"));
+    try {
+      const promptPath = join(dir, "code.md");
+      const promptText = "Check SQL migrations carefully.\n";
+      writeFileSync(promptPath, promptText);
+      const cfgPath = join(dir, ".loupe.json");
+      const cfgText = JSON.stringify({
+        reviewers: [{ name: "code", promptFile: "code.md" }],
+      });
+      writeFileSync(cfgPath, cfgText);
+
+      const seen = new Map<string, Buffer>();
+      const reviewers = loadReviewers(cfgPath, {
+        onFileRead: (absPath, bytes, lexicalPath) => {
+          seen.set(absPath, bytes);
+          if (lexicalPath) seen.set(lexicalPath, bytes);
+        },
+      });
+
+      expect(reviewers).toHaveLength(1);
+      expect(reviewers[0]?.guidance).toBe(promptText);
+      expect(seen.get(cfgPath)?.toString("utf8")).toBe(cfgText);
+      expect(seen.get(promptPath)?.toString("utf8")).toBe(promptText);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
