@@ -1598,7 +1598,15 @@ program
           }
           const lsTree = spawnSync(
             "git",
-            ["-C", repoRootAbs, "ls-tree", commitSha, "--", relGitPath],
+            [
+              "-C",
+              repoRootAbs,
+              "--literal-pathspecs",
+              "ls-tree",
+              commitSha,
+              "--",
+              relGitPath,
+            ],
             { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
           );
           if (lsTree.status !== 0) return false;

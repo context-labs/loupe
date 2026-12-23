@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { fetchPullContext } from "@loupe/core";
+import { fetchPullContext, makeOctokit } from "@loupe/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { program } from "../src/cli";
@@ -187,6 +187,79 @@ describe("review CLI guidance provenance", () => {
     expect(input.guidance).toBe("swapped target");
     expect(input.untrustedGuidance).toBe(true);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "verifies unchanged committed guidance whose filename starts with ':' using literal pathspecs",
+    async () => {
+      const colonPrompt = join(repo, ":policy.md");
+      writeFileSync(colonPrompt, "committed colon policy");
+      execFileSync("git", [
+        "-C",
+        repo,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/acme/app.git",
+      ]);
+      execFileSync("git", [
+        "-C",
+        repo,
+        "--literal-pathspecs",
+        "add",
+        "--",
+        ":policy.md",
+      ]);
+      execFileSync("git", [
+        "-C",
+        repo,
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "user.name=test",
+        "commit",
+        "-q",
+        "-m",
+        "add :policy.md",
+      ]);
+      const headSha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], {
+        encoding: "utf8",
+      }).trim();
+      vi.mocked(makeOctokit).mockReturnValueOnce({
+        pulls: {
+          get: vi.fn().mockResolvedValue({
+            data: { head: { sha: headSha, ref: "main" } },
+          }),
+        },
+        repos: {
+          compareCommitsWithBasehead: vi.fn().mockResolvedValue({
+            data: { files: [] },
+          }),
+        },
+      } as unknown as ReturnType<typeof makeOctokit>);
+      vi.mocked(fetchPullContext).mockResolvedValueOnce({
+        baseSha: headSha,
+        headSha,
+        files: [],
+        filesTruncated: false,
+      } as unknown as Awaited<ReturnType<typeof fetchPullContext>>);
+
+      await program.parseAsync(
+        [
+          "review",
+          "acme/app#1",
+          "--workdir",
+          repo,
+          "--prompt-file",
+          colonPrompt,
+        ],
+        { from: "user" },
+      );
+      expect(reviewPullRequest).toHaveBeenCalledOnce();
+      const input = vi.mocked(reviewPullRequest).mock.calls[0]![0];
+      expect(input.guidance).toBe("committed colon policy");
+      expect(input.untrustedGuidance).toBeUndefined();
+    },
+  );
 
   it.skipIf(process.platform !== "linux")(
     "keeps piped /dev/stdin --prompt-file guidance trusted on Linux even when cwd is inside the repo",
