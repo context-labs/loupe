@@ -73,6 +73,7 @@ import type { Config } from "./config";
 import {
   CombinedSummaryPublicationError,
   ReviewSignalAbortError,
+  ReviewSupersededError,
   runReviews,
   skipReasonText,
   type ReviewerOutcome,
@@ -3148,6 +3149,32 @@ export async function handleComment(
         });
       }
     } catch (err) {
+      if (err instanceof ReviewSupersededError) {
+        logger.info(
+          "Chat command stopped early after PR state change: review",
+          {
+            reason: err.reason,
+          },
+        );
+        if (err.reason === "head-moved" || err.reason === "pr-closed") {
+          const message =
+            err.reason === "head-moved"
+              ? "⏸️ Re-review superseded: a newer commit was pushed while this review was running."
+              : "⏹️ Re-review cancelled: this pull request was closed or merged.";
+          try {
+            await reply.update(ackId, message);
+          } catch (ackErr: unknown) {
+            logger.warn(
+              "Could not update superseded re-review acknowledgement",
+              {
+                error:
+                  ackErr instanceof Error ? ackErr.message : String(ackErr),
+              },
+            );
+          }
+        }
+        throw err;
+      }
       if (err instanceof ReviewSignalAbortError) {
         logger.warn("Chat command cancelled by termination signal: review", {
           signal: err.signal,
@@ -3306,6 +3333,16 @@ export async function handleComment(
             );
           }
         } catch (err: unknown) {
+          if (err instanceof ReviewSupersededError) {
+            logger.info(
+              "Automatic post-fix incremental re-review superseded; keeping fix reply intact",
+              {
+                headSha: fixResult.headSha.slice(0, 9),
+                reason: err.reason,
+              },
+            );
+            return;
+          }
           if (err instanceof ReviewSignalAbortError) {
             process.exitCode = err.exitCode;
             throw err;

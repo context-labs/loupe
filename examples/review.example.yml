@@ -1,9 +1,9 @@
 # Copy into a consuming repo as .github/workflows/loupe.yml, or reference loupe
-# as a reusable/required workflow at the org level. Three variants below.
+# as a reusable/required workflow at the org level. Five variants below.
 name: loupe
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read # optional: set contents: write if you want GITHUB_TOKEN to auto-resolve fixed threads via GraphQL
@@ -81,9 +81,94 @@ jobs:
           # cache-retention: short # optional: none | short | long (overrides .loupe.json; forced to none when prompt-cache is false)
           # prompt-layout: shared-prefix # optional: legacy (default) | shared-prefix (shares PR prefix and cache keys across concurrent reviewers/shards)
           # prewarm-prefix: true # optional: true | false (requires shared-prefix; defaults to true there, ignored under legacy)
+          # serialized-pr-lock: true # optional: enable ONLY when every Loupe job on this PR shares one cancel-in-progress: false concurrency group (Mode B)
+          # poll-interval-seconds: 15 # optional: conditional-GET PR watcher interval in seconds (0 disables proactive supersession polling)
         env:
           # only the secret value stays in the workflow; its NAME is in .loupe.json
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
           # Required when .loupe.json ships a whip provider block: loupe fails
           # closed on an unlisted provider host. Set it to your provider's host.
+          LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
+
+  # --- Variant E: Mode B serialized per-PR lock (graceful supersession) -----
+  # Recommended for multi-reviewer streaming setups: gate collapses rapid pushes
+  # while the review job holds a per-PR lock (`cancel-in-progress: false`). When
+  # a newer push arrives mid-run, Loupe's conditional-GET watcher detects it,
+  # aborts in-flight LLM calls, drains any in-flight publish, flushes completed
+  # reviewers' watermarks cleanly, cancels the superseded check run, and exits 0
+  # so the queued run starts immediately on the live PR head.
+  gate-mode-b:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: loupe-gate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    if: github.event.pull_request.draft == false
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - id: check
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: context.payload.pull_request.number,
+            });
+            core.setOutput(
+              "allowed",
+              pr.state === "open" && !pr.merged && !pr.draft ? "true" : "false",
+            );
+
+  review-mode-b:
+    needs: gate-mode-b
+    if: needs.gate-mode-b.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    concurrency:
+      group: loupe-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+      queue: max # prevents chat runs from evicting a queued review of the newest head
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    steps:
+      - name: Resolve live PR head
+        id: head
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: context.payload.pull_request.number,
+            });
+            if (pr.state !== "open" || pr.merged || pr.draft) {
+              core.setOutput("proceed", "false");
+              return;
+            }
+            core.setOutput("proceed", "true");
+            core.setOutput("sha", pr.head.sha);
+      - if: steps.head.outputs.proceed == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.head.outputs.sha }}
+          persist-credentials: false
+      - if: steps.head.outputs.proceed == 'true'
+        timeout-minutes: 20
+        uses: context-labs/loupe@v0
+        with:
+          config: .loupe.json
+          serialized-pr-lock: "true"
+          poll-interval-seconds: "15"
+        env:
+          INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
           LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net

@@ -779,4 +779,54 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("parses LOUPE_SERIALIZED_PR_LOCK and LOUPE_POLL_INTERVAL_SECONDS and uses exec bun in action.yml", () => {
+    const actionYml = readFileSync(
+      join(__dirname, "..", "..", "..", "action.yml"),
+      "utf8",
+    );
+    expect(actionYml).toContain("serialized-pr-lock:");
+    expect(actionYml).toContain(
+      "LOUPE_SERIALIZED_PR_LOCK: ${{ inputs.serialized-pr-lock }}",
+    );
+    expect(actionYml).toContain("poll-interval-seconds:");
+    expect(actionYml).toContain(
+      "LOUPE_POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}",
+    );
+    expect(actionYml).toContain("exec bun run packages/action/src/main.ts");
+
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-superseded-"));
+    try {
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_SERIALIZED_PR_LOCK", "");
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "");
+
+      const defaults = loadConfig();
+      expect(defaults.serializedPrLock).toBe(false);
+      expect(defaults.pollIntervalSeconds).toBe(15);
+
+      vi.stubEnv("LOUPE_SERIALIZED_PR_LOCK", "true");
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "0");
+      const custom = loadConfig();
+      expect(custom.serializedPrLock).toBe(true);
+      expect(custom.pollIntervalSeconds).toBe(0);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "-1");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "1.5");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "86401");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "3000000");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

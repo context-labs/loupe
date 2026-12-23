@@ -807,7 +807,7 @@ describe("runReviews streamingPublication mode", () => {
     },
   );
 
-  it("flushes a queued result after an empty peer while another reviewer is still running", async () => {
+  it("eagerly flushes a completed reviewer while an empty peer and slow reviewer are still settling", async () => {
     reset();
     const path = writeConfig([
       { name: "fast" },
@@ -831,19 +831,20 @@ describe("runReviews streamingPublication mode", () => {
     try {
       await vi.waitFor(() => expect(summaryCalls).toHaveLength(1));
       expect(summaryCalls[0]).toContain("summary fast");
-      expect(summaryCalls[0]).toContain(
-        "No in-scope changes since the last review.",
-      );
       expect(summaryCalls[0]).toContain("⏳ Running");
     } finally {
       release();
       await run;
     }
     expect(summaryCalls).toHaveLength(2);
+    expect(summaryCalls[1]).toContain("summary fast");
+    expect(summaryCalls[1]).toContain(
+      "No in-scope changes since the last review.",
+    );
     expect(summaryCalls[1]).not.toContain("⏳ Running");
   });
 
-  it("coalesces queued summaries and only deduplicates against successful publications", async () => {
+  it("eagerly upserts progressive summaries per completed reviewer and only deduplicates against successful publications", async () => {
     reset();
     const names = ["failed", "winner", "duplicate"];
     const finding = f(
@@ -866,9 +867,13 @@ describe("runReviews streamingPublication mode", () => {
       ["winner", 1],
       ["duplicate", 0],
     ]);
-    expect(summaryCalls).toHaveLength(1);
+    expect(summaryCalls).toHaveLength(3);
     expect(summaryCalls[0]).toContain("publish failed");
-    expect(summaryCalls[0]).not.toContain("⏳ Running");
+    expect(summaryCalls[0]).toContain("⏳ Running");
+    expect(summaryCalls[1]).toContain("summary winner");
+    expect(summaryCalls[2]).toContain("publish failed");
+    expect(summaryCalls[2]).toContain("summary winner");
+    expect(summaryCalls[2]).not.toContain("⏳ Running");
   });
 
   it("publishes fast reviewer before slow reviewer finishes, deduplicates slow against published findings, and removes all pending rows in final summary", async () => {
@@ -4379,7 +4384,7 @@ describe("runReviews native check run", () => {
     expect(params.head_sha).toBe(head);
     expect(params.name).toBe("Loupe Review");
     expect(params.conclusion).toBe("action_required");
-    expect(params.external_id).toBe("loupe-review");
+    expect(params.external_id).toBe("loupe-review:pr-7");
     expect(params.output.annotations.map((a) => a.annotation_level)).toEqual([
       "failure",
       "notice",
@@ -4701,7 +4706,7 @@ describe("runReviews native check run", () => {
         name: "Loupe Review",
         head_sha: head,
         status: "in_progress",
-        external_id: "loupe-review",
+        external_id: "loupe-review:pr-7",
         request: { retries: 0 },
       }),
     );
@@ -4713,7 +4718,7 @@ describe("runReviews native check run", () => {
         name: "Loupe Review",
         status: "completed",
         conclusion: "success",
-        external_id: "loupe-review",
+        external_id: "loupe-review:pr-7",
         request: { retries: 0, signal: expect.any(AbortSignal) },
       }),
     );
@@ -4828,7 +4833,7 @@ describe("runReviews native check run", () => {
         check_run_id: 703,
         status: "completed",
         conclusion: "failure",
-        external_id: "loupe-review",
+        external_id: "loupe-review:pr-7",
         output: expect.objectContaining({
           title: "Review failed",
           summary: expect.stringContaining("unexpected dismissal crash"),
@@ -5584,14 +5589,14 @@ describe("static scope pre-filtering and summary upsert coalescing", () => {
     expect(create).toHaveBeenCalledWith(
       expect.objectContaining({
         name: "Loupe Review [api-subrepo]",
-        external_id: "loupe-review:api-subrepo",
+        external_id: "loupe-review:api-subrepo:pr-7",
       }),
     );
     expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
         check_run_id: 811,
         name: "Loupe Review [api-subrepo]",
-        external_id: "loupe-review:api-subrepo",
+        external_id: "loupe-review:api-subrepo:pr-7",
       }),
     );
     expect(mockUpsertCombinedSummary).toHaveBeenCalledWith(

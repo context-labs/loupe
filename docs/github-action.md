@@ -180,6 +180,7 @@ concurrent workflows on the same PR; overrides `.loupe.json`), `dir`,
 `.loupe.json`, and when `true` publishes each reviewer as soon as it finishes
 and updates the combined summary progressively), `patch-id-skip` (`off` | `shadow` | `on`; overrides `.loupe.json` `incremental.patchIdSkip`, defaults to `shadow`; workflow env `LOUPE_PATCH_ID_SKIP` takes highest precedence so `LOUPE_PATCH_ID_SKIP=off` always acts as an emergency kill switch even when `patch-id-skip: on` is set), `prompt-cache` (default
 `true`), `cache-retention` (`none` | `short` | `long`; overrides top-level, per-reviewer, and per-leg `.loupe.json` settings, always forced to `none` when `prompt-cache` is `false`, and preserves workflow-level `env.LOUPE_CACHE_RETENTION` when omitted), `prompt-layout` (`legacy` default | `shared-prefix`; overrides per-reviewer and top-level `.loupe.json`, and preserves workflow-level `env.LOUPE_PROMPT_LAYOUT` when omitted), `prewarm-prefix` (`true` | `false`; requires `prompt-layout: shared-prefix`, defaults to `true` there and is ignored under `legacy`; overrides per-reviewer and top-level `.loupe.json`, and preserves workflow-level `env.LOUPE_PREWARM_PREFIX` when omitted), `prior-comments` (default `resolve`),
+`serialized-pr-lock` (`true` | `false`, default `false`; enable ONLY when every Loupe review and chat job for the PR shares a single `cancel-in-progress: false` concurrency group, preferably with `queue: max` so chat and review runs queue instead of evicting each other, so Loupe can safely flush completed reviewers' watermarks on supersession without racing the next run), `poll-interval-seconds` (non-negative integer, default `15`; conditional-GET ETag polling interval in seconds for proactive supersession and PR-closure detection; set to `0` to disable),
 `github-token`. Each maps to a `LOUPE_*` env var (see below); config/prompt
 paths resolve against `GITHUB_WORKSPACE` (the checkout), not the action's own
 directory. Explicit Action inputs (`harness`, `dir`, `model`, `reasoning`,
@@ -258,7 +259,7 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`,
 `LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
 `.loupe.json` or `false`; `true` enables streaming publication),
-`LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`), `LOUPE_PROMPT_LAYOUT` (`legacy` | `shared-prefix`), `LOUPE_PREWARM_PREFIX` (`true` | `false`), `LOUPE_PREWARM_WAIT_TIMEOUT_MS` (non-negative integer ms; default `25000`, `0` skips waiting),
+`LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`), `LOUPE_PROMPT_LAYOUT` (`legacy` | `shared-prefix`), `LOUPE_PREWARM_PREFIX` (`true` | `false`), `LOUPE_PREWARM_WAIT_TIMEOUT_MS` (non-negative integer ms; default `25000`, `0` skips waiting), `LOUPE_SERIALIZED_PR_LOCK` (`true` | `false`, default `false`), `LOUPE_POLL_INTERVAL_SECONDS` (non-negative integer seconds, default `15`; `0` disables proactive ETag polling),
 `LOUPE_PATCH_ID_SKIP` (`off` | `shadow` | `on`; workflow env override and emergency kill switch taking precedence over `patch-id-skip` / `LOUPE_PATCH_ID_SKIP_INPUT` and `.loupe.json`),
 `LOUPE_PATCH_ID_SKIP_INPUT` (internal bridge for the `patch-id-skip` Action input so `LOUPE_PATCH_ID_SKIP=off` always wins),
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
@@ -328,9 +329,9 @@ at least one reviewer is scheduled to run, the Action creates an `in_progress`
 `publishReviewCheckRun` so the same check run finalizes in place on completion.
 All-skipped runs (title rules, empty scope, or unmatched `whenChanged`) publish
 the completed check run directly without starting an `in_progress` run. On
-`SIGINT` or `SIGTERM`, the Action aborts active reviewers, awaits best-effort
-`cancelled` check-run finalization under a 4-second cap, and exits with code
-`130` (`SIGINT`) or `143` (`SIGTERM`). If an uncaught error, abort, or mid-run
+`SIGINT` or `SIGTERM`, the Action aborts active reviewers immediately (`llmController`), drains any in-flight GitHub publish and awaits best-effort
+`cancelled` check-run finalization under a 5.5-second cap (`writeController`), and exits with code
+`130` (`SIGINT`) or `143` (`SIGTERM`). If the proactive ETag PR watcher detects a confirmed head move or PR close/merge, active LLM calls abort immediately, any in-flight write drains under a 25-second cap (flushing completed reviewers' watermarks once when `serialized-pr-lock: true` and the PR is still open), the owned check run concludes `cancelled`, and the Action exits `0` with `status=superseded` or `status=pr-closed` and `verdict=skipped`. If an uncaught error, abort, or mid-run
 PR close/merge/head move prevents normal publication after an `in_progress` run
 was created, a fail-open `finally` fallback closes that check run out of
 `in_progress` (`cancelled` on abort, termination signal, or PR state change;
@@ -368,13 +369,15 @@ read `steps.<id>.outputs.status`:
   run: echo "loupe was throttled; consider requeuing with backoff"
 ```
 
-`status` is one of `ok | degraded | quota | rate-limit | failed`:
+`status` is one of `ok | degraded | quota | rate-limit | superseded | pr-closed | failed`:
 
 - `ok`: review completed cleanly and was posted.
 - `degraded`: every reviewer completed and posted, but coverage was degraded (failed or invalid verification, diff-only fallback, dropped/fallback ensemble legs, malformed/salvaged output, or unavailable incremental history). The job still exits 0 while the Check Run concludes `neutral` (unless blockers trigger `action_required`).
 - `quota`: the provider rejected the call for a permanent billing or account quota reason (HTTP 402, payment required, insufficient balance, `insufficient_quota`, account billing limit). Per-minute/per-second transient quota messages (RPM/TPM/QPM/QPS) classify as `rate-limit`, not `quota`. The one-shot fallback is **not** retried for this kind, so it costs one call per reviewer, not two.
 - `rate-limit`: the provider throttled the call (HTTP 429, rate limit exceeded, or transient per-minute/per-second RPM/TPM/QPM/QPS quota limits). Also not retried via the mode-switch fallback.
-- `failed`: any other failure (harness crash, wall-clock or idle timeout, transient error, etc.). The agentic-to-one-shot fallback still runs for unclassified errors.
+- `superseded`: the proactive ETag PR watcher confirmed the PR head moved to a newer commit while the review was running; active LLM calls aborted early, the owned check run concluded `cancelled`, `verdict` is `skipped`, and the job exits `0`.
+- `pr-closed`: the proactive ETag PR watcher detected the PR was closed or merged while the review was running; active LLM calls aborted early with zero summary writes, the owned check run concluded `cancelled`, `verdict` is `skipped`, and the job exits `0`.
+- `failed`: any other failure (harness crash, wall-clock or idle timeout, transient error, or `SIGINT`/`SIGTERM` cancellation). The agentic-to-one-shot fallback still runs for unclassified errors.
 
 Four more outputs describe what the review found, on every exit path once the
 loupe entrypoint starts (PR review, `@loupe review`, other chat commands, and

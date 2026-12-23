@@ -12043,4 +12043,182 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
     expect(startedResolves).not.toContain("PRRT_DRAIN_4");
     expect(startedResolves).not.toContain("PRRT_DRAIN_5");
   });
+
+  it("blocks createReview inside postReview when admitMutation flips false after pre-write reads", async () => {
+    let allowMutation = true;
+    api = octokit({ threadPages: [[]] });
+    const origGraphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query, vars) => {
+      // Flip admitMutation false while postReview is fetching prior threads.
+      allowMutation = false;
+      return origGraphql(query, vars);
+    });
+    const finding = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Null deref",
+      body: "Dereferences null value.",
+    };
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Found issue",
+          findings: [finding],
+          concerns: [],
+          highlights: [],
+        },
+        [finding],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: "d".repeat(40),
+          fileCount: 1,
+          admitMutation: () => allowMutation,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.pulls.createReview).not.toHaveBeenCalled();
+  });
+
+  it("blocks updateReviewComment, resolveReviewThread, and dismissReview when admitMutation returns false", async () => {
+    const shaOld = "a".repeat(40);
+    const shaNew = "d".repeat(40);
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_FIXED_1",
+            path: "src/a.ts",
+            line: 10,
+            root: {
+              id: 501,
+              body: `🟡 **warning** Old finding\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: "loupe-bot",
+            },
+          },
+        ],
+      ],
+    });
+    // Flip admitMutation false before thread resolution in postReview (no new findings -> resolves fixed thread).
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        { summary: "Clean", findings: [], concerns: [], highlights: [] },
+        [],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          fileCount: 1,
+          refreshPaths: new Set(["src/a.ts"]),
+          admitMutation: () => false,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    const resolveThreadCalls = api.graphql.mock.calls.filter(([query]) =>
+      String(query).includes("resolveReviewThread"),
+    );
+    expect(resolveThreadCalls).toEqual([]);
+
+    // Kept-thread in-place edit is also blocked when admitMutation returns false.
+    const escalated = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Old finding",
+      body: "Old finding escalated to blocker.",
+    };
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Escalated",
+          findings: [escalated],
+          concerns: [],
+          highlights: [],
+        },
+        [escalated],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          fileCount: 1,
+          refreshPaths: new Set(["src/a.ts"]),
+          admitMutation: () => false,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.pulls.updateReviewComment).not.toHaveBeenCalled();
+
+    // dismissStaleLoupeRequestChanges stops before dismissReview when admitMutation returns false.
+    api = octokit({
+      login: "loupe[bot]",
+      reviews: [
+        {
+          id: 901,
+          state: "CHANGES_REQUESTED",
+          body: `<!-- loupe:review:code sha=${shaOld} -->`,
+          commit_id: shaOld,
+          user: { login: "loupe[bot]" },
+        },
+      ],
+      threadPages: [[]],
+    });
+    const dismissReview = vi.fn(async () => ({}));
+    const dismissApi = {
+      ...api,
+      pulls: {
+        ...api.pulls,
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: shaNew } },
+        })),
+        dismissReview,
+      },
+    };
+    const cleanSummaryBody = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "1 file",
+            takeaway: "Clean.",
+            sha: shaNew,
+            commitUrl: `https://github.com/context-labs/loupe/commit/${shaNew}`,
+            blockers: 0,
+            warnings: 0,
+            nits: 0,
+            clean: true,
+          },
+          content: `#### **code** · 1 file\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"1 file","takeaway":"Clean.","sha":"${shaNew}","blockers":0,"warnings":0,"nits":0,"clean":true} -->\n<!-- loupe:summary:code sha=${shaNew} -->`,
+        },
+      ],
+      ref,
+    );
+    const dismissResult = await dismissStaleLoupeRequestChanges(
+      dismissApi as never,
+      ref,
+      logger,
+      {
+        runHeadSha: shaNew,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        combinedSummaryBody: cleanSummaryBody,
+        requireCombinedSummary: true,
+        admitMutation: () => false,
+      },
+    );
+    expect(dismissResult.dismissedReviewIds).toEqual([]);
+    expect(dismissResult.skippedReason).toBe("superseded");
+    expect(dismissReview).not.toHaveBeenCalled();
+  });
 });

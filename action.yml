@@ -135,9 +135,17 @@ inputs:
     description: "Rebase-immune git patch-id incremental skip mode: off, shadow (default: logs telemetry without skipping), or on. Overrides .loupe.json and serves as a kill switch when set to off."
     required: false
     default: ""
+  serialized-pr-lock:
+    description: "Set true when the calling workflow serializes review and chat runs per PR (concurrency cancel-in-progress: false on a unified per-PR group). Enables one bounded post-supersession combined summary flush for reviewers that finished before the PR head moved."
+    required: false
+    default: "false"
+  poll-interval-seconds:
+    description: "Seconds between conditional ETag PR polls to detect head moves or PR close/merge early (default 15; set 0 to disable proactive ETag polling)."
+    required: false
+    default: "15"
 outputs:
   status:
-    description: "Review outcome a workflow can branch on: ok | degraded | quota | rate-limit | failed."
+    description: "Review outcome a workflow can branch on: ok | degraded | quota | rate-limit | superseded | pr-closed | failed."
     value: ${{ steps.loupe-run.outputs.status }}
   verdict:
     description: "Review verdict: clean | nits | warnings | changes_requested | skipped | degraded | failed. Precedence: changes_requested > failed > degraded > skipped > warnings > nits > clean."
@@ -204,4 +212,6 @@ runs:
         LOUPE_PATCH_ID_SKIP: ${{ env.LOUPE_PATCH_ID_SKIP }}
         LOUPE_PROMPT_LAYOUT: ${{ inputs.prompt-layout || env.LOUPE_PROMPT_LAYOUT }}
         LOUPE_PREWARM_PREFIX: ${{ inputs.prewarm-prefix || env.LOUPE_PREWARM_PREFIX }}
-      run: bun run packages/action/src/main.ts
+        LOUPE_SERIALIZED_PR_LOCK: ${{ inputs.serialized-pr-lock }}
+        LOUPE_POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
+      run: exec bun run packages/action/src/main.ts

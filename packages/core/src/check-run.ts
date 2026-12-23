@@ -27,15 +27,27 @@ export const MAX_CHECK_RUN_ANNOTATIONS = 50;
 export const CHECK_RUN_EXTERNAL_ID = "loupe-review";
 
 /**
- * Compute the GitHub Check Run `external_id` for an optional `commentScope`,
- * isolating concurrent workflows on the same PR while keeping unscoped runs
- * byte-identical to `CHECK_RUN_EXTERNAL_ID`.
+ * Compute the GitHub Check Run `external_id` for an optional `commentScope`
+ * and optional `pullNumber`. Including `pullNumber` isolates stacked PRs or
+ * multiple PRs sharing a commit SHA while keeping calls without `pullNumber`
+ * byte-identical to `CHECK_RUN_EXTERNAL_ID` / `loupe-review:<scope>`.
  */
-export function checkRunExternalId(scope?: string): string {
+export function checkRunExternalId(
+  scope?: string,
+  pullNumber?: number,
+): string {
   const normalized = normalizeCommentScope(scope);
-  return normalized
+  const base = normalized
     ? `${CHECK_RUN_EXTERNAL_ID}:${normalized}`
     : CHECK_RUN_EXTERNAL_ID;
+  if (
+    typeof pullNumber === "number" &&
+    Number.isInteger(pullNumber) &&
+    pullNumber > 0
+  ) {
+    return `${base}:pr-${pullNumber}`;
+  }
+  return base;
 }
 
 /**
@@ -690,6 +702,8 @@ export type CreateInProgressCheckRunOptions = {
   readonly name?: string;
   /** Optional `commentScope` isolating check-run name and `external_id`. */
   readonly scope?: string;
+  /** Optional PR number isolating check-run ownership across PRs sharing a SHA. */
+  readonly pullNumber?: number;
   readonly detailsUrl?: string;
   readonly title?: string;
   readonly summary?: string;
@@ -727,6 +741,8 @@ export type PublishCheckRunOptions = {
   readonly name?: string;
   /** Optional `commentScope` isolating check-run name and `external_id`. */
   readonly scope?: string;
+  /** Optional PR number isolating check-run ownership across PRs sharing a SHA. */
+  readonly pullNumber?: number;
   readonly detailsUrl?: string;
   /**
    * Final freshness gate run on the resolved head right before writing. A
@@ -766,6 +782,7 @@ type ListedCheckRun = {
   external_id?: string | null;
   status?: string | null;
   conclusion?: string | null;
+  pull_requests?: readonly { readonly number?: number }[] | null;
   output?: { annotations_count?: number; title?: string | null } | null;
 };
 
@@ -831,7 +848,7 @@ export async function createInProgressCheckRun(
 ): Promise<CreateInProgressCheckRunResult> {
   const { logger } = opts;
   const scope = normalizeCommentScope(opts.scope);
-  const externalId = checkRunExternalId(scope);
+  const externalId = checkRunExternalId(scope, opts.pullNumber);
   const name = opts.name?.trim() || formatCheckRunName({ scope });
   try {
     const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
@@ -913,7 +930,7 @@ export async function publishReviewCheckRun(
 ): Promise<CheckRunPublishResult> {
   const { logger } = opts;
   const scope = normalizeCommentScope(opts.scope);
-  const externalId = checkRunExternalId(scope);
+  const externalId = checkRunExternalId(scope, opts.pullNumber);
   const name = opts.name?.trim() || formatCheckRunName({ scope });
   try {
     const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
@@ -1198,4 +1215,228 @@ async function reconcileAmbiguousUpdate(
     skippedReason: "api-error",
     conclusion: expected.conclusion,
   };
+}
+
+export type ReconcileOrphanedCheckRunsOptions = {
+  readonly currentHeadSha: string;
+  readonly currentCheckRunId?: number;
+  /** Optional prior commit SHAs to inspect (most recent first). */
+  readonly priorHeadShas?: readonly string[];
+  /**
+   * When true, the caller holds a serialized per-PR workflow lock, so strictly
+   * older `in_progress` Loupe check runs on `currentHeadSha` (id < currentCheckRunId)
+   * are guaranteed orphaned and safe to cancel. When false, `currentHeadSha` is
+   * never touched so a live sibling run on the same SHA is never cancelled.
+   */
+  readonly serializedPrLock?: boolean;
+  readonly logger: Logger;
+  readonly name?: string;
+  readonly scope?: string;
+  readonly signal?: AbortSignal;
+  /** Maximum number of distinct prior SHAs to inspect (default 5). */
+  readonly maxPriorShas?: number;
+};
+
+export type ReconcileOrphanedCheckRunsResult = {
+  readonly cancelledIds: readonly number[];
+};
+
+type PullCommitsApi = {
+  readonly listCommits?: (params: Record<string, unknown>) => Promise<{
+    data: readonly { readonly sha?: unknown }[];
+  }>;
+};
+
+const DEFAULT_MAX_PRIOR_ORPHAN_SHAS = 5;
+
+/**
+ * Cancel orphaned `in_progress` / `queued` Loupe check runs left behind by a
+ * prior `SIGKILL`ed or abruptly terminated run.
+ *
+ * Safety rules:
+ * - Only touches check runs owned by Loupe for THIS PR and scope
+ *   (`external_id === checkRunExternalId(scope, ref.pull_number)`), and never
+ *   touches runs attached to a different PR in `pull_requests`.
+ * - Only inspects commits strictly BEFORE `currentHeadSha` in the PR commit
+ *   history (never newer commits pushed after `currentHeadSha`, and skipped
+ *   entirely if `currentHeadSha` is absent from `listCommits`).
+ * - Requires `currentCheckRunId` and enforces `run.id < currentCheckRunId` on
+ *   BOTH prior SHAs and `currentHeadSha` so a newer check run is never cancelled.
+ * - Never cancels a check run on `currentHeadSha` unless `serializedPrLock` is true.
+ * - Fail-open: API or permission errors are logged and never block the review.
+ */
+export async function reconcileOrphanedInProgressCheckRuns(
+  octokit: Octokit,
+  ref: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly pull_number?: number;
+  },
+  opts: ReconcileOrphanedCheckRunsOptions,
+): Promise<ReconcileOrphanedCheckRunsResult> {
+  const { logger } = opts;
+  const scope = normalizeCommentScope(opts.scope);
+  const externalId = checkRunExternalId(scope, ref.pull_number);
+  const name = opts.name?.trim() || formatCheckRunName({ scope });
+  const maxPriorShas = opts.maxPriorShas ?? DEFAULT_MAX_PRIOR_ORPHAN_SHAS;
+  const cancelledIds: number[] = [];
+
+  if (ref.pull_number === undefined || opts.currentCheckRunId === undefined) {
+    return { cancelledIds };
+  }
+  const currentCheckRunId = opts.currentCheckRunId;
+  const pullNumber = ref.pull_number;
+
+  const checks = (octokit as unknown as { checks?: ChecksApi } | undefined)
+    ?.checks;
+  if (
+    !checks ||
+    typeof checks.listForRef !== "function" ||
+    typeof checks.update !== "function"
+  ) {
+    return { cancelledIds };
+  }
+  const listForRef = checks.listForRef;
+  const updateCheck = checks.update;
+
+  const priorShas: string[] = [];
+  const seen = new Set<string>([opts.currentHeadSha]);
+  const pushSha = (sha: unknown): void => {
+    if (
+      typeof sha !== "string" ||
+      !/^[0-9a-f]{7,64}$/i.test(sha) ||
+      seen.has(sha) ||
+      priorShas.length >= maxPriorShas
+    ) {
+      return;
+    }
+    seen.add(sha);
+    priorShas.push(sha);
+  };
+
+  for (const sha of opts.priorHeadShas ?? []) {
+    pushSha(sha);
+  }
+
+  if (priorShas.length < maxPriorShas) {
+    const pulls = (octokit as unknown as { pulls?: PullCommitsApi } | undefined)
+      ?.pulls;
+    if (typeof pulls?.listCommits === "function") {
+      try {
+        opts.signal?.throwIfAborted();
+        const { data: commits } = await pulls.listCommits({
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: pullNumber,
+          per_page: 100,
+          request: {
+            retries: 0,
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          },
+        });
+        // Commits come oldest-first. Locate currentHeadSha and walk strictly
+        // backward so newer commits pushed after this run started are NEVER
+        // inspected or cancelled. If currentHeadSha is absent, skip listCommits.
+        const currentIdx = commits.findIndex(
+          (c) => c?.sha === opts.currentHeadSha,
+        );
+        if (currentIdx > 0) {
+          for (let i = currentIdx - 1; i >= 0; i--) {
+            pushSha(commits[i]?.sha);
+            if (priorShas.length >= maxPriorShas) break;
+          }
+        }
+      } catch (err: unknown) {
+        if (opts.signal?.aborted) return { cancelledIds };
+        logger.debug("Could not list PR commits for orphaned check cleanup", {
+          error: messageOf(err),
+        });
+      }
+    }
+  }
+
+  const cancelOrphansForRef = async (sha: string): Promise<void> => {
+    if (opts.signal?.aborted) return;
+    let runs: readonly ListedCheckRun[] = [];
+    try {
+      const { data } = await listForRef({
+        owner: ref.owner,
+        repo: ref.repo,
+        ref: sha,
+        check_name: name,
+        filter: "all",
+        per_page: 100,
+        request: {
+          retries: 0,
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        },
+      });
+      runs = data.check_runs ?? [];
+    } catch (err: unknown) {
+      if (opts.signal?.aborted) return;
+      logger.debug("Could not list check runs for orphan reconciliation", {
+        ref: sha.slice(0, 9),
+        error: messageOf(err),
+      });
+      return;
+    }
+
+    for (const run of runs) {
+      if (opts.signal?.aborted) return;
+      if (run.external_id !== externalId) continue;
+      if (run.status !== "in_progress" && run.status !== "queued") continue;
+      if (run.id >= currentCheckRunId) continue;
+      if (
+        Array.isArray(run.pull_requests) &&
+        run.pull_requests.some(
+          (p) => typeof p?.number === "number" && p.number !== pullNumber,
+        )
+      ) {
+        continue;
+      }
+      try {
+        await updateCheck({
+          owner: ref.owner,
+          repo: ref.repo,
+          check_run_id: run.id,
+          name,
+          status: "completed",
+          conclusion: "cancelled",
+          completed_at: new Date().toISOString(),
+          external_id: externalId,
+          output: {
+            title: "Review superseded",
+            summary:
+              "Superseded by a newer Loupe review run after the prior run terminated unexpectedly.",
+          },
+          request: {
+            retries: 0,
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          },
+        });
+        cancelledIds.push(run.id);
+        logger.info("Cancelled orphaned in-progress check run", {
+          name,
+          checkRunId: run.id,
+          ref: sha.slice(0, 9),
+        });
+      } catch (err: unknown) {
+        if (opts.signal?.aborted) return;
+        logger.debug("Could not cancel orphaned check run (fail-open)", {
+          checkRunId: run.id,
+          ref: sha.slice(0, 9),
+          error: messageOf(err),
+        });
+      }
+    }
+  };
+
+  for (const sha of priorShas) {
+    await cancelOrphansForRef(sha);
+  }
+  if (opts.serializedPrLock === true) {
+    await cancelOrphansForRef(opts.currentHeadSha);
+  }
+
+  return { cancelledIds };
 }
