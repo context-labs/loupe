@@ -4238,13 +4238,31 @@ describe("pi-tools security hardening (PR-head .gitignore bypass and git_inspect
       expect(textOf(res)).not.toContain("committed-env-secret-999");
     }
 
-    // `git diff <blob1> <blob2>` must also refuse bare blob operands.
+    // `git diff <blob1> <blob2>` and mixed `rev:path..blob` ranges must also refuse bare blob operands.
     const diffBlobRes = await gitInspect.execute("bad-diff-blob", {
       subcommand: "diff",
       args: [okBlobOid, envBlobOid],
     });
     expect(diffBlobRes.isError).toBe(true);
     expect(textOf(diffBlobRes)).not.toContain("committed-env-secret-999");
+
+    const mixedRangeRes = await gitInspect.execute("bad-diff-mixed-range", {
+      subcommand: "diff",
+      args: [`HEAD:src/ok.ts..${envBlobOid}`],
+    });
+    expect(mixedRangeRes.isError).toBe(true);
+    expect(textOf(mixedRangeRes)).not.toContain("committed-env-secret-999");
+
+    // Pre-aborted signal cancels git_inspect before running object probes.
+    const ac = new AbortController();
+    ac.abort();
+    const abortedRes = await gitInspect.execute(
+      "aborted-inspect",
+      { subcommand: "show", args: ["HEAD"] },
+      ac.signal,
+    );
+    expect(abortedRes.isError).toBe(true);
+    expect(textOf(abortedRes)).toContain("aborted");
 
     // Legitimate non-sensitive rev:path remains allowed.
     const okRes = await gitInspect.execute("ok-show", {

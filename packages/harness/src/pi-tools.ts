@@ -3631,7 +3631,7 @@ function redactSensitiveGitOutput(
   return out.join("\n") + (trailingNewline ? "\n" : "");
 }
 
-function runGitInspect(
+async function runGitInspect(
   realBase: string,
   subcommand: AllowedGitSubcommand,
   rawArgs: readonly string[],
@@ -3644,9 +3644,7 @@ function runGitInspect(
   truncated: boolean;
 }> {
   if (!(ALLOWED_GIT_SUBCOMMANDS as readonly string[]).includes(subcommand)) {
-    return Promise.reject(
-      new Error(`Disallowed git subcommand "${subcommand}"`),
-    );
+    throw new Error(`Disallowed git subcommand "${subcommand}"`);
   }
 
   const sepIdx = rawArgs.indexOf("--");
@@ -3659,12 +3657,12 @@ function runGitInspect(
   const jailedRelPaths: string[] = [];
   for (const p of combinedPaths) {
     if (/^:(?:\(|[!/^])/.test(p)) {
-      return Promise.reject(new Error(`Disallowed git pathspec magic "${p}"`));
+      throw new Error(`Disallowed git pathspec magic "${p}"`);
     }
     const resolved = resolveJailedPath(realBase, p);
     const lexicalAbs = resolve(realBase, p);
     if (!containsPath(realBase, lexicalAbs)) {
-      return Promise.reject(new Error(`Path "${p}" escapes workdir`));
+      throw new Error(`Path "${p}" escapes workdir`);
     }
     const rel = relative(realBase, lexicalAbs).replace(/\\/g, "/");
     const realRel = toDisplayRelPath(realBase, resolved);
@@ -3673,17 +3671,17 @@ function runGitInspect(
       isSensitivePath(rel) ||
       isSensitivePath(realRel)
     ) {
-      return Promise.reject(
-        new Error(`Refusing to inspect sensitive path "${p}"`),
-      );
+      throw new Error(`Refusing to inspect sensitive path "${p}"`);
     }
     jailedRelPaths.push(rel || ".");
   }
 
   if (!existsSync(join(realBase, ".git"))) {
-    return Promise.reject(
-      new Error("git_inspect requires workdir to be a repository root"),
-    );
+    throw new Error("git_inspect requires workdir to be a repository root");
+  }
+
+  if (signal?.aborted) {
+    throw new Error("git_inspect aborted");
   }
 
   const env: Record<string, string> = {
@@ -3698,24 +3696,99 @@ function runGitInspect(
     if (val !== undefined) env[key] = val;
   }
 
-  let dynamicNeutralizers: readonly GitConfigOverride[];
-  try {
-    dynamicNeutralizers = collectRepoGitNeutralizers(realBase, subcommand, env);
-  } catch (err) {
-    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
-  }
+  const dynamicNeutralizers = collectRepoGitNeutralizers(
+    realBase,
+    subcommand,
+    env,
+  );
 
   applyGitConfigOverrides(env, [
     ...STATIC_GIT_CONFIG_OVERRIDES,
     ...dynamicNeutralizers,
   ]);
 
-  // Refuse bare blob OIDs, annotated tags peeling to blobs, and range endpoints
-  // resolving to blobs on `git show` and `git diff` (which lack a validated
-  // `rev:path` checked against `isSensitivePath`). Fail closed whenever a
-  // resolved object's peeled type cannot be verified as non-blob.
+  const deadlineMs = Date.now() + GIT_TIMEOUT_MS;
+  const runGitProbeAsync = (
+    probeArgs: readonly string[],
+  ): Promise<{ readonly status: number | null; readonly stdout: string }> =>
+    new Promise((resolveProbe, rejectProbe) => {
+      if (signal?.aborted) {
+        rejectProbe(new Error("git_inspect aborted"));
+        return;
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        rejectProbe(
+          new Error(`git ${subcommand} timed out after ${GIT_TIMEOUT_MS}ms`),
+        );
+        return;
+      }
+      const probe = spawn("git", ["-C", realBase, ...probeArgs], {
+        cwd: realBase,
+        env,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      let out = "";
+      let settled = false;
+      const killProbe = (): void => {
+        try {
+          probe.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      };
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = (): void => {
+        killProbe();
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectProbe(new Error("git_inspect aborted"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => {
+        killProbe();
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectProbe(
+          new Error(`git ${subcommand} timed out after ${GIT_TIMEOUT_MS}ms`),
+        );
+      }, remainingMs);
+      timer.unref?.();
+      probe.stdout.on("data", (chunk: Buffer) => {
+        if (out.length < 4096) out += chunk.toString("utf8");
+      });
+      probe.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectProbe(err);
+      });
+      probe.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveProbe({ status: code, stdout: out });
+      });
+    });
+
+  // Refuse mixed `rev:path..blob` ranges, bare blob OIDs, annotated tags
+  // peeling to blobs, and range endpoints resolving to blobs on `git show` and
+  // `git diff` (which lack a validated `rev:path` checked against
+  // `isSensitivePath`). All probes share the inspection deadline and abort
+  // signal and fail closed whenever a resolved object's peeled type cannot be
+  // verified as non-blob.
   if (subcommand === "show" || subcommand === "diff") {
     for (const posArg of collectGitPositionalArgs(subcommand, flagArgs)) {
+      if (posArg.includes(":") && /\.\./.test(posArg)) {
+        throw new Error(
+          `Disallowed revision/range expression "${posArg}"; pass separate rev:path arguments instead`,
+        );
+      }
       const { hasRevPath } = extractGitRevPath(posArg);
       if (hasRevPath) continue;
       const rangeOperands = posArg
@@ -3724,16 +3797,12 @@ function runGitInspect(
         .filter(Boolean);
       const operands = rangeOperands.length > 0 ? rangeOperands : [posArg];
       for (const operand of operands) {
-        const peeled = spawnSync(
-          "git",
-          ["-C", realBase, "rev-parse", "--verify", "--quiet", `${operand}^{}`],
-          {
-            env,
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: 5_000,
-          },
-        );
+        const peeled = await runGitProbeAsync([
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          `${operand}^{}`,
+        ]);
         if (peeled.status !== 0) {
           // Could be a working-tree path (already validated by validateGitPositionalArg)
           // or an invalid revision (git will reject it directly).
@@ -3741,28 +3810,20 @@ function runGitInspect(
         }
         const peeledOid = peeled.stdout.trim();
         if (!peeledOid) {
-          return Promise.reject(
-            new Error(
-              `Refusing to inspect unverified git object "${posArg}"; specify a commit or rev:path instead`,
-            ),
+          throw new Error(
+            `Refusing to inspect unverified git object "${posArg}"; specify a commit or rev:path instead`,
           );
         }
-        const typeCheck = spawnSync(
-          "git",
-          ["-C", realBase, "cat-file", "-t", "--", peeledOid],
-          {
-            env,
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: 5_000,
-          },
-        );
+        const typeCheck = await runGitProbeAsync([
+          "cat-file",
+          "-t",
+          "--",
+          peeledOid,
+        ]);
         const objType = typeCheck.status === 0 ? typeCheck.stdout.trim() : "";
         if (typeCheck.status !== 0 || objType === "blob" || !objType) {
-          return Promise.reject(
-            new Error(
-              `Refusing to inspect bare git blob object "${posArg}"; specify a commit or rev:path instead`,
-            ),
+          throw new Error(
+            `Refusing to inspect bare git blob object "${posArg}"; specify a commit or rev:path instead`,
           );
         }
       }
@@ -3854,10 +3915,16 @@ function runGitInspect(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
+    const remainingInspectMs = deadlineMs - Date.now();
+    if (remainingInspectMs <= 0) {
+      fail(new Error(`git ${subcommand} timed out after ${GIT_TIMEOUT_MS}ms`));
+      killChild();
+      return;
+    }
     const timer = setTimeout(() => {
       killChild();
       fail(new Error(`git ${subcommand} timed out after ${GIT_TIMEOUT_MS}ms`));
-    }, GIT_TIMEOUT_MS);
+    }, remainingInspectMs);
     timer.unref?.();
 
     const append = (chunk: Buffer, target: "stdout" | "stderr"): void => {

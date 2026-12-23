@@ -2,6 +2,7 @@
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -1528,34 +1529,56 @@ program
               label: r.name,
               agentic: reviewerOpts.agentic,
               run: (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+                // Match `loadSettings` / `loadReviewers`, which resolve `--config`
+                // relative to process cwd (not `--workdir`).
                 const configAbs = opts.config
-                  ? resolve(opts.workdir, opts.config)
+                  ? resolve(opts.config)
                   : undefined;
+                const workdirAbs = resolve(opts.workdir);
                 const configRel = configAbs
-                  ? relative(resolve(opts.workdir), configAbs).replace(
-                      /\\/g,
-                      "/",
-                    )
+                  ? relative(workdirAbs, configAbs).replace(/\\/g, "/")
                   : undefined;
                 const configInWorkdir = Boolean(
                   configRel && !configRel.startsWith(".."),
                 );
-                const promptRel =
+                const promptAbs =
                   configAbs && r.promptFile
-                    ? relative(
-                        resolve(opts.workdir),
-                        resolve(dirname(configAbs), r.promptFile),
-                      ).replace(/\\/g, "/")
+                    ? resolve(dirname(configAbs), r.promptFile)
                     : undefined;
-                const changedSet = new Set(
-                  (prefetchedPull?.files ?? []).map((f) => f.path),
-                );
+                const promptRel = promptAbs
+                  ? relative(workdirAbs, promptAbs).replace(/\\/g, "/")
+                  : undefined;
+                const changedSet = new Set<string>();
+                for (const file of prefetchedPull?.files ?? []) {
+                  changedSet.add(file.path);
+                  if (file.previousPath) changedSet.add(file.previousPath);
+                }
                 const matchesChanged = (p: string | undefined): boolean => {
                   if (!p || p.startsWith("..")) return false;
                   if (changedSet.has(p)) return true;
                   const segs = p.split("/").filter(Boolean);
                   for (let i = 1; i < segs.length; i++) {
                     if (changedSet.has(segs.slice(0, i).join("/"))) return true;
+                  }
+                  return false;
+                };
+                const hasSymlinkAlong = (
+                  targetAbs: string | undefined,
+                ): boolean => {
+                  if (!targetAbs) return false;
+                  const rel = relative(workdirAbs, targetAbs).replace(
+                    /\\/g,
+                    "/",
+                  );
+                  if (!rel || rel.startsWith("..")) return false;
+                  let cur = workdirAbs;
+                  for (const part of rel.split("/").filter(Boolean)) {
+                    cur = join(cur, part);
+                    try {
+                      if (lstatSync(cur).isSymbolicLink()) return true;
+                    } catch {
+                      return true;
+                    }
                   }
                   return false;
                 };
@@ -1566,6 +1589,10 @@ program
                   (prefetchedPull === undefined ||
                     prefetchedPull.filesTruncated === true ||
                     !checkoutValid ||
+                    (verifiedHeadSha !== undefined &&
+                      prefetchedPull.headSha !== verifiedHeadSha) ||
+                    hasSymlinkAlong(configAbs) ||
+                    hasSymlinkAlong(promptAbs) ||
                     matchesChanged(configRel) ||
                     matchesChanged(promptRel));
                 return reviewPullRequest({
