@@ -5,11 +5,13 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { fetchPullContext } from "@loupe/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { program } from "../src/cli";
@@ -169,6 +171,22 @@ describe("review CLI guidance provenance", () => {
       expect(reviewPullRequest).not.toHaveBeenCalled();
     },
   );
+
+  it("fences --prompt-file when replaced with an external symlink before deferred read", async () => {
+    const repoPrompt = join(repo, "prompt.md");
+    const externalPrompt = join(policy, "external.md");
+    writeFileSync(repoPrompt, "original in-repo prompt");
+    writeFileSync(externalPrompt, "swapped target");
+    vi.mocked(fetchPullContext).mockImplementationOnce(async () => {
+      unlinkSync(repoPrompt);
+      symlinkSync(externalPrompt, repoPrompt);
+      throw new Error("offline");
+    });
+
+    const input = await review("--prompt-file", repoPrompt);
+    expect(input.guidance).toBe("swapped target");
+    expect(input.untrustedGuidance).toBe(true);
+  });
 
   it.skipIf(process.platform !== "linux")(
     "keeps piped /dev/stdin --prompt-file guidance trusted on Linux even when cwd is inside the repo",

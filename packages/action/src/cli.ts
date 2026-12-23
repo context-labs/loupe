@@ -2067,36 +2067,90 @@ program
             {
               agentic: opts.agentic,
               run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+                const resolvePromptTarget = (
+                  traversal:
+                    | ReturnType<typeof inspectSymlinkTraversal>
+                    | undefined,
+                ): string | undefined => {
+                  if (!opts.promptFile) return undefined;
+                  if (traversal?.isProcFdPipe) return resolve(opts.promptFile);
+                  try {
+                    return realpathSync.native(opts.promptFile);
+                  } catch {
+                    return undefined;
+                  }
+                };
+                const promptTraversalBeforeRead = opts.promptFile
+                  ? inspectSymlinkTraversal(opts.promptFile)
+                  : undefined;
+                const resolvedPromptBeforeRead = resolvePromptTarget(
+                  promptTraversalBeforeRead,
+                );
                 const singlePromptBytes = opts.promptFile
                   ? readFileSync(opts.promptFile)
                   : undefined;
-                const resolvedPromptAbs = opts.promptFile
-                  ? guidanceTraversal?.isProcFdPipe
-                    ? resolve(opts.promptFile)
-                    : realpathSync.native(opts.promptFile)
+                const promptTraversalAfterRead = opts.promptFile
+                  ? inspectSymlinkTraversal(opts.promptFile)
+                  : undefined;
+                const resolvedPromptAbs = resolvePromptTarget(
+                  promptTraversalAfterRead,
+                );
+                const singlePromptLexicalAbs = opts.promptFile
+                  ? resolve(opts.promptFile)
                   : undefined;
                 const singleGuidanceText = singlePromptBytes
                   ? singlePromptBytes.toString("utf8")
                   : undefined;
-                const guidanceTrust = resolvedPromptAbs
-                  ? await evaluateCliGuidanceUntrusted({
-                      hasGuidance: singleGuidanceText !== undefined,
-                      files: [
-                        {
-                          absPath: resolvedPromptAbs,
-                          loadedBytes: singlePromptBytes,
-                        },
-                      ],
-                      checkoutValid,
-                      verifiedHeadSha,
-                      prefetchedPull,
-                    })
-                  : { untrusted: false };
-                if (guidanceTrust.untrusted && resolvedPromptAbs) {
+                const singlePromptChanged = Boolean(
+                  opts.promptFile &&
+                  (!guidanceTraversal ||
+                    !promptTraversalBeforeRead ||
+                    !promptTraversalAfterRead ||
+                    hasUnverifiedTraversal(promptTraversalBeforeRead.parents) ||
+                    hasUnverifiedTraversal(promptTraversalAfterRead.parents) ||
+                    promptTraversalBeforeRead.isProcFdPipe !==
+                      guidanceTraversal.isProcFdPipe ||
+                    promptTraversalAfterRead.isProcFdPipe !==
+                      guidanceTraversal.isProcFdPipe ||
+                    !singlePromptAbs ||
+                    !resolvedPromptBeforeRead ||
+                    !resolvedPromptAbs ||
+                    resolvedPromptBeforeRead !== singlePromptAbs ||
+                    resolvedPromptAbs !== singlePromptAbs),
+                );
+                const guidanceTrust =
+                  opts.promptFile && !singlePromptChanged && resolvedPromptAbs
+                    ? await evaluateCliGuidanceUntrusted({
+                        hasGuidance: singleGuidanceText !== undefined,
+                        files: [
+                          {
+                            absPath: resolvedPromptAbs,
+                            ...(singlePromptLexicalAbs
+                              ? { lexicalPath: singlePromptLexicalAbs }
+                              : {}),
+                            loadedBytes: singlePromptBytes,
+                          },
+                        ],
+                        checkoutValid,
+                        verifiedHeadSha,
+                        prefetchedPull,
+                      })
+                    : opts.promptFile
+                      ? {
+                          untrusted: true,
+                          reason:
+                            "guidance path traversal or target changed before reading or could not be verified",
+                        }
+                      : { untrusted: false };
+                if (guidanceTrust.untrusted && opts.promptFile) {
                   logger.warn(
                     "Custom guidance could not be verified as unmodified base-branch policy; replacing system guidance with the default prompt and fencing custom text as untrusted PR context",
                     {
-                      files: [resolvedPromptAbs],
+                      files: [
+                        resolvedPromptAbs ??
+                          singlePromptLexicalAbs ??
+                          opts.promptFile,
+                      ],
                       reason: guidanceTrust.reason,
                     },
                   );
