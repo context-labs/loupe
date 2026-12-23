@@ -3392,13 +3392,32 @@ export async function handleComment(
             process.exitCode = err.exitCode;
             throw err;
           }
+          const errMessage = err instanceof Error ? err.message : String(err);
           logger.warn(
             "Automatic post-fix incremental re-review failed; keeping fix reply intact",
             {
               headSha: fixResult.headSha.slice(0, 9),
-              error: err instanceof Error ? err.message : String(err),
+              error: errMessage,
             },
           );
+          if (/Refusing untrusted PR config/i.test(errMessage)) {
+            try {
+              await reply.update(
+                replyCommentId,
+                `${pushed}\n\n⚠️ Automatic incremental re-review was refused because the initial checkout could not be verified for an unpinned non-\`pi\` harness. Pin \`harness: pi\` (and \`verify-harness: pi\`) or check out the default branch, then rerun with \`@loupe review delta\`.${modelFooter}`,
+              );
+            } catch (updateErr: unknown) {
+              logger.warn(
+                "Could not update fix reply with post-fix re-review refusal notice",
+                {
+                  error:
+                    updateErr instanceof Error
+                      ? updateErr.message
+                      : String(updateErr),
+                },
+              );
+            }
+          }
         }
       };
       // True when every target finding's reviewer sets `verifyCommand: false`.

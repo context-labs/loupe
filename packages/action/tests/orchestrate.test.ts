@@ -6208,6 +6208,41 @@ describe("runReviews untrusted PR-head harness guard", () => {
         ),
       ).rejects.toThrow(/initial chat checkout could not be verified/i);
       expect(mockProduce).not.toHaveBeenCalled();
+
+      // 5) Nested git checkout inside a non-git parent workspace: resolve Git
+      //    root from configPath so a PR-modified `.loupe/config.json` inside a
+      //    nested checkout cannot bypass the guard.
+      reset();
+      const nestedWorkspace = mkdtempSync(join(tmpdir(), "loupe-nested-ws-"));
+      try {
+        const subRepo = join(nestedWorkspace, "subrepo");
+        const nestedClone = spawnSync(
+          "git",
+          ["clone", "--depth", "1", "--no-local", originDir, subRepo],
+          { encoding: "utf8" },
+        );
+        expect(nestedClone.status, nestedClone.stderr).toBe(0);
+        const nestedCfgPath = join(subRepo, ".loupe", "config.json");
+        mockPullTitle = "feat: nested checkout modified config";
+        mockPullBaseSha = baseSha;
+        mockPullHeadSha = prHeadSha;
+        mockPullFiles = [".loupe/config.json"];
+        mockCompareFiles = [{ filename: ".loupe/config.json" }];
+        await expect(
+          runReviews(
+            {
+              ...baseConfig(nestedCfgPath, true),
+              workdir: nestedWorkspace,
+              harnessName: "whip",
+              explicitInputs: {},
+            },
+            logger as any,
+          ),
+        ).rejects.toThrow(/PR modifies the Loupe config file/i);
+        expect(mockProduce).not.toHaveBeenCalled();
+      } finally {
+        rmSync(nestedWorkspace, { recursive: true, force: true });
+      }
     } finally {
       rmSync(originDir, { recursive: true, force: true });
       rmSync(cloneDir, { recursive: true, force: true });

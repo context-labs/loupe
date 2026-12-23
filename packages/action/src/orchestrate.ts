@@ -2097,24 +2097,34 @@ async function runReviewsInner(
     }
     return false;
   };
-  // Verify that when `config.workdir` is a git checkout, its HEAD (or GitHub
-  // Actions synthetic pull_request merge commit second parent) aligns with
+  const resolveGitTopLevel = (dir: string): string | undefined => {
+    const res = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (res.status !== 0) return undefined;
+    const raw = res.stdout.replace(/\r?\n$/, "");
+    return raw && existsSync(raw) ? resolve(raw) : undefined;
+  };
+  // Verify that when a git checkout holds the config (including nested
+  // checkouts under `GITHUB_WORKSPACE`), its HEAD (or GitHub Actions synthetic
+  // pull_request merge commit second parent) aligns with
   // `prefetchedPull.headSha`. Read parent SHAs from the raw commit object so
   // shallow `fetch-depth: 1` merge clones (which graft away `HEAD^2`) still
   // verify cleanly.
   const inspectGitCheckout = (
-    workdir: string,
+    gitRoot: string | undefined,
     headSha: string | undefined,
   ): {
     readonly mismatched: boolean;
     readonly mergeBaseSha?: string;
   } => {
-    if (!headSha || !existsSync(join(workdir, ".git"))) {
+    if (!headSha || !gitRoot) {
       return { mismatched: false };
     }
     const headRes = spawnSync(
       "git",
-      ["-C", workdir, "rev-parse", "--verify", "HEAD"],
+      ["-C", gitRoot, "rev-parse", "--verify", "HEAD"],
       {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
@@ -2127,7 +2137,7 @@ async function runReviewsInner(
     // fetch-depth 1. The raw commit object still records them.
     const raw = spawnSync(
       "git",
-      ["-C", workdir, "cat-file", "commit", "HEAD"],
+      ["-C", gitRoot, "cat-file", "commit", "HEAD"],
       {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
@@ -2142,18 +2152,47 @@ async function runReviewsInner(
     if (parents[1] !== headSha) return { mismatched: true };
     return { mismatched: false, mergeBaseSha: parents[0] };
   };
-  const prModifiesConfig = isPathModifiedByPr(configFilePaths);
+  const configGitRoot = config.configPath
+    ? resolveGitTopLevel(dirname(resolve(config.configPath)))
+    : undefined;
+  const workdirGitRoot = resolveGitTopLevel(resolve(config.workdir));
+  const effectiveGitRoot = configGitRoot ?? workdirGitRoot;
+  const effectiveConfigRelPath =
+    config.configPath && effectiveGitRoot
+      ? relative(effectiveGitRoot, resolve(config.configPath)).replace(
+          /\\/g,
+          "/",
+        )
+      : undefined;
+  const configPathUnverifiable = Boolean(
+    config.configPath &&
+    effectiveGitRoot &&
+    (!effectiveConfigRelPath || effectiveConfigRelPath.startsWith("..")),
+  );
+  const effectiveConfigFilePaths = [
+    ...new Set([
+      ...configFilePaths,
+      ...(effectiveConfigRelPath && !effectiveConfigRelPath.startsWith("..")
+        ? [effectiveConfigRelPath]
+        : []),
+    ]),
+  ];
+  const prModifiesConfig = isPathModifiedByPr(effectiveConfigFilePaths);
   const configPathHasSymlink = Boolean(
-    config.configPath && hasSymlinkAlongPath(config.workdir, config.configPath),
+    config.configPath &&
+    (hasSymlinkAlongPath(config.workdir, config.configPath) ||
+      (effectiveGitRoot &&
+        hasSymlinkAlongPath(effectiveGitRoot, config.configPath))),
   );
   const gitCheckout = inspectGitCheckout(
-    config.workdir,
+    effectiveGitRoot,
     prefetchedPull?.headSha,
   );
   const checkoutRevisionUnverified =
     opts.checkoutValid === false ||
     (opts.checkedOutSha !== undefined &&
       prefetchedPull?.headSha !== opts.checkedOutSha) ||
+    configPathUnverifiable ||
     gitCheckout.mismatched;
 
   // Fail closed when a PR-head Loupe config (modified by the PR, symlinked,
@@ -2243,7 +2282,9 @@ async function runReviewsInner(
               if (f.previous_filename)
                 immutableChanged.add(f.previous_filename);
             }
-            if (isPathInChangedSet(configFilePaths, immutableChanged)) {
+            if (
+              isPathInChangedSet(effectiveConfigFilePaths, immutableChanged)
+            ) {
               untrustedReason = "the PR modifies the Loupe config file";
             }
           }
