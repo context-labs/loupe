@@ -315,6 +315,7 @@ export type Config = {
   /** Optional model override for pure JSON syntax repair calls. */
   readonly repairModel?: string;
   readonly guidance?: string;
+  readonly promptFile?: string;
   readonly configPath?: string;
   readonly reviewerFilter?: string;
   /** Optional scope slug isolating combined summaries, baselines, check runs, and stale-review dismissal. */
@@ -587,6 +588,9 @@ export function loadConfig(
     repairModel: explicitRepairModel ?? file.repairModel,
     guidance: env.LOUPE_PROMPT_FILE
       ? readFileSync(inWorkspace(env.LOUPE_PROMPT_FILE), "utf8")
+      : undefined,
+    promptFile: env.LOUPE_PROMPT_FILE
+      ? inWorkspace(env.LOUPE_PROMPT_FILE)
       : undefined,
     configPath,
     reviewerFilter: env.LOUPE_REVIEWER,

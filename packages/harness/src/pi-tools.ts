@@ -1193,13 +1193,13 @@ function isTrackedInGitSync(
   realGitRoot: string,
   relFromGitRoot: string,
   trackedCache?: Map<string, boolean>,
+  isDir = false,
 ): boolean {
   if (!relFromGitRoot || relFromGitRoot === ".") return true;
-  const cached = trackedCache?.get(relFromGitRoot);
+  const cacheKey = `${isDir ? "d" : "f"}\0${relFromGitRoot}`;
+  const cached = trackedCache?.get(cacheKey);
   if (cached !== undefined) return cached;
   const env = buildGitTrackedEnv(realGitRoot);
-  // `git ls-files --error-unmatch` works for both files and directories and
-  // needs no stdout buffering, avoiding maxBuffer overflows on large trees.
   const res = spawnSync(
     "git",
     [
@@ -1213,6 +1213,7 @@ function isTrackedInGitSync(
       "-c",
       "core.hooksPath=/dev/null",
       "ls-files",
+      "-z",
       "--error-unmatch",
       "--",
       relFromGitRoot,
@@ -1220,12 +1221,21 @@ function isTrackedInGitSync(
     {
       cwd: realGitRoot,
       env,
-      stdio: "ignore",
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
     },
   );
-  const tracked = !res.error && res.status === 0;
-  trackedCache?.set(relFromGitRoot, tracked);
+  let tracked = false;
+  if (!res.error && res.status === 0) {
+    if (isDir) {
+      tracked = true;
+    } else {
+      const entries = (res.stdout ?? "").split("\0").filter(Boolean);
+      tracked = entries.includes(relFromGitRoot);
+    }
+  }
+  trackedCache?.set(cacheKey, tracked);
   return tracked;
 }
 
@@ -1272,7 +1282,10 @@ export function createGitTrackedLookup(realGitRoot: string): GitTrackedLookup {
     const dirs = new Set<string>();
     for (const rawEntry of res.stdout.split("\0")) {
       if (!rawEntry) continue;
-      const entry = rawEntry.replace(/\\/g, "/");
+      // Preserve literal backslashes on POSIX so distinct filenames like
+      // `a\b.txt` and `a/b.txt` never collide in the tracked-file index.
+      const entry =
+        process.platform === "win32" ? rawEntry.replace(/\\/g, "/") : rawEntry;
       files.add(entry);
       let slashIdx = entry.indexOf("/");
       while (slashIdx !== -1) {
@@ -1286,9 +1299,11 @@ export function createGitTrackedLookup(realGitRoot: string): GitTrackedLookup {
 
   return {
     isTracked(relFromGitRoot: string, isDir: boolean): boolean {
-      const normalized = relFromGitRoot
-        .replace(/\\/g, "/")
-        .replace(/^\/+|\/+$/g, "");
+      const sepNormalized =
+        process.platform === "win32"
+          ? relFromGitRoot.replace(/\\/g, "/")
+          : relFromGitRoot;
+      const normalized = sepNormalized.replace(/^\/+|\/+$/g, "");
       if (!normalized || normalized === ".") return true;
       if (!loaded) loadBulk();
       if (trackedFiles && trackedDirs) {
@@ -1296,7 +1311,7 @@ export function createGitTrackedLookup(realGitRoot: string): GitTrackedLookup {
           ? trackedDirs.has(normalized) || trackedFiles.has(normalized)
           : trackedFiles.has(normalized);
       }
-      return isTrackedInGitSync(realGitRoot, normalized, fallbackCache);
+      return isTrackedInGitSync(realGitRoot, normalized, fallbackCache, isDir);
     },
   };
 }
@@ -1360,7 +1375,12 @@ function isPathGitignoredSync(
   if (opts?.checkTracked && gitInfo) {
     const tracked = opts.trackedLookup
       ? opts.trackedLookup.isTracked(relFromRoot, isDir)
-      : isTrackedInGitSync(gitInfo.realGitRoot, relFromRoot, opts.trackedCache);
+      : isTrackedInGitSync(
+          gitInfo.realGitRoot,
+          relFromRoot,
+          opts.trackedCache,
+          isDir,
+        );
     if (tracked) {
       return false;
     }
@@ -1526,6 +1546,8 @@ async function walkJailedFilesAsync(
   onFile: (absPath: string, relPath: string, st: Stats) => boolean,
   globMatcher?: (relPath: string) => boolean,
   gitInfo?: GitWorktreeInfo,
+  requireTracked = false,
+  sharedTrackedLookup?: GitTrackedLookup,
 ): Promise<void> {
   const visitedDirs = new Set<string>();
   const emittedFiles = new Set<string>();
@@ -1545,9 +1567,9 @@ async function walkJailedFilesAsync(
       : realBase;
   const initialRules = await collectAncestorGitignoreRules(ruleRoot, realStart);
 
-  const trackedLookup = gitInfo
-    ? createGitTrackedLookup(gitInfo.realGitRoot)
-    : undefined;
+  const trackedLookup =
+    sharedTrackedLookup ??
+    (gitInfo ? createGitTrackedLookup(gitInfo.realGitRoot) : undefined);
   const isTracked = (fullPath: string, isDir: boolean): boolean => {
     if (!gitInfo || !trackedLookup) return false;
     const relFromGitRoot = toDisplayRelPath(gitInfo.realGitRoot, fullPath);
@@ -1616,7 +1638,7 @@ async function walkJailedFilesAsync(
           insideIgnoredDir ||
           (rules.length > 0 && isGitignored(relFromRuleRoot, true, rules)) ||
           isExcludedByRepoRaw(fullPath, true);
-        if (dirIgnored && !isTracked(fullPath, true)) {
+        if ((requireTracked || dirIgnored) && !isTracked(fullPath, true)) {
           continue;
         }
         if (!(await visit(fullPath, rules, dirIgnored))) return false;
@@ -1631,7 +1653,7 @@ async function walkJailedFilesAsync(
           insideIgnoredDir ||
           (rules.length > 0 && isGitignored(relFromRuleRoot, false, rules)) ||
           isExcludedByRepoRaw(fullPath, false);
-        if (fileIgnored && !isTracked(fullPath, false)) {
+        if ((requireTracked || fileIgnored) && !isTracked(fullPath, false)) {
           continue;
         }
         if (globMatcher && !globMatcher(rel)) continue;
@@ -1671,7 +1693,10 @@ async function walkJailedFilesAsync(
               excludeRules,
             },
           );
-          if (targetIgnored && !isTracked(realEntry, true)) {
+          if (
+            (requireTracked || targetIgnored) &&
+            !isTracked(realEntry, true)
+          ) {
             continue;
           }
           const targetRules = await collectAncestorGitignoreRules(
@@ -1682,6 +1707,9 @@ async function walkJailedFilesAsync(
             return false;
           }
         } else if (st.isFile()) {
+          if (requireTracked && gitInfo && !isTracked(realEntry, false)) {
+            continue;
+          }
           if (
             isPathGitignoredSync(realBase, realEntry, false, gitInfo, {
               checkTracked: true,
@@ -1992,6 +2020,8 @@ async function runRgGrep(opts: {
   readonly ancestorIgnoreArgs?: readonly string[];
   readonly gitWorktreeInfo?: GitWorktreeInfo;
   readonly repoExcludeRules?: readonly GitignoreRule[];
+  readonly requireTracked?: boolean;
+  readonly trackedLookup?: GitTrackedLookup;
 }): Promise<RgGrepOutcome> {
   if (opts.signal?.aborted) {
     throw new Error("grep_files aborted");
@@ -2067,9 +2097,11 @@ async function runRgGrep(opts: {
       const matches: string[] = [];
       const matchedFiles = new Set<string>();
       const dirRuleCache = new Map<string, readonly GitignoreRule[]>();
-      const trackedLookup = opts.gitWorktreeInfo
-        ? createGitTrackedLookup(opts.gitWorktreeInfo.realGitRoot)
-        : undefined;
+      const trackedLookup =
+        opts.trackedLookup ??
+        (opts.gitWorktreeInfo
+          ? createGitTrackedLookup(opts.gitWorktreeInfo.realGitRoot)
+          : undefined);
       const hasRepoRootOutsideBase = Boolean(
         opts.gitWorktreeInfo &&
         opts.gitWorktreeInfo.realGitRoot !== opts.realBase &&
@@ -2175,6 +2207,16 @@ async function runRgGrep(opts: {
           if (!containsPath(opts.realBase, absCandidate)) return;
           relPath = toDisplayRelPath(opts.realBase, absCandidate);
           if (isSensitivePath(relPath)) return;
+          if (opts.requireTracked && opts.gitWorktreeInfo) {
+            if (!trackedLookup) return;
+            const relFromGitRoot = toDisplayRelPath(
+              opts.gitWorktreeInfo.realGitRoot,
+              absCandidate,
+            );
+            if (!trackedLookup.isTracked(relFromGitRoot, false)) {
+              return;
+            }
+          }
           if (searchRootIsIgnored) {
             if (!opts.gitWorktreeInfo || !trackedLookup) return;
             const relFromGitRoot = toDisplayRelPath(
@@ -2317,6 +2359,8 @@ async function runRgFind(opts: {
   readonly gitWorktreeInfo?: GitWorktreeInfo;
   readonly repoExcludeRules?: readonly GitignoreRule[];
   readonly skipGitignoreFilter?: boolean;
+  readonly requireTracked?: boolean;
+  readonly trackedLookup?: GitTrackedLookup;
 }): Promise<RgFindOutcome> {
   if (opts.signal?.aborted) {
     throw new Error("find_files aborted");
@@ -2352,9 +2396,11 @@ async function runRgFind(opts: {
         normalizedGlob && canPassGlobToRg(normalizedGlob),
       );
       const dirRuleCache = new Map<string, readonly GitignoreRule[]>();
-      const trackedLookup = opts.gitWorktreeInfo
-        ? createGitTrackedLookup(opts.gitWorktreeInfo.realGitRoot)
-        : undefined;
+      const trackedLookup =
+        opts.trackedLookup ??
+        (opts.gitWorktreeInfo
+          ? createGitTrackedLookup(opts.gitWorktreeInfo.realGitRoot)
+          : undefined);
       const hasRepoRootOutsideBase = Boolean(
         opts.gitWorktreeInfo &&
         opts.gitWorktreeInfo.realGitRoot !== opts.realBase &&
@@ -2453,6 +2499,16 @@ async function runRgFind(opts: {
           "/",
         );
         if (isSensitivePath(relPath)) return;
+        if (opts.requireTracked && opts.gitWorktreeInfo) {
+          if (!trackedLookup) return;
+          const relFromGitRoot = toDisplayRelPath(
+            opts.gitWorktreeInfo.realGitRoot,
+            absCandidate,
+          );
+          if (!trackedLookup.isTracked(relFromGitRoot, false)) {
+            return;
+          }
+        }
         if (!opts.skipGitignoreFilter) {
           if (searchRootIsIgnored) {
             if (!opts.gitWorktreeInfo || !trackedLookup) return;
@@ -2717,6 +2773,38 @@ function validateGitOptionValue(
   }
 }
 
+/**
+ * Extract the path component of a git `rev:path` (or `:N:path`) expression
+ * while tracking balanced `{...}` delimiters so colons inside revision syntax
+ * like `HEAD^{/:*}:.env` or `HEAD@{00:00}:.env` cannot hide a sensitive path.
+ */
+function extractGitRevPath(arg: string): {
+  readonly hasRevPath: boolean;
+  readonly revPath: string;
+} {
+  if (/^:[0-3]:/.test(arg)) {
+    return { hasRevPath: true, revPath: arg.slice(3) };
+  }
+  let braceDepth = 0;
+  for (let i = 0; i < arg.length; i++) {
+    const ch = arg[i];
+    if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth === 0) {
+        throw new Error(`Disallowed revision/path expression "${arg}"`);
+      }
+      braceDepth -= 1;
+    } else if (ch === ":" && braceDepth === 0) {
+      return { hasRevPath: true, revPath: arg.slice(i + 1) };
+    }
+  }
+  if (braceDepth !== 0) {
+    throw new Error(`Disallowed revision/path expression "${arg}"`);
+  }
+  return { hasRevPath: false, revPath: "" };
+}
+
 function validateGitPositionalArg(
   realBase: string,
   subcommand: AllowedGitSubcommand,
@@ -2735,15 +2823,31 @@ function validateGitPositionalArg(
   ) {
     throw new Error(`Disallowed path-like git argument "${arg}"`);
   }
-  if (/^:(?:\(|[!/^])/.test(arg)) {
+  if (/^:(?:\(|[!/^])/.test(arg) || arg.startsWith(":/")) {
     throw new Error(`Disallowed git pathspec magic "${arg}"`);
   }
-  const colonIdx = arg.indexOf(":");
-  if (colonIdx >= 0) {
-    const revPath = /^:[0-3]:/.test(arg)
-      ? arg.slice(3)
-      : arg.slice(colonIdx + 1);
-    if (revPath && isSensitivePath(revPath)) {
+  // Reject revision expressions combining `:` with `^{` or `@{` (e.g.
+  // `HEAD^{/:*}:.env` or `HEAD@{12:00}:.env`) so git's rev-parse grammar
+  // cannot smuggle a sensitive path past path validation.
+  if (arg.includes(":") && (arg.includes("^{") || arg.includes("@{"))) {
+    throw new Error(`Disallowed revision/path expression "${arg}"`);
+  }
+  const { hasRevPath, revPath } = extractGitRevPath(arg);
+  if (hasRevPath) {
+    const normalizedRevPath = revPath.replace(/^\.\//, "");
+    if (
+      revPath.startsWith("/") ||
+      revPath.startsWith("\\") ||
+      revPath.startsWith("~") ||
+      /(?:^|[\\/])\.\.(?:$|[\\/])/.test(revPath) ||
+      /(?:^|[\\/])\.git(?:$|[\\/])/i.test(normalizedRevPath)
+    ) {
+      throw new Error(`Disallowed path-like git argument "${arg}"`);
+    }
+    if (
+      (revPath && isSensitivePath(revPath)) ||
+      (normalizedRevPath && isSensitivePath(normalizedRevPath))
+    ) {
       throw new Error(`Refusing to inspect sensitive path "${arg}"`);
     }
   } else if (isSensitivePath(arg)) {
@@ -2766,6 +2870,35 @@ function validateGitPositionalArg(
       throw new Error(`Refusing to inspect sensitive path "${arg}"`);
     }
   }
+}
+
+/**
+ * Extract validated positional tokens from `flagArgs` (skipping flags and their
+ * separate value tokens).
+ */
+function collectGitPositionalArgs(
+  subcommand: AllowedGitSubcommand,
+  flagArgs: readonly string[],
+): string[] {
+  const allowed = ALLOWED_GIT_OPTIONS[subcommand];
+  const shorthands = ALLOWED_GIT_SHORTHANDS[subcommand];
+  const positionals: string[] = [];
+  for (let i = 0; i < flagArgs.length; i++) {
+    const arg = flagArgs[i];
+    if (arg === undefined) continue;
+    if (!arg.startsWith("-")) {
+      positionals.push(arg);
+      continue;
+    }
+    if (shorthands.some((re) => re.test(arg)) || arg.includes("=")) {
+      continue;
+    }
+    const spec = allowed[arg];
+    if (spec?.kind === "value") {
+      i += 1;
+    }
+  }
+  return positionals;
 }
 
 /**
@@ -3576,6 +3709,65 @@ function runGitInspect(
     ...STATIC_GIT_CONFIG_OVERRIDES,
     ...dynamicNeutralizers,
   ]);
+
+  // Refuse bare blob OIDs, annotated tags peeling to blobs, and range endpoints
+  // resolving to blobs on `git show` and `git diff` (which lack a validated
+  // `rev:path` checked against `isSensitivePath`). Fail closed whenever a
+  // resolved object's peeled type cannot be verified as non-blob.
+  if (subcommand === "show" || subcommand === "diff") {
+    for (const posArg of collectGitPositionalArgs(subcommand, flagArgs)) {
+      const { hasRevPath } = extractGitRevPath(posArg);
+      if (hasRevPath) continue;
+      const rangeOperands = posArg
+        .split(/\.\.\.?/)
+        .map((part) => part.replace(/^\^/, ""))
+        .filter(Boolean);
+      const operands = rangeOperands.length > 0 ? rangeOperands : [posArg];
+      for (const operand of operands) {
+        const peeled = spawnSync(
+          "git",
+          ["-C", realBase, "rev-parse", "--verify", "--quiet", `${operand}^{}`],
+          {
+            env,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+            timeout: 5_000,
+          },
+        );
+        if (peeled.status !== 0) {
+          // Could be a working-tree path (already validated by validateGitPositionalArg)
+          // or an invalid revision (git will reject it directly).
+          continue;
+        }
+        const peeledOid = peeled.stdout.trim();
+        if (!peeledOid) {
+          return Promise.reject(
+            new Error(
+              `Refusing to inspect unverified git object "${posArg}"; specify a commit or rev:path instead`,
+            ),
+          );
+        }
+        const typeCheck = spawnSync(
+          "git",
+          ["-C", realBase, "cat-file", "-t", "--", peeledOid],
+          {
+            env,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+            timeout: 5_000,
+          },
+        );
+        const objType = typeCheck.status === 0 ? typeCheck.stdout.trim() : "";
+        if (typeCheck.status !== 0 || objType === "blob" || !objType) {
+          return Promise.reject(
+            new Error(
+              `Refusing to inspect bare git blob object "${posArg}"; specify a commit or rev:path instead`,
+            ),
+          );
+        }
+      }
+    }
+  }
 
   const safetyFlags: string[] = [];
   if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
@@ -4491,6 +4683,29 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
   // abort + clear on any disk write attempt.
   const retainCrossCallScanCache =
     opts.readOnly && opts.immutableSnapshot === true;
+  // During read-only agentic PR reviews over an immutable git checkout, require
+  // files to be tracked in the git index so a PR-modified `.gitignore` (removing
+  // or negating ignore rules) can never expose untracked local files on disk.
+  const requireTrackedInGit = Boolean(
+    opts.readOnly && opts.immutableSnapshot === true && gitWorktreeInfo,
+  );
+  const snapshotTrackedLookup =
+    requireTrackedInGit && gitWorktreeInfo
+      ? createGitTrackedLookup(gitWorktreeInfo.realGitRoot)
+      : undefined;
+  const isUntrackedInSnapshot = (
+    resolvedPath: string,
+    isDir: boolean,
+  ): boolean => {
+    if (!snapshotTrackedLookup || !gitWorktreeInfo) return false;
+    if (!containsPath(gitWorktreeInfo.realGitRoot, resolvedPath)) return false;
+    const relFromGitRoot = toDisplayRelPath(
+      gitWorktreeInfo.realGitRoot,
+      resolvedPath,
+    );
+    if (!relFromGitRoot || relFromGitRoot === ".") return false;
+    return !snapshotTrackedLookup.isTracked(relFromGitRoot, isDir);
+  };
   // A caller-supplied shared cache is used only for immutable read-only
   // snapshots; mutable sessions always get private, write-invalidated stores.
   const sharedStores =
@@ -4918,6 +5133,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
       if (!st.isFile()) {
         return fail(`Not a regular file: ${path}`);
       }
+      if (!external && isUntrackedInSnapshot(resolved, false)) {
+        return fail(`Refusing to read untracked file in PR snapshot: ${path}`);
+      }
       if (
         !external &&
         isPathGitignoredSync(realBase, resolved, false, gitWorktreeInfo, {
@@ -5295,6 +5513,18 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
           !external &&
           rootRel &&
           rootRel !== "." &&
+          isUntrackedInSnapshot(searchRoot, rootStat.isDirectory())
+        ) {
+          return textResult(
+            `Refusing to search untracked path in PR snapshot: ${params.path ?? "."}`,
+            secrets,
+            true,
+          );
+        }
+        if (
+          !external &&
+          rootRel &&
+          rootRel !== "." &&
           isPathGitignoredSync(
             realBase,
             searchRoot,
@@ -5419,6 +5649,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                     ancestorIgnoreArgs: ancestorIgnore.args,
                     gitWorktreeInfo,
                     repoExcludeRules,
+                    requireTracked: requireTrackedInGit,
+                    trackedLookup: snapshotTrackedLookup,
                   });
                   if (rgOutcome.kind === "fallback") {
                     rgReturnedFallback = true;
@@ -5513,6 +5745,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                             realTarget,
                           );
                           if (isSensitivePath(displayRelPath)) continue;
+                          if (isUntrackedInSnapshot(realTarget, false)) {
+                            continue;
+                          }
                           if (
                             isPathGitignoredSync(
                               realBase,
@@ -5733,6 +5968,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               collectCandidate,
               globMatcher,
               gitWorktreeInfo,
+              requireTrackedInGit,
+              snapshotTrackedLookup,
             );
             candidateFilesCount = candidateFiles.length;
 
@@ -5923,6 +6160,17 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
         if (
           rootRel &&
           rootRel !== "." &&
+          isUntrackedInSnapshot(searchRoot, rootStat.isDirectory())
+        ) {
+          return textResult(
+            `Refusing to list untracked path in PR snapshot: ${params.path ?? "."}`,
+            secrets,
+            true,
+          );
+        }
+        if (
+          rootRel &&
+          rootRel !== "." &&
           isPathGitignoredSync(
             realBase,
             searchRoot,
@@ -5990,6 +6238,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                   ancestorIgnoreArgs: ancestorIgnore.args,
                   gitWorktreeInfo,
                   repoExcludeRules,
+                  requireTracked: requireTrackedInGit,
+                  trackedLookup: snapshotTrackedLookup,
                 });
                 if (rgOutcome.kind === "ok") {
                   found.push(...rgOutcome.found);
@@ -6033,6 +6283,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           realTarget,
                         );
                         if (isSensitivePath(displayRelPath)) continue;
+                        if (isUntrackedInSnapshot(realTarget, false)) continue;
                         if (
                           isPathGitignoredSync(
                             realBase,
@@ -6104,6 +6355,7 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                           realTarget,
                         );
                         if (isSensitivePath(displayRelPath)) continue;
+                        if (isUntrackedInSnapshot(realTarget, false)) continue;
                         if (
                           isPathGitignoredSync(
                             realBase,
@@ -6164,6 +6416,9 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
                               return false;
                             }
                             collected.push({ relPath, absPath });
+                            if (isUntrackedInSnapshot(absPath, false)) {
+                              return true;
+                            }
                             if (seen.has(relPath)) return true;
                             if (globMatcher && !globMatcher(relPath))
                               return true;
@@ -6246,6 +6501,8 @@ export function createPiTools(opts: CreatePiToolsOptions): PiToolList {
               },
               globMatcher,
               gitWorktreeInfo,
+              requireTrackedInGit,
+              snapshotTrackedLookup,
             );
           }
         }

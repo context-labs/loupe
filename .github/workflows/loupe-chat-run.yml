@@ -189,7 +189,25 @@ jobs:
       pull-requests: write
       checks: write
     steps:
-      - name: Materialize verified comment event payload
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install everystate (v0.4.6)
+        continue-on-error: true
+        run: |
+          tag="v0.4.6"
+          sha="aa98e9503c5f44e75746a0cbe6521a17f1f31537fef62820beb4550db4d12c9f"
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          echo "Installing everystate $tag"
+          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
+          echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
+          tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmpdir/everystate" "$HOME/.local/bin/everystate"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/everystate" --version || true
+      - name: Re-verify authorization and materialize comment event payload
         id: event
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -272,6 +290,17 @@ jobs:
                 `Commenter ${login} no longer has admin/maintain/write permission`,
               );
             }
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: pullNumber,
+            });
+            const expectedRepo = `${owner}/${repo}`.toLowerCase();
+            if (pr.head.repo?.full_name?.toLowerCase() !== expectedRepo) {
+              throw new Error(
+                `PR #${pullNumber} head repo '${pr.head.repo?.full_name ?? "unknown"}' failed TOCTOU same-repo check`,
+              );
+            }
             const outPath = path.join(
               process.env.RUNNER_TEMP,
               "loupe-chat-event.json",
@@ -303,24 +332,6 @@ jobs:
               mode: 0o600,
             });
             core.setOutput("path", outPath);
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install everystate (v0.4.6)
-        continue-on-error: true
-        run: |
-          tag="v0.4.6"
-          sha="aa98e9503c5f44e75746a0cbe6521a17f1f31537fef62820beb4550db4d12c9f"
-          tmpdir=$(mktemp -d)
-          trap 'rm -rf "$tmpdir"' EXIT
-          echo "Installing everystate $tag"
-          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/${tag}/everystate-linux-x64.tar.gz" -o "$tmpdir/everystate.tar.gz"
-          echo "${sha}  ${tmpdir}/everystate.tar.gz" | sha256sum -c -
-          tar -xzf "$tmpdir/everystate.tar.gz" -C "$tmpdir"
-          mkdir -p "$HOME/.local/bin"
-          install -m 0755 "$tmpdir/everystate" "$HOME/.local/bin/everystate"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/everystate" --version || true
       - name: Load loupe secrets from Infisical
         continue-on-error: true
         uses: Infisical/secrets-action@8802effbe453d0576cd923567dcc2c97a1f54058 # v1.0.15

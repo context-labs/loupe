@@ -1527,10 +1527,51 @@ program
             entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
               label: r.name,
               agentic: reviewerOpts.agentic,
-              run: (checkoutValid, verifiedHeadSha, prefetchedPull) =>
-                reviewPullRequest({
+              run: (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+                const configAbs = opts.config
+                  ? resolve(opts.workdir, opts.config)
+                  : undefined;
+                const configRel = configAbs
+                  ? relative(resolve(opts.workdir), configAbs).replace(
+                      /\\/g,
+                      "/",
+                    )
+                  : undefined;
+                const configInWorkdir = Boolean(
+                  configRel && !configRel.startsWith(".."),
+                );
+                const promptRel =
+                  configAbs && r.promptFile
+                    ? relative(
+                        resolve(opts.workdir),
+                        resolve(dirname(configAbs), r.promptFile),
+                      ).replace(/\\/g, "/")
+                    : undefined;
+                const changedSet = new Set(
+                  (prefetchedPull?.files ?? []).map((f) => f.path),
+                );
+                const matchesChanged = (p: string | undefined): boolean => {
+                  if (!p || p.startsWith("..")) return false;
+                  if (changedSet.has(p)) return true;
+                  const segs = p.split("/").filter(Boolean);
+                  for (let i = 1; i < segs.length; i++) {
+                    if (changedSet.has(segs.slice(0, i).join("/"))) return true;
+                  }
+                  return false;
+                };
+                const untrustedGuidance =
+                  configInWorkdir &&
+                  (reviewerOpts.guidance !== undefined ||
+                    (reviewerOpts.pathInstructions?.length ?? 0) > 0) &&
+                  (prefetchedPull === undefined ||
+                    prefetchedPull.filesTruncated === true ||
+                    !checkoutValid ||
+                    matchesChanged(configRel) ||
+                    matchesChanged(promptRel));
+                return reviewPullRequest({
                   ...base,
                   ...reviewerOpts,
+                  ...(untrustedGuidance ? { untrustedGuidance: true } : {}),
                   checkoutValid,
                   verifiedHeadSha,
                   ...(prefetchedPull ? { prefetchedPull } : {}),
@@ -1539,7 +1580,8 @@ program
                     : {}),
                   ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
-                }),
+                });
+              },
             })),
             onResult: (result, label) => {
               results.push(result);
