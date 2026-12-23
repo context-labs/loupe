@@ -136,6 +136,7 @@ describe("verifyCommandGlobs action-to-core integration", () => {
       repo: "r",
       pullNumber: 1,
       harnessName: "fake-harness",
+      explicitInputs: { harnessName: "fake-harness" as never },
       workdir,
       conventionPaths: [],
       providers: [],

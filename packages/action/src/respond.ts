@@ -73,6 +73,7 @@ import type { Config } from "./config";
 import {
   CombinedSummaryPublicationError,
   ReviewSignalAbortError,
+  ReviewSupersededError,
   runReviews,
   skipReasonText,
   type ReviewerOutcome,
@@ -84,7 +85,12 @@ const MENTION = /@loupe\b/i;
 
 type ReplySink = {
   readonly post: (body: string) => Promise<number>;
-  readonly update: (commentId: number, body: string) => Promise<void>;
+  readonly update: (
+    commentId: number,
+    body: string,
+    signal?: AbortSignal,
+    opts?: { readonly noRetry?: boolean },
+  ) => Promise<void>;
 };
 
 function makeReplySink(
@@ -99,9 +105,29 @@ function makeReplySink(
     return {
       post: (body) =>
         replyToReviewComment(octokit, ref, replyRootCommentId, body),
-      update: async (commentId, body) => {
+      update: async (commentId, body, signal, opts) => {
         if (typeof octokit.pulls?.updateReviewComment === "function") {
-          await updateReviewComment(octokit, ref, commentId, body);
+          if (signal || opts) {
+            await updateReviewComment(
+              octokit,
+              ref,
+              commentId,
+              body,
+              signal,
+              opts,
+            );
+          } else {
+            await updateReviewComment(octokit, ref, commentId, body);
+          }
+        } else if (signal || opts) {
+          await replyToReviewComment(
+            octokit,
+            ref,
+            replyRootCommentId,
+            body,
+            signal,
+            opts,
+          );
         } else {
           await replyToReviewComment(octokit, ref, replyRootCommentId, body);
         }
@@ -110,8 +136,10 @@ function makeReplySink(
   }
   return {
     post: (body) => postIssueComment(octokit, ref, body),
-    update: (commentId, body) =>
-      updateIssueComment(octokit, ref, commentId, body),
+    update: (commentId, body, signal, opts) =>
+      signal || opts
+        ? updateIssueComment(octokit, ref, commentId, body, signal, opts)
+        : updateIssueComment(octokit, ref, commentId, body),
   };
 }
 
@@ -3222,6 +3250,37 @@ export async function handleComment(
         });
       }
     } catch (err) {
+      if (err instanceof ReviewSupersededError) {
+        logger.info(
+          "Chat command stopped early after PR state change: review",
+          {
+            reason: err.reason,
+          },
+        );
+        if (err.reason === "head-moved" || err.reason === "pr-closed") {
+          const message =
+            err.reason === "head-moved"
+              ? "⏸️ Re-review superseded: a newer commit was pushed while this review was running."
+              : "⏹️ Re-review cancelled: this pull request was closed or merged.";
+          try {
+            // Bound the cancellation acknowledgement write strictly with no
+            // transport or throttle retries so a slow/rate-limited edit cannot
+            // hold a serialized PR lock open past 3s.
+            await reply.update(ackId, message, AbortSignal.timeout(3_000), {
+              noRetry: true,
+            });
+          } catch (ackErr: unknown) {
+            logger.warn(
+              "Could not update superseded re-review acknowledgement",
+              {
+                error:
+                  ackErr instanceof Error ? ackErr.message : String(ackErr),
+              },
+            );
+          }
+        }
+        throw err;
+      }
       if (err instanceof ReviewSignalAbortError) {
         logger.warn("Chat command cancelled by termination signal: review", {
           signal: err.signal,
@@ -3388,6 +3447,16 @@ export async function handleComment(
             );
           }
         } catch (err: unknown) {
+          if (err instanceof ReviewSupersededError) {
+            logger.info(
+              "Automatic post-fix incremental re-review superseded; keeping fix reply intact",
+              {
+                headSha: fixResult.headSha.slice(0, 9),
+                reason: err.reason,
+              },
+            );
+            return;
+          }
           if (err instanceof ReviewSignalAbortError) {
             process.exitCode = err.exitCode;
             throw err;

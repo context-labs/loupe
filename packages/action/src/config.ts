@@ -125,6 +125,10 @@ const envSchema = z.object({
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
   LOUPE_PREWARM_WAIT_TIMEOUT_MS: optionalInput,
+  LOUPE_SERIALIZED_PR_LOCK: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => v === "true"),
+  LOUPE_POLL_INTERVAL_SECONDS: optionalInput,
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -161,6 +165,19 @@ export function asMaxComments(v: string | undefined): number | undefined {
   const n = Number(v);
   if (!Number.isInteger(n) || n <= 0) {
     throw new Error(`Invalid max-comments "${v}". Use a positive integer.`);
+  }
+  return n;
+}
+
+const MAX_POLL_INTERVAL_SECONDS = 86_400;
+
+function asPollIntervalSeconds(v: string | undefined): number {
+  if (v === undefined) return 15;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0 || n > MAX_POLL_INTERVAL_SECONDS) {
+    throw new Error(
+      `Invalid poll-interval-seconds "${v}". Use an integer from 0 to ${MAX_POLL_INTERVAL_SECONDS} (0 disables polling).`,
+    );
   }
   return n;
 }
@@ -375,6 +392,10 @@ export type Config = {
   readonly incidentMemoryText?: string;
   /** PR title regex patterns that fast-skip non-full runs. */
   readonly skipTitlePatterns?: readonly string[];
+  /** True when the workflow holds a serialized per-PR concurrency lock (`cancel-in-progress: false`). */
+  readonly serializedPrLock?: boolean;
+  /** Seconds between conditional ETag PR polls (default 15; 0 disables proactive polling). */
+  readonly pollIntervalSeconds?: number;
   readonly eventName?: string;
   readonly eventPath?: string;
 };
@@ -646,6 +667,8 @@ export function loadConfig(
     incidentMemoryFile: file.incidentMemoryFile,
     incidentMemoryText: file.incidentMemoryText,
     skipTitlePatterns: file.skipTitlePatterns,
+    serializedPrLock: env.LOUPE_SERIALIZED_PR_LOCK,
+    pollIntervalSeconds: asPollIntervalSeconds(env.LOUPE_POLL_INTERVAL_SECONDS),
     whipConfig: file.whip,
     eventName,
     eventPath,

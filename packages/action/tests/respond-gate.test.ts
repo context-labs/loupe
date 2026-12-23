@@ -322,6 +322,20 @@ vi.mock("../src/orchestrate", () => ({
       this.exitCode = signal === "SIGINT" ? 130 : 143;
     }
   },
+  ReviewSupersededError: class extends Error {
+    readonly reason: "head-moved" | "pr-closed";
+    readonly outcomes: readonly unknown[];
+    readonly exitCode = 0;
+    constructor(
+      reason: "head-moved" | "pr-closed",
+      outcomes: readonly unknown[] = [],
+    ) {
+      super(`Loupe review superseded (${reason})`);
+      this.name = "AbortError";
+      this.reason = reason;
+      this.outcomes = outcomes;
+    }
+  },
   skipReasonText: (r: string) => r,
 }));
 const { loadReviewers } = vi.hoisted(() => ({

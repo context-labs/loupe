@@ -162,12 +162,41 @@ export type PullContext = {
   readonly filesTruncated?: boolean;
 };
 
+const SUPERSEDED_MUTATION_ERROR_MESSAGE =
+  "Review superseded: mutation rejected";
+
+function createSupersededMutationError(): Error {
+  const err = new Error(SUPERSEDED_MUTATION_ERROR_MESSAGE);
+  err.name = "AbortError";
+  return err;
+}
+
+function isSupersededMutationError(err: unknown): boolean {
+  return (
+    err instanceof Error && err.message === SUPERSEDED_MUTATION_ERROR_MESSAGE
+  );
+}
+
 const ResilientOctokit = Octokit.plugin(
   (octokit) => {
     // Register inside both retry loops so even an already scheduled attempt
-    // checks cancellation before reaching the transport.
-    octokit.hook.before("request", (options) => {
-      options.request?.signal?.throwIfAborted();
+    // (including a plugin-throttling replay after a retry-after wait) checks
+    // cancellation and mutation admission right before reaching the transport.
+    octokit.hook.before("request", async (options) => {
+      const reqOpts = options.request as
+        | {
+            signal?: AbortSignal;
+            admitMutation?: () => boolean;
+            admitRetry?: () => boolean | Promise<boolean>;
+          }
+        | undefined;
+      reqOpts?.signal?.throwIfAborted();
+      if (reqOpts?.admitMutation && !reqOpts.admitMutation()) {
+        throw createSupersededMutationError();
+      }
+      if (reqOpts?.admitRetry && !(await reqOpts.admitRetry())) {
+        throw createSupersededMutationError();
+      }
     });
     octokit.hook.error("request", (error, options) => {
       // A cancelled fetch can surface as a retryable HTTP 500.
@@ -179,8 +208,25 @@ const ResilientOctokit = Octokit.plugin(
   throttling,
 );
 
-function requestSignal(signal?: AbortSignal) {
-  return signal ? { request: { signal } } : {};
+function requestSignal(
+  signal?: AbortSignal,
+  opts?: {
+    readonly noRetry?: boolean;
+    readonly admitMutation?: () => boolean;
+    readonly admitRetry?: () => boolean | Promise<boolean>;
+  },
+) {
+  if (!signal && !opts?.noRetry && !opts?.admitMutation && !opts?.admitRetry) {
+    return {};
+  }
+  return {
+    request: {
+      ...(signal ? { signal } : {}),
+      ...(opts?.noRetry ? { retries: 0, noThrottleRetry: true } : {}),
+      ...(opts?.admitMutation ? { admitMutation: opts.admitMutation } : {}),
+      ...(opts?.admitRetry ? { admitRetry: opts.admitRetry } : {}),
+    },
+  };
 }
 
 const MAX_THROTTLE_RETRIES = 3;
@@ -212,8 +258,17 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
     },
     throttle: {
       onRateLimit: (retryAfter, options, _octokit, retryCount) => {
+        const reqOpts = options.request as
+          | {
+              signal?: AbortSignal;
+              noThrottleRetry?: boolean;
+              admitMutation?: () => boolean;
+            }
+          | undefined;
         const shouldRetry =
-          !options.request?.signal?.aborted &&
+          !reqOpts?.signal?.aborted &&
+          !reqOpts?.noThrottleRetry &&
+          (!reqOpts?.admitMutation || reqOpts.admitMutation()) &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub primary rate limit hit", {
@@ -226,8 +281,17 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
         return shouldRetry;
       },
       onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
+        const reqOpts = options.request as
+          | {
+              signal?: AbortSignal;
+              noThrottleRetry?: boolean;
+              admitMutation?: () => boolean;
+            }
+          | undefined;
         const shouldRetry =
-          !options.request?.signal?.aborted &&
+          !reqOpts?.signal?.aborted &&
+          !reqOpts?.noThrottleRetry &&
+          (!reqOpts?.admitMutation || reqOpts.admitMutation()) &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub secondary rate limit hit", {
@@ -656,9 +720,10 @@ export async function updateIssueComment(
   commentId: number,
   body: string,
   signal?: AbortSignal,
+  opts?: { readonly noRetry?: boolean },
 ): Promise<void> {
   await octokit.issues.updateComment({
-    ...requestSignal(signal),
+    ...requestSignal(signal, opts),
     owner: ref.owner,
     repo: ref.repo,
     comment_id: commentId,
@@ -3661,9 +3726,13 @@ export async function replyToReviewComment(
   rootCommentId: number,
   body: string,
   signal?: AbortSignal,
+  opts?: {
+    readonly noRetry?: boolean;
+    readonly admitMutation?: () => boolean;
+  },
 ): Promise<number> {
   const { data } = await octokit.pulls.createReplyForReviewComment({
-    ...requestSignal(signal),
+    ...requestSignal(signal, opts),
     owner: ref.owner,
     repo: ref.repo,
     pull_number: ref.pull_number,
@@ -3680,9 +3749,13 @@ export async function updateReviewComment(
   commentId: number,
   body: string,
   signal?: AbortSignal,
+  opts?: {
+    readonly noRetry?: boolean;
+    readonly admitMutation?: () => boolean;
+  },
 ): Promise<void> {
   await octokit.pulls.updateReviewComment({
-    ...requestSignal(signal),
+    ...requestSignal(signal, opts),
     owner: ref.owner,
     repo: ref.repo,
     comment_id: commentId,
@@ -3695,10 +3768,14 @@ export async function resolveReviewThread(
   octokit: Octokit,
   threadId: string,
   signal?: AbortSignal,
+  opts?: {
+    readonly noRetry?: boolean;
+    readonly admitMutation?: () => boolean;
+  },
 ): Promise<void> {
   await octokit.graphql(RESOLVE_THREAD_MUTATION, {
     threadId,
-    ...requestSignal(signal),
+    ...requestSignal(signal, opts),
   });
 }
 
@@ -3723,6 +3800,7 @@ const TRANSIENT_NETWORK_CODES = new Set([
  * returning an error. Never matches 4xx validation or permission errors.
  */
 function isTransientCreateReviewError(err: unknown): boolean {
+  if (isSupersededMutationError(err)) return false;
   const obj = err as {
     readonly status?: unknown;
     readonly code?: unknown;
@@ -3775,6 +3853,7 @@ export async function submitRequestChangesReview(
   onReviewCreated?: (reviewId: number) => void,
   scope?: string,
   signal?: AbortSignal,
+  admitMutation?: () => boolean,
 ): Promise<boolean> {
   const normalizedScope = normalizeCommentScope(scope);
   const trimmed = body.trim();
@@ -3857,6 +3936,13 @@ export async function submitRequestChangesReview(
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     signal?.throwIfAborted();
+    if (admitMutation && !admitMutation()) {
+      logger.debug(
+        "Skipping REQUEST_CHANGES createReview: run superseded before POST",
+        { attempt, headSha: headSha.slice(0, 7) },
+      );
+      return false;
+    }
     try {
       const created = await octokit.pulls.createReview({
         ...ref,
@@ -3865,8 +3951,14 @@ export async function submitRequestChangesReview(
         event: "REQUEST_CHANGES",
         comments: [],
         // Review creation is not idempotent: disable Octokit automatic retries
-        // and reconcile against GitHub before deciding whether to retry.
-        request: { retries: 0, ...(signal ? { signal } : {}) },
+        // and reconcile against GitHub before deciding whether to retry. Pass
+        // admitMutation so plugin-throttling still retries short 403/429 rate
+        // limits while blocking any replay if supersession latches during wait.
+        request: {
+          retries: 0,
+          ...(signal ? { signal } : {}),
+          ...(admitMutation ? { admitMutation } : {}),
+        },
       });
       const reviewId = (created as { data?: { id?: unknown } } | undefined)
         ?.data?.id;
@@ -3875,6 +3967,13 @@ export async function submitRequestChangesReview(
       }
       return true;
     } catch (err) {
+      if (isSupersededMutationError(err)) {
+        logger.debug(
+          "Skipping REQUEST_CHANGES createReview retry: run superseded before replay",
+          { attempt, headSha: headSha.slice(0, 7) },
+        );
+        return false;
+      }
       if (isOwnPullRequestRejection(err)) {
         logger.warn(
           "cannot request changes on own pull request; blocker upgrade stays visible in the comment",
@@ -4871,6 +4970,20 @@ async function hasActiveSelfRequestChanges(
  * still needs a fresh in-run `headSha`-stamped clearance on a blocking thread.
  * Best-effort.
  */
+function assertMutationAdmittedWith(
+  signal?: AbortSignal,
+  admitMutation?: () => boolean,
+): void {
+  signal?.throwIfAborted();
+  if (admitMutation && !admitMutation()) {
+    const abortErr = new Error(
+      "Review superseded: mutation rejected after termination latched",
+    );
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+}
+
 async function postStrandedClearedReply(
   octokit: Octokit,
   ref: PullRef,
@@ -4881,6 +4994,7 @@ async function postStrandedClearedReply(
   checkActiveRequestChanges?: () => Promise<boolean>,
   signal?: AbortSignal,
   isFresh?: () => Promise<boolean>,
+  admitMutation?: () => boolean,
 ): Promise<boolean> {
   if (t.lastSelfReplyBotClearance) {
     const needsFreshClearance =
@@ -4899,7 +5013,7 @@ async function postStrandedClearedReply(
     return false;
   }
   if (isFresh && !(await isFresh())) return false;
-  signal?.throwIfAborted();
+  assertMutationAdmittedWith(signal, admitMutation);
   try {
     await replyToReviewComment(
       octokit,
@@ -4907,9 +5021,11 @@ async function postStrandedClearedReply(
       t.rootCommentId,
       formatStrandedClearedReply(reason, headSha),
       signal,
+      admitMutation ? { admitMutation } : undefined,
     );
     return true;
   } catch (err) {
+    if (isSupersededMutationError(err)) throw err;
     logger.warn("Could not post stranded-cleared note on unresolvable thread", {
       thread: t.threadId,
       comment: t.rootCommentId,
@@ -4932,6 +5048,7 @@ async function postReopenSupersedeReply(
   logger: Logger,
   headSha?: string,
   signal?: AbortSignal,
+  admitMutation?: () => boolean,
 ): Promise<{ readonly ok: boolean; readonly posted: boolean }> {
   if (!t.hasPriorDismissalMarker) {
     return { ok: true, posted: false };
@@ -4956,9 +5073,11 @@ async function postReopenSupersedeReply(
       t.rootCommentId,
       formatDismissalSupersededReply(headSha),
       signal,
+      admitMutation ? { admitMutation } : undefined,
     );
     return { ok: true, posted: true };
   } catch (err) {
+    if (isSupersededMutationError(err)) throw err;
     logger.warn(
       "Could not post dismissal-superseded note on reopened thread; leaving thread open",
       {
@@ -4997,6 +5116,7 @@ async function cleanupPriorComments(
     /** Head SHA stamped on stranded-cleared replies. */
     readonly headSha?: string;
   },
+  admitMutation?: () => boolean,
 ): Promise<CleanupPriorResult> {
   // The snapshot can include blockers posted after the initial scope check.
   // Fail closed and stop the sweep as soon as its head is no longer current.
@@ -5033,16 +5153,17 @@ async function cleanupPriorComments(
   const sequentialFreshness = Boolean(strandedCleared?.headSha);
   const deleteOneComment = async (id: number): Promise<boolean> => {
     if (sequentialFreshness && !(await isFresh())) return false;
-    signal?.throwIfAborted();
+    assertMutationAdmittedWith(signal, admitMutation);
     try {
       await octokit.pulls.deleteReviewComment({
-        ...requestSignal(signal),
+        ...requestSignal(signal, admitMutation ? { admitMutation } : undefined),
         owner: ref.owner,
         repo: ref.repo,
         comment_id: id,
       });
       sweptCount += 1;
     } catch (err) {
+      if (isSupersededMutationError(err)) throw err;
       logger.warn("Could not delete a prior loupe comment", {
         comment: id,
         error: err instanceof Error ? err.message : String(err),
@@ -5130,7 +5251,7 @@ async function cleanupPriorComments(
       if (!forbiddenThisThread) {
         if (snap.hasPriorDismissalMarker) {
           if (sequentialFreshness && !(await isFresh())) return false;
-          signal?.throwIfAborted();
+          assertMutationAdmittedWith(signal, admitMutation);
           const supersede = await postReopenSupersedeReply(
             octokit,
             ref,
@@ -5138,6 +5259,7 @@ async function cleanupPriorComments(
             logger,
             strandedCleared?.headSha,
             signal,
+            admitMutation,
           );
           if (!supersede.ok) {
             return true;
@@ -5147,13 +5269,19 @@ async function cleanupPriorComments(
           }
         }
         if (sequentialFreshness && !(await isFresh())) return false;
-        signal?.throwIfAborted();
+        assertMutationAdmittedWith(signal, admitMutation);
         try {
-          await resolveReviewThread(octokit, snap.threadId, signal);
+          await resolveReviewThread(
+            octokit,
+            snap.threadId,
+            signal,
+            admitMutation ? { admitMutation } : undefined,
+          );
           sweptCount += 1;
           resolved = true;
           return true;
         } catch (err) {
+          if (isSupersededMutationError(err)) throw err;
           if (isResolveForbiddenError(err)) {
             if (viewerFalse) {
               markResolveForbiddenLatched(octokit, ref);
@@ -5192,6 +5320,7 @@ async function cleanupPriorComments(
               checkActiveRequestChanges,
               signal,
               isFresh,
+              admitMutation,
             ))
           ) {
             clearedByIndex[index] = snap.threadId;
@@ -8930,6 +9059,12 @@ export type PostReviewPublishMeta = {
  */
 export type PostReviewOptions = {
   readonly signal?: AbortSignal;
+  /**
+   * Optional strict admission predicate (Option 1C) evaluated immediately
+   * before every GitHub write mutation (`createReview`, thread reply, thread
+   * resolve). Returning `false` aborts without dispatching new mutations.
+   */
+  readonly admitMutation?: () => boolean;
   readonly reviewerName?: string;
   /** PR head SHA to stamp in the marker (for incremental review next time). */
   readonly headSha: string;
@@ -9274,6 +9409,14 @@ export type UpsertCombinedSummaryOptions = {
   readonly scope?: string;
   /** Receive the merged summary before attempting the GitHub write. */
   readonly onPreparedBody?: (body: string) => void;
+  /**
+   * Optional admission gate checked immediately before each GitHub write
+   * mutation. When it returns `false`, the write is rejected so a superseded
+   * or closed run cannot overwrite a newer summary after comment discovery.
+   */
+  readonly admitMutation?: (
+    stage?: "summary" | "cleanup",
+  ) => boolean | Promise<boolean>;
 };
 
 export type UpsertCombinedSummaryResult = {
@@ -10324,11 +10467,28 @@ export async function upsertCombinedSummary(
       .filter(Boolean)
       .join("\n\n");
   }
+  const assertSummaryMutationAdmitted = async (): Promise<void> => {
+    opts?.signal?.throwIfAborted();
+    if (opts?.admitMutation && !(await opts.admitMutation("summary"))) {
+      throw createSupersededMutationError();
+    }
+  };
   opts?.onPreparedBody?.(markedBody);
-  opts?.signal?.throwIfAborted();
+  await assertSummaryMutationAdmitted();
+  let summaryWriteAttempt = 0;
+  const admitSummaryMutation = opts?.admitMutation;
+  const summaryRequestOpts = admitSummaryMutation
+    ? {
+        admitRetry: async () => {
+          summaryWriteAttempt += 1;
+          if (summaryWriteAttempt === 1) return true;
+          return Boolean(await admitSummaryMutation("summary"));
+        },
+      }
+    : undefined;
   if (prior) {
     await octokit.issues.updateComment({
-      ...requestSignal(opts?.signal),
+      ...requestSignal(opts?.signal, summaryRequestOpts),
       owner: ref.owner,
       repo: ref.repo,
       comment_id: prior.id,
@@ -10336,7 +10496,7 @@ export async function upsertCombinedSummary(
     });
   } else {
     await octokit.issues.createComment({
-      ...requestSignal(opts?.signal),
+      ...requestSignal(opts?.signal, summaryRequestOpts),
       owner: ref.owner,
       repo: ref.repo,
       issue_number: ref.pull_number,
@@ -10368,10 +10528,18 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
         : consolidatedScopedCommentIds.has(comment.id)
           ? "> ℹ️ This scoped Loupe summary has been consolidated into the main summary."
           : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
-      opts?.signal?.throwIfAborted();
+      if (
+        opts?.signal?.aborted ||
+        (opts?.admitMutation && !(await opts.admitMutation("cleanup")))
+      ) {
+        break;
+      }
       try {
         await octokit.issues.updateComment({
-          ...requestSignal(opts?.signal),
+          ...requestSignal(
+            opts?.signal,
+            opts?.admitMutation ? { noRetry: true } : undefined,
+          ),
           owner: ref.owner,
           repo: ref.repo,
           comment_id: comment.id,
@@ -10387,10 +10555,18 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
         nodeId.length > 0 &&
         typeof octokit.graphql === "function"
       ) {
-        opts?.signal?.throwIfAborted();
+        if (
+          opts?.signal?.aborted ||
+          (opts?.admitMutation && !(await opts.admitMutation("cleanup")))
+        ) {
+          break;
+        }
         try {
           await octokit.graphql(MINIMIZE_COMMENT_MUTATION, {
-            ...requestSignal(opts?.signal),
+            ...requestSignal(
+              opts?.signal,
+              opts?.admitMutation ? { noRetry: true } : undefined,
+            ),
             subjectId: nodeId,
           });
         } catch {
@@ -10479,7 +10655,17 @@ export async function postReview(
   logger: Logger,
   opts: PostReviewOptions,
 ): Promise<string> {
-  opts.signal?.throwIfAborted();
+  const assertMutationAdmitted = (): void => {
+    opts.signal?.throwIfAborted();
+    if (opts.admitMutation && !opts.admitMutation()) {
+      const err = new Error(
+        "Review superseded: mutation rejected after termination latched",
+      );
+      err.name = "AbortError";
+      throw err;
+    }
+  };
+  assertMutationAdmitted();
   const policy = opts.priorComments ?? "resolve";
   const degraded = opts.diagnostics ? isDegraded(opts.diagnostics) : false;
   const commentScope = normalizeCommentScope(opts.commentScope);
@@ -10650,7 +10836,7 @@ export async function postReview(
           `Cannot re-flag still-active Loupe thread ${t.threadId} carrying a stale clearance reply`,
         );
       }
-      opts.signal?.throwIfAborted();
+      assertMutationAdmitted();
       try {
         await replyToReviewComment(
           octokit,
@@ -10658,6 +10844,9 @@ export async function postReview(
           t.rootCommentId,
           formatReflagReply(shortSha),
           opts.signal,
+          opts.admitMutation
+            ? { admitMutation: opts.admitMutation }
+            : undefined,
         );
       } catch (err) {
         logger.warn(
@@ -10713,7 +10902,7 @@ export async function postReview(
           },
         );
       } else {
-        opts.signal?.throwIfAborted();
+        assertMutationAdmitted();
         try {
           await replyToReviewComment(
             octokit,
@@ -10721,9 +10910,13 @@ export async function postReview(
             outdatedPrior.rootCommentId,
             formatReflagReply(shortSha),
             opts.signal,
+            opts.admitMutation
+              ? { admitMutation: opts.admitMutation }
+              : undefined,
           );
           reflagged = true;
         } catch (err) {
+          if (isSupersededMutationError(err)) throw err;
           logger.warn(
             "Could not re-flag reopened outdated thread carrying a prior dismissal marker; leaving thread open",
             {
@@ -10801,7 +10994,7 @@ export async function postReview(
             formatFixCallout: true,
           },
         );
-        opts.signal?.throwIfAborted();
+        assertMutationAdmitted();
         try {
           await updateReviewComment(
             octokit,
@@ -10809,8 +11002,12 @@ export async function postReview(
             entry.prior.rootCommentId,
             updatedBody,
             opts.signal,
+            opts.admitMutation
+              ? { admitMutation: opts.admitMutation }
+              : undefined,
           );
         } catch (err) {
+          if (isSupersededMutationError(err)) throw err;
           logger.warn("Could not update an existing loupe thread in place", {
             comment: entry.prior.rootCommentId,
             path: entry.finding.path,
@@ -11216,16 +11413,20 @@ export async function postReview(
         body: wantChanges || batch.length === 0 ? reviewTag : "",
         comments: batch.map((s) => s.comment),
       };
-      opts.signal?.throwIfAborted();
+      assertMutationAdmitted();
       try {
         const created = await octokit.pulls.createReview({
           ...payload,
           event: wantChanges ? "REQUEST_CHANGES" : "COMMENT",
           // Review creation is not idempotent: disable Octokit automatic retries
-          // so ambiguous 5xx/timeout errors reconcile before retrying missing items.
+          // so ambiguous 5xx/timeout errors reconcile before retrying missing
+          // items, while gating plugin-throttling replays on admitMutation.
           request: {
             retries: 0,
             ...(opts.signal ? { signal: opts.signal } : {}),
+            ...(opts.admitMutation
+              ? { admitMutation: opts.admitMutation }
+              : {}),
           },
         });
         if (typeof created?.data?.id === "number") {
@@ -11349,6 +11550,13 @@ export async function postReview(
         try {
           await submitBatch([], true);
         } catch (err) {
+          if (
+            err instanceof Error &&
+            (err.name === "AbortError" ||
+              (err as { code?: unknown }).code === "ABORT_ERR")
+          ) {
+            throw err;
+          }
           logger.warn(
             "Could not submit fallback REQUEST_CHANGES verdict after inline 422 recovery",
             { error: err instanceof Error ? err.message : String(err) },
@@ -11861,7 +12069,7 @@ export async function postReview(
   });
 
   if (!opts.deferSummary) {
-    opts.signal?.throwIfAborted();
+    assertMutationAdmitted();
     if (priorStandaloneSummary) {
       await octokit.issues.updateComment({
         ...requestSignal(opts.signal),
@@ -11880,7 +12088,7 @@ export async function postReview(
       });
     }
     for (const staleScoped of activeScopedToRetire) {
-      opts.signal?.throwIfAborted();
+      assertMutationAdmitted();
       try {
         await octokit.issues.updateComment({
           ...requestSignal(opts.signal),
@@ -11890,6 +12098,7 @@ export async function postReview(
           body: `${staleScoped.body}\n\n> ℹ️ Superseded by a full Loupe review.\n<!-- loupe:summary:stale -->`,
         });
       } catch (err) {
+        if (opts.signal?.aborted) throw err;
         logger.warn("Could not mark superseded scoped summary stale", {
           commentId: staleScoped.id,
           error: err instanceof Error ? err.message : String(err),
@@ -11939,7 +12148,7 @@ export async function postReview(
     const postReopenSupersede = (
       t: PriorThreadSnapshot,
     ): Promise<{ readonly ok: boolean; readonly posted: boolean }> => {
-      opts.signal?.throwIfAborted();
+      assertMutationAdmitted();
       return postReopenSupersedeReply(
         octokit,
         ref,
@@ -11947,6 +12156,7 @@ export async function postReview(
         logger,
         opts.headSha,
         opts.signal,
+        opts.admitMutation,
       );
     };
 
@@ -12013,7 +12223,7 @@ export async function postReview(
       verifiedToReply,
       THREAD_MUTATION_CONCURRENCY,
       async (verified) => {
-        opts.signal?.throwIfAborted();
+        assertMutationAdmitted();
         if (verified.prior.rootCommentId === undefined) return;
         try {
           await replyToReviewComment(
@@ -12022,9 +12232,13 @@ export async function postReview(
             verified.prior.rootCommentId,
             `✅ Verified fixed in \`${shortSha}\`.`,
             opts.signal,
+            opts.admitMutation
+              ? { admitMutation: opts.admitMutation }
+              : undefined,
           );
           repliedVerifiedIds.add(verified.prior.threadId);
         } catch (err) {
+          if (isSupersededMutationError(err)) throw err;
           logger.warn(
             "Could not post verified-fixed reply on resolved thread",
             {
@@ -12090,15 +12304,19 @@ export async function postReview(
               postedSupersede = supersede.posted;
             }
             if (canResolve) {
-              opts.signal?.throwIfAborted();
+              assertMutationAdmitted();
               try {
                 await resolveReviewThread(
                   octokit,
                   verified.prior.threadId,
                   opts.signal,
+                  opts.admitMutation
+                    ? { admitMutation: opts.admitMutation }
+                    : undefined,
                 );
                 resolved = true;
               } catch (err) {
+                if (isSupersededMutationError(err)) throw err;
                 if (isResolveForbiddenError(err)) {
                   markResolveForbidden(verified.prior.viewerCanResolve);
                   forbiddenThisThread = true;
@@ -12140,7 +12358,7 @@ export async function postReview(
                 "function" &&
               (await checkActiveRequestChanges())
             ) {
-              opts.signal?.throwIfAborted();
+              assertMutationAdmitted();
               try {
                 await replyToReviewComment(
                   octokit,
@@ -12148,9 +12366,13 @@ export async function postReview(
                   verified.prior.rootCommentId,
                   `✅ Verified fixed in \`${shortSha}\`.`,
                   opts.signal,
+                  opts.admitMutation
+                    ? { admitMutation: opts.admitMutation }
+                    : undefined,
                 );
                 clearedByIndex[index] = verified.prior.threadId;
               } catch (err) {
+                if (isSupersededMutationError(err)) throw err;
                 logger.warn(
                   "Could not refresh verified-fixed reply on unresolvable thread",
                   {
@@ -12168,13 +12390,18 @@ export async function postReview(
           // and any prior dismissal marker was already invalidated via
           // `formatReflagReply` before `pulls.createReview`, so resolve directly
           // without consulting an earlier forbidden latch.
+          assertMutationAdmitted();
           try {
             await resolveReviewThread(
               octokit,
               priorThread.threadId,
               opts.signal,
+              opts.admitMutation
+                ? { admitMutation: opts.admitMutation }
+                : undefined,
             );
           } catch (err) {
+            if (isSupersededMutationError(err)) throw err;
             if (isResolveForbiddenError(err)) {
               warnCannotResolveOnce(
                 priorThread.threadId,
@@ -12213,15 +12440,19 @@ export async function postReview(
               }
               postedSupersede = supersede.posted;
             }
-            opts.signal?.throwIfAborted();
+            assertMutationAdmitted();
             try {
               await resolveReviewThread(
                 octokit,
                 priorThread.threadId,
                 opts.signal,
+                opts.admitMutation
+                  ? { admitMutation: opts.admitMutation }
+                  : undefined,
               );
               resolved = true;
             } catch (err) {
+              if (isSupersededMutationError(err)) throw err;
               if (isResolveForbiddenError(err)) {
                 markResolveForbidden(priorThread.viewerCanResolve);
                 forbiddenLatchedAtFailure = isResolveForbiddenLatched(
@@ -12255,6 +12486,8 @@ export async function postReview(
                 opts.headSha,
                 checkActiveRequestChanges,
                 opts.signal,
+                undefined,
+                opts.admitMutation,
               )
             ) {
               clearedByIndex[index] = priorThread.threadId;
@@ -12292,7 +12525,15 @@ export async function postReview(
       if (id !== undefined) clearedThreadIds.push(id);
     }
   } else {
-    await cleanupPriorComments(octokit, ref, prior, logger, opts.signal);
+    await cleanupPriorComments(
+      octokit,
+      ref,
+      prior,
+      logger,
+      opts.signal,
+      undefined,
+      opts.admitMutation,
+    );
   }
 
   if (opts.onPublishMeta) {
@@ -12379,6 +12620,8 @@ export type DismissStaleRequestChangesOptions = {
   readonly scope?: string;
   /** Optional dismissal message passed to `pulls.dismissReview`. */
   readonly message?: string;
+  /** Optional strict admission predicate (Option 1C) checked before each dismissReview. */
+  readonly admitMutation?: () => boolean;
 };
 
 export type DismissStaleRequestChangesResult = {
@@ -13881,9 +14124,13 @@ export async function dismissStaleLoupeRequestChanges(
     }
 
     opts.signal?.throwIfAborted();
+    if (opts.admitMutation && !opts.admitMutation()) {
+      stoppedReason = "superseded";
+      break;
+    }
     try {
       await octokit.pulls.dismissReview({
-        ...requestSignal(opts.signal),
+        ...requestSignal(opts.signal, { admitMutation: opts.admitMutation }),
         owner: ref.owner,
         repo: ref.repo,
         pull_number: ref.pull_number,
@@ -13892,6 +14139,10 @@ export async function dismissStaleLoupeRequestChanges(
       });
       dismissedReviewIds.push(reviewId);
     } catch (err: unknown) {
+      if (isSupersededMutationError(err)) {
+        stoppedReason = "superseded";
+        break;
+      }
       logger.warn("Could not dismiss stale Loupe REQUEST_CHANGES review", {
         reviewId,
         error: err instanceof Error ? err.message : String(err),

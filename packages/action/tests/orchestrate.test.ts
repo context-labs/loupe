@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -833,7 +834,7 @@ describe("runReviews streamingPublication mode", () => {
     },
   );
 
-  it("flushes a queued result after an empty peer while another reviewer is still running", async () => {
+  it("eagerly flushes a completed reviewer while an empty peer and slow reviewer are still settling", async () => {
     reset();
     const path = writeConfig([
       { name: "fast" },
@@ -857,19 +858,20 @@ describe("runReviews streamingPublication mode", () => {
     try {
       await vi.waitFor(() => expect(summaryCalls).toHaveLength(1));
       expect(summaryCalls[0]).toContain("summary fast");
-      expect(summaryCalls[0]).toContain(
-        "No in-scope changes since the last review.",
-      );
       expect(summaryCalls[0]).toContain("⏳ Running");
     } finally {
       release();
       await run;
     }
     expect(summaryCalls).toHaveLength(2);
+    expect(summaryCalls[1]).toContain("summary fast");
+    expect(summaryCalls[1]).toContain(
+      "No in-scope changes since the last review.",
+    );
     expect(summaryCalls[1]).not.toContain("⏳ Running");
   });
 
-  it("coalesces queued summaries and only deduplicates against successful publications", async () => {
+  it("eagerly upserts progressive summaries per completed reviewer and only deduplicates against successful publications", async () => {
     reset();
     const names = ["failed", "winner", "duplicate"];
     const finding = f(
@@ -892,9 +894,13 @@ describe("runReviews streamingPublication mode", () => {
       ["winner", 1],
       ["duplicate", 0],
     ]);
-    expect(summaryCalls).toHaveLength(1);
+    expect(summaryCalls).toHaveLength(3);
     expect(summaryCalls[0]).toContain("publish failed");
-    expect(summaryCalls[0]).not.toContain("⏳ Running");
+    expect(summaryCalls[0]).toContain("⏳ Running");
+    expect(summaryCalls[1]).toContain("summary winner");
+    expect(summaryCalls[2]).toContain("publish failed");
+    expect(summaryCalls[2]).toContain("summary winner");
+    expect(summaryCalls[2]).not.toContain("⏳ Running");
   });
 
   it("publishes fast reviewer before slow reviewer finishes, deduplicates slow against published findings, and removes all pending rows in final summary", async () => {
@@ -4411,7 +4417,7 @@ describe("runReviews native check run", () => {
     expect(params.head_sha).toBe(head);
     expect(params.name).toBe("Loupe Review");
     expect(params.conclusion).toBe("action_required");
-    expect(params.external_id).toBe("loupe-review");
+    expect(params.external_id).toBe("loupe-review:pr-7");
     expect(params.output.annotations.map((a) => a.annotation_level)).toEqual([
       "failure",
       "notice",
@@ -4733,7 +4739,7 @@ describe("runReviews native check run", () => {
         name: "Loupe Review",
         head_sha: head,
         status: "in_progress",
-        external_id: "loupe-review",
+        external_id: "loupe-review:pr-7",
         request: { retries: 0 },
       }),
     );
@@ -4745,7 +4751,7 @@ describe("runReviews native check run", () => {
         name: "Loupe Review",
         status: "completed",
         conclusion: "success",
-        external_id: "loupe-review",
+        external_id: "loupe-review:pr-7",
         request: { retries: 0, signal: expect.any(AbortSignal) },
       }),
     );
@@ -4860,7 +4866,7 @@ describe("runReviews native check run", () => {
         check_run_id: 703,
         status: "completed",
         conclusion: "failure",
-        external_id: "loupe-review",
+        external_id: "loupe-review:pr-7",
         output: expect.objectContaining({
           title: "Review failed",
           summary: expect.stringContaining("unexpected dismissal crash"),
@@ -5616,14 +5622,14 @@ describe("static scope pre-filtering and summary upsert coalescing", () => {
     expect(create).toHaveBeenCalledWith(
       expect.objectContaining({
         name: "Loupe Review [api-subrepo]",
-        external_id: "loupe-review:api-subrepo",
+        external_id: "loupe-review:api-subrepo:pr-7",
       }),
     );
     expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
         check_run_id: 811,
         name: "Loupe Review [api-subrepo]",
-        external_id: "loupe-review:api-subrepo",
+        external_id: "loupe-review:api-subrepo:pr-7",
       }),
     );
     expect(mockUpsertCombinedSummary).toHaveBeenCalledWith(
@@ -6243,6 +6249,63 @@ describe("runReviews untrusted PR-head harness guard", () => {
       } finally {
         rmSync(nestedWorkspace, { recursive: true, force: true });
       }
+
+      // 6) Locally edited on-disk config inside a verified checkout whose HEAD
+      //    matches and compare is clean -> fails closed because disk bytes no
+      //    longer match the committed HEAD blob.
+      reset();
+      const origCfgBytes = readFileSync(cfgPath);
+      try {
+        writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            harness: "whip",
+            reviewers: [{ name: "code", prompt: "tampered locally" }],
+          }),
+        );
+        mockPullTitle = "feat: locally tampered config";
+        mockPullBaseSha = baseSha;
+        mockPullHeadSha = prHeadSha;
+        mockPullFiles = ["app.ts"];
+        mockCompareFiles = [{ filename: "app.ts" }];
+        await expect(
+          runReviews(
+            {
+              ...baseConfig(cfgPath, true),
+              workdir: cloneDir,
+              harnessName: "whip",
+              explicitInputs: {},
+            },
+            logger as any,
+          ),
+        ).rejects.toThrow(/checkout revision does not match/i);
+        expect(mockProduce).not.toHaveBeenCalled();
+      } finally {
+        writeFileSync(cfgPath, origCfgBytes);
+      }
+
+      // 7) Reviewer with `harness: pi`, `verify: false`, and retained
+      //    `verifyHarness: whip` succeeds even on an untrusted config because
+      //    verification is disabled and never resolves `verifyHarness`.
+      reset();
+      mockPullTitle = "feat: disabled verifier safe";
+      mockPullBaseSha = baseSha;
+      mockPullHeadSha = prHeadSha;
+      mockPullFiles = [".loupe/config.json"];
+      mockCompareFiles = [{ filename: ".loupe/config.json" }];
+      const verifyOffOutcomes = await runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          workdir: cloneDir,
+          harnessName: "pi",
+          verify: false,
+          verifyHarnessName: "whip",
+          explicitInputs: { harnessName: "pi" },
+        },
+        logger as any,
+      );
+      expect(verifyOffOutcomes.every((o) => o.ok)).toBe(true);
+      expect(producedCalls).toHaveLength(1);
     } finally {
       rmSync(originDir, { recursive: true, force: true });
       rmSync(cloneDir, { recursive: true, force: true });

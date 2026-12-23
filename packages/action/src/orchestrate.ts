@@ -8,7 +8,7 @@ import {
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 import {
   aggregateReviewOutcomes,
@@ -53,6 +53,7 @@ import {
   planStreamingDedup,
   postIssueComment,
   publishReviewCheckRun,
+  reconcileOrphanedInProgressCheckRuns,
   resolveEnsembleVoterIds,
   resolvePrewarmPrefix,
   resolveWithin,
@@ -96,6 +97,12 @@ import type { Logger } from "@loupe/logger";
 import type { Octokit } from "@octokit/rest";
 
 import type { Config } from "./config";
+import {
+  createPrWatcher,
+  type PrWatcher,
+  type TerminationReason,
+  type WatcherTerminationReason,
+} from "./pr-watcher";
 import { loadReviewers, type Reviewer } from "./reviewers";
 import {
   formatResult,
@@ -129,6 +136,32 @@ export class CombinedSummaryPublicationError extends Error {
     super(cause instanceof Error ? cause.message : String(cause));
     this.name = "CombinedSummaryPublicationError";
     this.cause = cause;
+    this.outcomes = outcomes;
+  }
+}
+
+/**
+ * Thrown by `runReviews` when the proactive PR watcher confirms that the PR
+ * head moved (`head-moved`) or the PR was closed/merged (`pr-closed`). Callers
+ * (`main.ts`, `respond.ts`) treat this as a clean early exit (`exitCode = 0`)
+ * with `status=superseded` or `status=pr-closed` and `verdict=skipped`.
+ */
+export class ReviewSupersededError extends Error {
+  readonly reason: WatcherTerminationReason;
+  readonly outcomes: readonly ReviewerOutcome[];
+  readonly exitCode = 0;
+
+  constructor(
+    reason: WatcherTerminationReason,
+    outcomes: readonly ReviewerOutcome[] = [],
+  ) {
+    super(
+      reason === "pr-closed"
+        ? "Loupe review stopped: PR was closed or merged"
+        : "Loupe review superseded: PR head moved to a newer commit",
+    );
+    this.name = "AbortError";
+    this.reason = reason;
     this.outcomes = outcomes;
   }
 }
@@ -218,20 +251,70 @@ async function checkPrOpenFailOpen(
   }
 }
 
+async function checkPrOpenFailClosed(
+  octokit: Octokit,
+  ref: PullRef,
+  logger: Logger,
+  context: string,
+): Promise<
+  { readonly open: true } | { readonly open: false; readonly reason: string }
+> {
+  if (typeof checkPrOpen !== "function") return { open: true };
+  try {
+    return await checkPrOpen(octokit, ref);
+  } catch (err: unknown) {
+    logger.warn(
+      `Could not verify PR open state before ${context}; failing closed`,
+      {
+        error: err instanceof Error ? err.message : String(err),
+      },
+    );
+    return { open: false, reason: "unknown" };
+  }
+}
+
+function shouldFailClosedPublishability(
+  config: Config,
+  ctx: CheckRunContext,
+): boolean {
+  return (
+    ctx.terminatedReason !== null ||
+    config.serializedPrLock === true ||
+    (ctx.watcher !== undefined && ctx.watcher.freshness !== "fresh")
+  );
+}
+
 async function checkPublishableFailOpen(
   octokit: Octokit,
   ref: PullRef,
   headSha: string,
   logger: Logger,
   context: string,
+  failClosed = false,
+  terminatedReason: TerminationReason | null = null,
 ): Promise<
   | { readonly publishable: true }
   | { readonly publishable: false; readonly reason: SkipReason }
 > {
+  if (terminatedReason === "pr-closed") {
+    return { publishable: false, reason: "closed" };
+  }
+  if (terminatedReason === "head-moved" || terminatedReason === "signal") {
+    return { publishable: false, reason: "head-moved" };
+  }
   if (typeof checkPublishable !== "function") return { publishable: true };
   try {
     return await checkPublishable(octokit, ref, headSha);
   } catch (err: unknown) {
+    if (failClosed) {
+      logger.warn(
+        `Could not verify PR publishable state for ${context}; failing closed`,
+        {
+          error: err instanceof Error ? err.message : String(err),
+        },
+      );
+      return { publishable: false, reason: "head-moved" };
+    }
     logger.warn(
       `Could not verify PR publishable state for ${context}; failing open`,
       {
@@ -274,9 +357,17 @@ async function checkSummaryFreshness(
   logger: Logger,
   context: string,
   anchorShas: ReadonlySet<string>,
+  failClosed = false,
+  terminatedReason: TerminationReason | null = null,
 ): Promise<
   { readonly fresh: true } | { readonly fresh: false; readonly reason: string }
 > {
+  if (terminatedReason === "pr-closed") {
+    return { fresh: false, reason: "closed" };
+  }
+  if (terminatedReason === "head-moved" || terminatedReason === "signal") {
+    return { fresh: false, reason: "head-moved" };
+  }
   if (anchorShas.size > 1) return { fresh: false, reason: "head-moved" };
   const [anchor] = anchorShas;
   if (anchor) {
@@ -286,12 +377,16 @@ async function checkSummaryFreshness(
       anchor,
       logger,
       context,
+      failClosed,
+      terminatedReason,
     );
     return verdict.publishable
       ? { fresh: true }
       : { fresh: false, reason: verdict.reason };
   }
-  const open = await checkPrOpenFailOpen(octokit, ref, logger, context);
+  const open = failClosed
+    ? await checkPrOpenFailClosed(octokit, ref, logger, context)
+    : await checkPrOpenFailOpen(octokit, ref, logger, context);
   return open.open ? { fresh: true } : { fresh: false, reason: open.reason };
 }
 
@@ -618,6 +713,7 @@ async function produceOne(
   label: string,
   logger: Logger,
   onTrace?: (e: Parameters<NonNullable<RunInput["trace"]>>[0]) => void,
+  isTerminated?: () => boolean,
 ): Promise<ProducedOutcome> {
   try {
     const produced = await produceReviewPullRequest({
@@ -627,11 +723,19 @@ async function produceOne(
     if (input.signal?.aborted) {
       throw abortReasonAsError(input.signal.reason);
     }
+    if (isTerminated?.()) {
+      throw createAbortError("Loupe review terminated");
+    }
     logger.info(`[${label}] produced ${produced.inline.length} finding(s)`);
     return { name: label, ok: true, produced };
   } catch (err) {
     if (input.signal?.aborted) {
       throw isAbortError(err) ? err : abortReasonAsError(input.signal.reason);
+    }
+    if (isTerminated?.()) {
+      throw isAbortError(err)
+        ? err
+        : createAbortError("Loupe review terminated");
     }
     const reason = err instanceof Error ? err.message : String(err);
     // The harness already classified its own failures when it built the
@@ -1037,8 +1141,16 @@ export type RunReviewsOptions = {
    * Defaults to setting `process.exitCode` (130 for `SIGINT`, 143 for `SIGTERM`).
    */
   readonly onSignalExit?: (signal: TerminationSignal, exitCode: number) => void;
-  /** Maximum time (ms) to wait for check-run cancellation on `SIGINT`/`SIGTERM` (default 4000). */
+  /** Maximum time (ms) to wait for drain and check-run cancellation on `SIGINT`/`SIGTERM` (default 5500). */
   readonly signalFinalizeTimeoutMs?: number;
+  /** Maximum time (ms) to wait for drain and check-run cancellation on ETag supersession (default 25000). */
+  readonly supersessionDrainTimeoutMs?: number;
+  /** Override watcher poll interval in ms (testing; defaults to `config.pollIntervalSeconds * 1000`). */
+  readonly pollIntervalMs?: number;
+  /** Override watcher 2nd-read confirmation delay in ms (testing; default 2000). */
+  readonly pollConfirmDelayMs?: number;
+  /** Override watcher jitter PRNG returning [0, 1) (testing). */
+  readonly pollJitterFn?: () => number;
 };
 
 export type TerminationSignal = "SIGINT" | "SIGTERM";
@@ -1107,7 +1219,7 @@ function findMatchingTitlePattern(
   return undefined;
 }
 
-/** Run facts the inner review loop records for the check run lifecycle. */
+/** Run facts the inner review loop records for the check run and termination lifecycle. */
 type CheckRunContext = {
   octokit?: Octokit;
   prefetchedHeadSha?: string;
@@ -1116,6 +1228,12 @@ type CheckRunContext = {
   checkRunHeadSha?: string;
   checkRunFinalized?: boolean;
   checkRunCreatePromise?: Promise<void>;
+  checkRunFinalizePromise?: Promise<void>;
+  terminatedReason: TerminationReason | null;
+  watcher?: PrWatcher;
+  inFlightPublish?: Promise<void>;
+  flushClass1Summary?: () => Promise<void>;
+  snapshotOutcomes?: () => ReviewerOutcome[];
 };
 
 type ChecksLifecycleApi = {
@@ -1152,7 +1270,8 @@ function checkRunNameForConfig(config: Config): string | undefined {
   });
 }
 
-const DEFAULT_SIGNAL_FINALIZE_TIMEOUT_MS = 4_000;
+const DEFAULT_SIGNAL_FINALIZE_TIMEOUT_MS = 5_500;
+const DEFAULT_SUPERSESSION_DRAIN_TIMEOUT_MS = 25_000;
 
 function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -1198,35 +1317,53 @@ function abortReasonAsError(reason: unknown): Error {
   return err;
 }
 
-async function finalizeWithTimeout(
+async function waitForWorkOrSignal(
   work: Promise<void>,
-  timeoutMs: number,
+  signal: AbortSignal,
   logger: Logger,
+  context: string,
 ): Promise<void> {
   const safeWork = work.then(
     () => "done" as const,
     () => "done" as const,
   );
-  if (timeoutMs <= 0) {
-    await safeWork;
+  if (signal.aborted) {
+    logger.warn(`Timed out during ${context}`, { aborted: true });
     return;
   }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<"timeout">((resolve) => {
-    timer = setTimeout(() => resolve("timeout"), timeoutMs);
-    timer.unref?.();
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<"timeout">((resolve) => {
+    onAbort = () => resolve("timeout");
+    signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    const winner = await Promise.race([safeWork, timeoutPromise]);
+    const winner = await Promise.race([safeWork, abortPromise]);
     if (winner === "timeout") {
-      logger.warn("Timed out finalizing check run after termination signal", {
-        timeoutMs,
-      });
+      logger.warn(`Timed out during ${context}`, { aborted: true });
     }
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
+
+type TerminateTrigger =
+  | {
+      readonly reason: "head-moved";
+      readonly observedHeadSha?: string;
+    }
+  | {
+      readonly reason: "pr-closed";
+      readonly prState?: string;
+      readonly merged?: boolean;
+    }
+  | {
+      readonly reason: "signal";
+      readonly signal: TerminationSignal;
+    }
+  | {
+      readonly reason: "caller-abort";
+      readonly cause: unknown;
+    };
 
 export async function runReviews(
   config: Config,
@@ -1237,79 +1374,252 @@ export async function runReviews(
     typeof overrideFullOrOpts === "boolean"
       ? { full: overrideFullOrOpts }
       : (overrideFullOrOpts ?? {});
-  const ctx: CheckRunContext = {};
-  const runController = new AbortController();
+  const ctx: CheckRunContext = { terminatedReason: null };
+  // Split abort controllers:
+  // - `llmController` cancels all LLM / harness / tool execution immediately
+  //   on supersession (`head-moved` / `pr-closed`) or termination signal.
+  // - `writeController` governs in-flight publish drain, gated Class 1 summary
+  //   flush, and check-run finalization under a shared bounded deadline.
+  const llmController = new AbortController();
+  const writeController = new AbortController();
   const callerSignal = opts.signal;
-  const onCallerAbort = (): void => {
-    runController.abort(abortReasonAsError(callerSignal?.reason));
-  };
-  if (callerSignal) {
-    if (callerSignal.aborted) {
-      runController.abort(abortReasonAsError(callerSignal.reason));
-    } else {
-      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-    }
-  }
 
   const signalTarget: SignalTarget = opts.signalTarget ?? process;
   const finalizeTimeoutMs =
     opts.signalFinalizeTimeoutMs ?? DEFAULT_SIGNAL_FINALIZE_TIMEOUT_MS;
-  let signalHandled = false;
-  let pendingSignalFinalization: Promise<void> | undefined;
-  let rejectOnSignal: ((err: Error) => void) | undefined;
-  const signalAbortPromise = new Promise<never>((_resolve, reject) => {
-    rejectOnSignal = reject;
+  const supersessionDrainTimeoutMs =
+    opts.supersessionDrainTimeoutMs ?? DEFAULT_SUPERSESSION_DRAIN_TIMEOUT_MS;
+
+  let receivedSignal: TerminationSignal | null = null;
+  let signalAbortError: ReviewSignalAbortError | undefined;
+  let callerAbortError: Error | undefined;
+  let drainPromise: Promise<void> | undefined;
+  let drainDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let drainDeadlineAt = Number.POSITIVE_INFINITY;
+  let rejectOnTermination: ((err: Error) => void) | undefined;
+  const terminationPromise = new Promise<never>((_resolve, reject) => {
+    rejectOnTermination = reject;
   });
-  // Avoid unhandled rejections if work completes before signal or races cleanly.
-  signalAbortPromise.catch(() => {});
+  // Avoid unhandled rejections if work completes before termination or races cleanly.
+  terminationPromise.catch(() => {});
+
+  const clearDrainTimer = (): void => {
+    if (drainDeadlineTimer !== undefined) {
+      clearTimeout(drainDeadlineTimer);
+      drainDeadlineTimer = undefined;
+    }
+    drainDeadlineAt = Number.POSITIVE_INFINITY;
+  };
+
+  const armWriteDeadline = (timeoutMs: number, abortErr: Error): void => {
+    if (writeController.signal.aborted) return;
+    if (timeoutMs <= 0) {
+      clearDrainTimer();
+      writeController.abort(abortErr);
+      return;
+    }
+    const targetAt = Date.now() + timeoutMs;
+    if (targetAt >= drainDeadlineAt && drainDeadlineTimer !== undefined) {
+      return;
+    }
+    clearDrainTimer();
+    drainDeadlineAt = targetAt;
+    drainDeadlineTimer = setTimeout(() => {
+      drainDeadlineTimer = undefined;
+      drainDeadlineAt = Number.POSITIVE_INFINITY;
+      if (!writeController.signal.aborted) {
+        writeController.abort(abortErr);
+      }
+    }, timeoutMs);
+    drainDeadlineTimer.unref?.();
+  };
 
   const detachSignalListeners = (): void => {
     signalTarget.off("SIGINT", onSigInt);
     signalTarget.off("SIGTERM", onSigTerm);
   };
 
-  const handleSignal = (sig: TerminationSignal): void => {
-    if (signalHandled) return;
-    signalHandled = true;
-    detachSignalListeners();
-    const abortErr = new ReviewSignalAbortError(sig);
-    const exitCode = abortErr.exitCode;
-    logger.warn("Received termination signal; cancelling review", {
-      signal: sig,
-    });
-    const finalizeOnSignal = async (): Promise<void> => {
+  const danglingReasonForTermination = (
+    reason: TerminationReason,
+    abortErr: Error,
+  ): DanglingCheckRunReason => {
+    if (reason === "head-moved") {
+      return { kind: "skipped", reason: "head-moved" };
+    }
+    if (reason === "pr-closed") {
+      return { kind: "skipped", reason: "pr-not-open" };
+    }
+    return { kind: "error", error: abortErr };
+  };
+
+  const triggerTermination = (trigger: TerminateTrigger): void => {
+    ctx.watcher?.stop();
+
+    if (trigger.reason === "signal") {
+      if (receivedSignal === null) {
+        receivedSignal = trigger.signal;
+        signalAbortError = new ReviewSignalAbortError(trigger.signal);
+        detachSignalListeners();
+        logger.warn("Received termination signal; cancelling review", {
+          signal: trigger.signal,
+        });
+      }
+      // Tighten drain deadline even if an ETag drain is already in progress.
+      armWriteDeadline(
+        finalizeTimeoutMs,
+        signalAbortError ?? new ReviewSignalAbortError(trigger.signal),
+      );
+    }
+
+    if (ctx.terminatedReason !== null) {
+      return;
+    }
+
+    const latchedReason: TerminationReason =
+      trigger.reason === "caller-abort" ? "signal" : trigger.reason;
+    ctx.terminatedReason = latchedReason;
+    if (trigger.reason === "pr-closed") {
+      ctx.prOpen = false;
+    }
+
+    let llmAbortErr: Error;
+    let drainBudgetMs: number;
+    if (trigger.reason === "head-moved") {
+      llmAbortErr = new ReviewSupersededError("head-moved");
+      drainBudgetMs = supersessionDrainTimeoutMs;
+      logger.info("PR head moved; cancelling in-flight LLM work and draining", {
+        observedHeadSha: trigger.observedHeadSha?.slice(0, 9),
+        serializedPrLock: config.serializedPrLock === true,
+      });
+    } else if (trigger.reason === "pr-closed") {
+      llmAbortErr = new ReviewSupersededError("pr-closed");
+      drainBudgetMs = supersessionDrainTimeoutMs;
+      logger.info("PR closed or merged; cancelling review and draining", {
+        prState: trigger.prState,
+        merged: trigger.merged,
+      });
+    } else if (trigger.reason === "signal") {
+      llmAbortErr =
+        signalAbortError ?? new ReviewSignalAbortError(trigger.signal);
+      drainBudgetMs = finalizeTimeoutMs;
+    } else {
+      llmAbortErr = abortReasonAsError(trigger.cause);
+      callerAbortError = llmAbortErr;
+      drainBudgetMs = finalizeTimeoutMs;
+    }
+
+    // Abort LLM / harness calls immediately while keeping writeController alive
+    // for the bounded drain window.
+    llmController.abort(llmAbortErr);
+    armWriteDeadline(drainBudgetMs, llmAbortErr);
+
+    const runDrain = async (): Promise<void> => {
       if (ctx.checkRunCreatePromise) {
         await ctx.checkRunCreatePromise.catch(() => {});
       }
-      await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
-        kind: "error",
-        error: abortErr,
-      });
+      const publishAndSummaryDrain = async (): Promise<void> => {
+        if (ctx.inFlightPublish && !writeController.signal.aborted) {
+          await ctx.inFlightPublish.catch(() => {});
+        }
+        if (
+          latchedReason === "head-moved" &&
+          config.serializedPrLock === true &&
+          !writeController.signal.aborted &&
+          ctx.flushClass1Summary
+        ) {
+          await ctx.flushClass1Summary().catch((err: unknown) => {
+            logger.warn("Class 1 post-supersession summary flush failed", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      };
+      const checkRunDrain = async (): Promise<void> => {
+        if (!writeController.signal.aborted) {
+          await finalizeDanglingCheckRunFailOpen(
+            config,
+            logger,
+            ctx,
+            danglingReasonForTermination(latchedReason, llmAbortErr),
+            writeController.signal,
+          );
+        }
+      };
+      // Finalize the owned H1 check run in parallel with in-flight publish and
+      // Class 1 summary drain so a slow publish never starves check-run cancel.
+      await Promise.all([publishAndSummaryDrain(), checkRunDrain()]);
     };
-    const finalizePromise = finalizeWithTimeout(
-      finalizeOnSignal(),
-      finalizeTimeoutMs,
+
+    drainPromise = waitForWorkOrSignal(
+      runDrain(),
+      writeController.signal,
       logger,
+      `graceful drain (${latchedReason})`,
     ).finally(() => {
-      if (opts.onSignalExit) {
-        opts.onSignalExit(sig, exitCode);
-      } else {
-        process.exitCode = exitCode;
+      clearDrainTimer();
+      if (receivedSignal !== null && signalAbortError) {
+        if (opts.onSignalExit) {
+          opts.onSignalExit(receivedSignal, signalAbortError.exitCode);
+        } else {
+          process.exitCode = signalAbortError.exitCode;
+        }
+        rejectOnTermination?.(signalAbortError);
+        return;
       }
-      rejectOnSignal?.(abortErr);
+      if (latchedReason === "head-moved" || latchedReason === "pr-closed") {
+        const finalOutcomes = ctx.snapshotOutcomes?.() ?? [];
+        rejectOnTermination?.(
+          new ReviewSupersededError(latchedReason, finalOutcomes),
+        );
+        return;
+      }
+      rejectOnTermination?.(callerAbortError ?? llmAbortErr);
     });
-    pendingSignalFinalization = finalizePromise;
-    runController.abort(abortErr);
   };
 
+  const onCallerAbort = (): void => {
+    triggerTermination({ reason: "caller-abort", cause: callerSignal?.reason });
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      triggerTermination({
+        reason: "caller-abort",
+        cause: callerSignal.reason,
+      });
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
   const onSigInt = (): void => {
-    handleSignal("SIGINT");
+    triggerTermination({ reason: "signal", signal: "SIGINT" });
   };
   const onSigTerm = (): void => {
-    handleSignal("SIGTERM");
+    triggerTermination({ reason: "signal", signal: "SIGTERM" });
   };
   signalTarget.on("SIGINT", onSigInt);
   signalTarget.on("SIGTERM", onSigTerm);
+
+  const buildTerminationError = (): Error | undefined => {
+    if (receivedSignal !== null && signalAbortError) {
+      return signalAbortError;
+    }
+    if (
+      ctx.terminatedReason === "head-moved" ||
+      ctx.terminatedReason === "pr-closed"
+    ) {
+      return new ReviewSupersededError(
+        ctx.terminatedReason,
+        ctx.snapshotOutcomes?.() ?? [],
+      );
+    }
+    if (ctx.terminatedReason === "signal") {
+      return (
+        callerAbortError ?? abortReasonAsError(llmController.signal.reason)
+      );
+    }
+    return undefined;
+  };
 
   let caughtErr: unknown;
   let hasCaughtErr = false;
@@ -1319,10 +1629,15 @@ export async function runReviews(
       logger,
       opts,
       ctx,
-      runController.signal,
+      llmController.signal,
+      writeController.signal,
+      triggerTermination,
     );
-    if (runController.signal.aborted) {
-      throw abortReasonAsError(runController.signal.reason);
+    if (ctx.terminatedReason !== null || llmController.signal.aborted) {
+      throw (
+        buildTerminationError() ??
+        abortReasonAsError(llmController.signal.reason)
+      );
     }
     await publishCheckRunFailOpen(
       config,
@@ -1331,23 +1646,38 @@ export async function runReviews(
       ctx,
       outcomes,
       false,
-      runController.signal,
+      llmController.signal,
     );
     return outcomes;
   })();
-  // Prevent unhandled rejection if signalAbortPromise settles before workPromise.
+  // Prevent unhandled rejection if terminationPromise settles before workPromise.
   workPromise.catch(() => {});
 
   try {
-    return await Promise.race([workPromise, signalAbortPromise]);
+    const result = await Promise.race([workPromise, terminationPromise]);
+    if (drainPromise) {
+      await drainPromise;
+    }
+    const termErr = buildTerminationError();
+    if (termErr) throw termErr;
+    return result;
   } catch (err: unknown) {
     caughtErr = err;
     hasCaughtErr = true;
+    if (drainPromise) {
+      await drainPromise;
+    }
+    const termErr = buildTerminationError();
+    if (termErr) {
+      caughtErr = termErr;
+      throw termErr;
+    }
     // Reviewers finished and posted; only the combined summary failed. Still
     // publish the check run (neutral unless blockers) before rethrowing.
     if (
       err instanceof CombinedSummaryPublicationError &&
-      !runController.signal.aborted
+      ctx.terminatedReason === null &&
+      !writeController.signal.aborted
     ) {
       await publishCheckRunFailOpen(
         config,
@@ -1356,23 +1686,59 @@ export async function runReviews(
         ctx,
         err.outcomes,
         true,
-        runController.signal,
+        llmController.signal,
       );
     }
     throw err;
   } finally {
+    ctx.watcher?.stop();
     detachSignalListeners();
     if (callerSignal) {
       callerSignal.removeEventListener("abort", onCallerAbort);
     }
-    if (pendingSignalFinalization) {
-      await pendingSignalFinalization;
+    if (drainPromise) {
+      await drainPromise;
     }
-    if (ctx.checkRunId !== undefined && !ctx.checkRunFinalized) {
-      await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
-        kind: "error",
-        ...(hasCaughtErr ? { error: caughtErr } : {}),
-      });
+    clearDrainTimer();
+    if (
+      ctx.checkRunId !== undefined &&
+      !ctx.checkRunFinalized &&
+      !writeController.signal.aborted
+    ) {
+      const fallbackReason: DanglingCheckRunReason =
+        ctx.terminatedReason !== null
+          ? danglingReasonForTermination(
+              ctx.terminatedReason,
+              buildTerminationError() ??
+                abortReasonAsError(llmController.signal.reason),
+            )
+          : {
+              kind: "error",
+              ...(hasCaughtErr ? { error: caughtErr } : {}),
+            };
+      armWriteDeadline(
+        Math.min(finalizeTimeoutMs, 2_500),
+        createAbortError("Timed out finalizing check run"),
+      );
+      try {
+        await waitForWorkOrSignal(
+          finalizeDanglingCheckRunFailOpen(
+            config,
+            logger,
+            ctx,
+            fallbackReason,
+            writeController.signal,
+          ),
+          writeController.signal,
+          logger,
+          "check run fallback finalization",
+        );
+      } finally {
+        clearDrainTimer();
+      }
+    }
+    if (!writeController.signal.aborted) {
+      writeController.abort(createAbortError("Loupe review finished"));
     }
   }
 }
@@ -1388,11 +1754,13 @@ async function startInProgressCheckRunFailOpen(
   opts: RunReviewsOptions,
   ctx: CheckRunContext,
   activeReviewerNames: readonly string[],
-  signal?: AbortSignal,
+  writeSignal?: AbortSignal,
+  llmSignal?: AbortSignal,
 ): Promise<void> {
   if (
     opts.publishCheckRun === false ||
-    signal?.aborted ||
+    writeSignal?.aborted ||
+    llmSignal?.aborted ||
     !ctx.octokit ||
     !ctx.prefetchedHeadSha ||
     activeReviewerNames.length === 0
@@ -1417,6 +1785,7 @@ async function startInProgressCheckRunFailOpen(
       : `Loupe is reviewing this pull request (${activeReviewerNames.length} reviewers: ${activeReviewerNames.join(", ")}).`;
   const octokit = ctx.octokit;
   const headSha = ctx.prefetchedHeadSha;
+  let createdCheckRunId: number | undefined;
   const createWork = (async (): Promise<void> => {
     try {
       const started = await createInProgressCheckRun(
@@ -1424,22 +1793,36 @@ async function startInProgressCheckRunFailOpen(
         { owner: config.owner, repo: config.repo },
         {
           headSha,
+          pullNumber: config.pullNumber,
           logger,
-          signal,
+          signal: writeSignal,
           ...(checkName ? { name: checkName } : {}),
           ...(config.commentScope ? { scope: config.commentScope } : {}),
           summary,
         },
       );
       if (started.created) {
+        createdCheckRunId = started.checkRunId;
         ctx.checkRunId = started.checkRunId;
         ctx.checkRunHeadSha = started.headSha;
         ctx.checkRunFinalized = false;
-        if (signal?.aborted) {
-          await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
-            kind: "error",
-            error: abortReasonAsError(signal.reason),
-          });
+        if (writeSignal?.aborted || ctx.terminatedReason !== null) {
+          await finalizeDanglingCheckRunFailOpen(
+            config,
+            logger,
+            ctx,
+            ctx.terminatedReason === "head-moved"
+              ? { kind: "skipped", reason: "head-moved" }
+              : ctx.terminatedReason === "pr-closed"
+                ? { kind: "skipped", reason: "pr-not-open" }
+                : {
+                    kind: "error",
+                    error: abortReasonAsError(
+                      llmSignal?.reason ?? writeSignal?.reason,
+                    ),
+                  },
+            writeSignal,
+          );
         }
       }
     } catch (err: unknown) {
@@ -1452,6 +1835,42 @@ async function startInProgressCheckRunFailOpen(
   })();
   ctx.checkRunCreatePromise = createWork;
   await createWork;
+  // Launch orphan reconciliation in the background under `llmSignal` + a short
+  // deadline ONLY when `serializedPrLock` is true (so an unlocked run never
+  // cancels a still-live prior-head run that is reviewing or draining).
+  if (
+    config.serializedPrLock === true &&
+    createdCheckRunId !== undefined &&
+    ctx.terminatedReason === null &&
+    !llmSignal?.aborted &&
+    !writeSignal?.aborted &&
+    typeof reconcileOrphanedInProgressCheckRuns === "function"
+  ) {
+    const reconcileSignals: AbortSignal[] = [AbortSignal.timeout(5_000)];
+    if (llmSignal) reconcileSignals.push(llmSignal);
+    const reconcileSignal = AbortSignal.any(reconcileSignals);
+    void reconcileOrphanedInProgressCheckRuns(
+      octokit,
+      {
+        owner: config.owner,
+        repo: config.repo,
+        pull_number: config.pullNumber,
+      },
+      {
+        currentHeadSha: headSha,
+        currentCheckRunId: createdCheckRunId,
+        serializedPrLock: config.serializedPrLock === true,
+        ...(checkName ? { name: checkName } : {}),
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
+        logger,
+        signal: reconcileSignal,
+      },
+    ).catch((err: unknown) => {
+      logger.debug("Orphaned check run reconciliation failed (fail-open)", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
 }
 
 /**
@@ -1464,12 +1883,17 @@ async function finalizeDanglingCheckRunFailOpen(
   logger: Logger,
   ctx: CheckRunContext,
   reason: DanglingCheckRunReason,
+  signal?: AbortSignal,
 ): Promise<void> {
   const checkRunId = ctx.checkRunId;
   if (checkRunId === undefined || ctx.checkRunFinalized || !ctx.octokit) return;
-  ctx.checkRunFinalized = true;
+  if (ctx.checkRunFinalizePromise) {
+    await ctx.checkRunFinalizePromise;
+    return;
+  }
   const checks = getChecksApi(ctx.octokit);
   if (!checks || typeof checks.update !== "function") return;
+  const updateCheck = checks.update;
   const checkName = checkRunNameForConfig(config) ?? DEFAULT_CHECK_RUN_NAME;
 
   let conclusion: "cancelled" | "failure";
@@ -1507,30 +1931,39 @@ async function finalizeDanglingCheckRunFailOpen(
       : "Loupe review failed unexpectedly before completion. See the Actions run logs for details.";
   }
 
-  try {
-    await checks.update({
-      owner: config.owner,
-      repo: config.repo,
-      check_run_id: checkRunId,
-      name: checkName,
-      status: "completed",
-      conclusion,
-      completed_at: new Date().toISOString(),
-      external_id: checkRunExternalId(config.commentScope),
-      output: { title, summary },
-      request: { retries: 0 },
-    });
-    logger.info("Finalized in-progress check run via fallback", {
-      name: checkName,
-      checkRunId,
-      conclusion,
-    });
-  } catch (err: unknown) {
-    logger.warn("Could not finalize in-progress check run (fail-open)", {
-      checkRunId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
+  const finalizeWork = (async (): Promise<void> => {
+    try {
+      await updateCheck({
+        owner: config.owner,
+        repo: config.repo,
+        check_run_id: checkRunId,
+        name: checkName,
+        status: "completed",
+        conclusion,
+        completed_at: new Date().toISOString(),
+        external_id: checkRunExternalId(config.commentScope, config.pullNumber),
+        output: { title, summary },
+        request: { retries: 0, ...(signal ? { signal } : {}) },
+      });
+      // Mark finalized ONLY after GitHub accepts the update so a transient
+      // failure can still be retried in `finally`.
+      ctx.checkRunFinalized = true;
+      logger.info("Finalized in-progress check run via fallback", {
+        name: checkName,
+        checkRunId,
+        conclusion,
+      });
+    } catch (err: unknown) {
+      logger.warn("Could not finalize in-progress check run (fail-open)", {
+        checkRunId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      ctx.checkRunFinalizePromise = undefined;
+    }
+  })();
+  ctx.checkRunFinalizePromise = finalizeWork;
+  await finalizeWork;
 }
 
 /**
@@ -1583,6 +2016,7 @@ async function publishCheckRunFailOpen(
       {
         logger,
         signal,
+        pullNumber: config.pullNumber,
         // Final gate: never annotate a head the PR has moved past, or a PR that
         // closed after the reviewers published (title-skip runs included).
         checkHead: (headSha) =>
@@ -1592,6 +2026,8 @@ async function publishCheckRunFailOpen(
             headSha,
             logger,
             "check run",
+            shouldFailClosedPublishability(config, ctx),
+            ctx.terminatedReason,
           ),
         ...(checkRunIdForPublish !== undefined
           ? { checkRunId: checkRunIdForPublish }
@@ -1617,20 +2053,37 @@ async function publishCheckRunFailOpen(
           res.skippedReason === "head-moved" ||
           res.skippedReason === "no-head-sha")
       ) {
-        await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
-          kind: "skipped",
-          reason: res.skippedReason,
-        });
-      } else {
-        // publishReviewCheckRun already attempted the Checks API (api-error)
-        // or lacked Checks API access (missing-permission / no-checks-api).
+        await finalizeDanglingCheckRunFailOpen(
+          config,
+          logger,
+          ctx,
+          {
+            kind: "skipped",
+            reason: res.skippedReason,
+          },
+          signal,
+        );
+      } else if (
+        res &&
+        !res.published &&
+        (res.skippedReason === "missing-permission" ||
+          res.skippedReason === "no-checks-api")
+      ) {
+        // Checks API is permanently unavailable for this token; skip retry.
         ctx.checkRunFinalized = true;
       }
+      // On `api-error`, leave `checkRunFinalized` false so `finally` can retry.
     } else if (ctx.checkRunId !== undefined) {
-      await finalizeDanglingCheckRunFailOpen(config, logger, ctx, {
-        kind: "skipped",
-        reason: "head-moved",
-      });
+      await finalizeDanglingCheckRunFailOpen(
+        config,
+        logger,
+        ctx,
+        {
+          kind: "skipped",
+          reason: "head-moved",
+        },
+        signal,
+      );
     }
   } catch (err: unknown) {
     signal.throwIfAborted();
@@ -1646,6 +2099,8 @@ async function runReviewsInner(
   opts: RunReviewsOptions,
   ctx: CheckRunContext,
   signal: AbortSignal,
+  writeSignal: AbortSignal,
+  triggerTermination: (trigger: TerminateTrigger) => void,
 ): Promise<ReviewerOutcome[]> {
   if (signal.aborted) {
     throw abortReasonAsError(signal.reason);
@@ -1658,6 +2113,17 @@ async function runReviewsInner(
   };
   const sharedOctokit = makeOctokit(config.token, logger);
   ctx.octokit = sharedOctokit;
+  const trackWrite = <T>(work: Promise<T>): Promise<T> => {
+    const settled = work.then(
+      () => {},
+      () => {},
+    );
+    const prev = ctx.inFlightPublish;
+    ctx.inFlightPublish = prev
+      ? Promise.all([prev.catch(() => {}), settled]).then(() => {})
+      : settled;
+    return work;
+  };
   const createdRequestChangesReviewIds: number[] = [];
   const base = {
     token: config.token,
@@ -2083,9 +2549,9 @@ async function runReviewsInner(
     targetPath: string,
   ): boolean => {
     const baseDir = resolve(workdir);
-    const rel = relative(baseDir, resolve(targetPath)).replace(/\\/g, "/");
-    if (!rel || rel.startsWith("..")) return false;
-    const parts = rel.split("/").filter(Boolean);
+    const rel = relative(baseDir, resolve(targetPath));
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) return false;
+    const parts = rel.split(sep).filter(Boolean);
     let cur = baseDir;
     for (const part of parts) {
       cur = join(cur, part);
@@ -2106,6 +2572,37 @@ async function runReviewsInner(
     const raw = res.stdout.replace(/\r?\n$/, "");
     return raw && existsSync(raw) ? resolve(raw) : undefined;
   };
+  // Verify that `absPath` is a regular tracked blob in `gitRoot`'s `HEAD` and
+  // its on-disk bytes match the committed blob verbatim.
+  const verifyTrackedBlobMatchesDisk = (
+    gitRoot: string,
+    relGitPath: string,
+    absPath: string,
+  ): boolean => {
+    const lsTree = spawnSync(
+      "git",
+      ["-C", gitRoot, "ls-tree", "HEAD", "--", relGitPath],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (lsTree.status !== 0) return false;
+    const treeMatch = /^(100644|100755) blob ([0-9a-f]{40,64})\t/.exec(
+      lsTree.stdout.replace(/\r?\n$/, ""),
+    );
+    if (!treeMatch?.[2]) return false;
+    const committedBlob = spawnSync(
+      "git",
+      ["-C", gitRoot, "cat-file", "blob", treeMatch[2]],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (committedBlob.status !== 0 || !Buffer.isBuffer(committedBlob.stdout)) {
+      return false;
+    }
+    try {
+      return readFileSync(absPath).equals(committedBlob.stdout);
+    } catch {
+      return false;
+    }
+  };
   // Verify that when a git checkout holds the config (including nested
   // checkouts under `GITHUB_WORKSPACE`), its HEAD (or GitHub Actions synthetic
   // pull_request merge commit second parent) aligns with
@@ -2120,7 +2617,7 @@ async function runReviewsInner(
     readonly mergeBaseSha?: string;
   } => {
     if (!headSha || !gitRoot) {
-      return { mismatched: false };
+      return { mismatched: true };
     }
     const headRes = spawnSync(
       "git",
@@ -2155,24 +2652,32 @@ async function runReviewsInner(
   const configGitRoot = config.configPath
     ? resolveGitTopLevel(dirname(resolve(config.configPath)))
     : undefined;
-  const workdirGitRoot = resolveGitTopLevel(resolve(config.workdir));
-  const effectiveGitRoot = configGitRoot ?? workdirGitRoot;
   const effectiveConfigRelPath =
-    config.configPath && effectiveGitRoot
-      ? relative(effectiveGitRoot, resolve(config.configPath)).replace(
-          /\\/g,
-          "/",
-        )
+    config.configPath && configGitRoot
+      ? relative(configGitRoot, resolve(config.configPath)).split(sep).join("/")
       : undefined;
+  // Require a verified Git root holding the config file as a regular tracked
+  // blob matching disk bytes before permitting any unpinned non-`pi` harness.
+  // Non-git directories, failed Git root lookups (e.g. dubious ownership or
+  // missing git binary), or locally edited/untracked configs fail closed.
   const configPathUnverifiable = Boolean(
     config.configPath &&
-    effectiveGitRoot &&
-    (!effectiveConfigRelPath || effectiveConfigRelPath.startsWith("..")),
+    (!configGitRoot ||
+      !effectiveConfigRelPath ||
+      effectiveConfigRelPath === ".." ||
+      effectiveConfigRelPath.startsWith("../") ||
+      !verifyTrackedBlobMatchesDisk(
+        configGitRoot,
+        effectiveConfigRelPath,
+        resolve(config.configPath),
+      )),
   );
   const effectiveConfigFilePaths = [
     ...new Set([
       ...configFilePaths,
-      ...(effectiveConfigRelPath && !effectiveConfigRelPath.startsWith("..")
+      ...(effectiveConfigRelPath &&
+      effectiveConfigRelPath !== ".." &&
+      !effectiveConfigRelPath.startsWith("../")
         ? [effectiveConfigRelPath]
         : []),
     ]),
@@ -2181,11 +2686,10 @@ async function runReviewsInner(
   const configPathHasSymlink = Boolean(
     config.configPath &&
     (hasSymlinkAlongPath(config.workdir, config.configPath) ||
-      (effectiveGitRoot &&
-        hasSymlinkAlongPath(effectiveGitRoot, config.configPath))),
+      (configGitRoot && hasSymlinkAlongPath(configGitRoot, config.configPath))),
   );
   const gitCheckout = inspectGitCheckout(
-    effectiveGitRoot,
+    configGitRoot,
     prefetchedPull?.headSha,
   );
   const checkoutRevisionUnverified =
@@ -2209,6 +2713,7 @@ async function runReviewsInner(
       return true;
     }
     if (
+      entry.input.verify !== false &&
       !exp?.verifyHarnessName &&
       entry.input.verifyHarnessName !== undefined &&
       !isSafePrHarness(entry.input.verifyHarnessName)
@@ -2302,6 +2807,7 @@ async function runReviewsInner(
           );
         }
         if (
+          entry.input.verify !== false &&
           !exp?.verifyHarnessName &&
           entry.input.verifyHarnessName !== undefined &&
           !isSafePrHarness(entry.input.verifyHarnessName)
@@ -2740,27 +3246,27 @@ async function runReviewsInner(
           );
         }
         for (const { index, entry, resetBaseline } of sweepEligible) {
-          signal.throwIfAborted();
+          if (ctx.terminatedReason !== null || writeSignal.aborted) {
+            throw abortReasonAsError(
+              signal.aborted ? signal.reason : writeSignal.reason,
+            );
+          }
           const reviewerKey = entry.input.reviewerName ?? "default";
           if (!reviewersWithOpenThreads.has(reviewerKey)) continue;
           try {
-            const swept = await cleanupStrandedThreads(
-              sharedOctokit,
-              ref,
-              new Set(),
-              logger,
-              {
+            const swept = await trackWrite(
+              cleanupStrandedThreads(sharedOctokit, ref, new Set(), logger, {
                 reviewerName: entry.input.reviewerName,
                 priorComments: entry.input.priorComments,
                 clearedReason: resetBaseline
                   ? "reviewer no longer triggered by this PR's changes"
                   : "file no longer changed in this PR",
                 headSha: prefetchedPull.headSha,
-                signal,
+                signal: writeSignal,
                 ...(config.commentScope
                   ? { commentScope: config.commentScope }
                   : {}),
-              },
+              }),
             );
             sweptByIndex.set(index, swept);
           } catch (err: unknown) {
@@ -2929,12 +3435,174 @@ async function runReviewsInner(
       opts,
       ctx,
       nonDryRunActiveNames,
+      writeSignal,
       signal,
     );
   }
-  if (signal.aborted) {
+  if (signal.aborted || ctx.terminatedReason !== null) {
     throw abortReasonAsError(signal.reason);
   }
+
+  const watcherPollIntervalMs =
+    opts.pollIntervalMs ??
+    (config.pollIntervalSeconds !== undefined
+      ? config.pollIntervalSeconds * 1_000
+      : 15_000);
+  if (
+    prefetchedPull?.headSha &&
+    !prefetchedPrStale &&
+    nonDryRunActiveNames.length > 0 &&
+    watcherPollIntervalMs > 0 &&
+    ctx.terminatedReason === null
+  ) {
+    const watcher = createPrWatcher({
+      octokit: sharedOctokit,
+      ref,
+      runHeadSha: prefetchedPull.headSha,
+      pollIntervalMs: watcherPollIntervalMs,
+      ...(opts.pollConfirmDelayMs !== undefined
+        ? { confirmDelayMs: opts.pollConfirmDelayMs }
+        : {}),
+      ...(opts.pollJitterFn ? { jitterFn: opts.pollJitterFn } : {}),
+      logger,
+      onTerminate: (event) => {
+        if (event.reason === "pr-closed") {
+          triggerTermination({
+            reason: "pr-closed",
+            prState: event.prState,
+            merged: event.merged,
+          });
+        } else {
+          triggerTermination({
+            reason: "head-moved",
+            observedHeadSha: event.observedHeadSha,
+          });
+        }
+      },
+    });
+    ctx.watcher = watcher;
+    watcher.start();
+  }
+
+  // Shared outcome/flush state across both streaming and batch paths so
+  // Class 1 post-supersession summary flushing works uniformly.
+  const sharedOutcomeSlots: (ReviewerOutcome | undefined)[] = inputs.map(
+    (_, i) => preSkippedOutcomes.get(i),
+  );
+  const completedPublishedIndices = new Set<number>();
+  const summaryFlushedIndices = new Set<number>();
+  let progressiveSummaryHasRunning = false;
+  const makeSupersededSkippedOutcome = (
+    entry: InputEntry,
+    reason: SkipReason,
+  ): ReviewerOutcome => ({
+    name: entry.label,
+    ok: true,
+    result: {
+      inlineCount: 0,
+      droppedCount: 0,
+      requestedChanges: false,
+      summary: `Skipped: PR ${skipReasonText(reason)}.`,
+      inline: [],
+      overflow: [],
+      dropped: [],
+      diagnostics: {
+        ...SKIP_CLEAN_DIAGNOSTICS,
+        mode: (entry.input.agentic ?? true) ? "agentic" : "headless",
+      },
+      skipped: { reason },
+    },
+  });
+  ctx.snapshotOutcomes = (): ReviewerOutcome[] => {
+    const skipReason: SkipReason =
+      ctx.terminatedReason === "pr-closed" ? "closed" : "head-moved";
+    return inputs.map((entry, idx) => {
+      const slot = sharedOutcomeSlots[idx];
+      if (slot && (completedPublishedIndices.has(idx) || !slot.ok)) return slot;
+      return makeSupersededSkippedOutcome(entry, skipReason);
+    });
+  };
+  let class1Flushed = false;
+  ctx.flushClass1Summary = async (): Promise<void> => {
+    if (class1Flushed) return;
+    if (
+      ctx.terminatedReason !== "head-moved" ||
+      config.serializedPrLock !== true ||
+      writeSignal.aborted
+    ) {
+      return;
+    }
+    if (completedPublishedIndices.size === 0 && !progressiveSummaryHasRunning) {
+      return;
+    }
+    const hasUnflushed = [...completedPublishedIndices].some(
+      (idx) => !summaryFlushedIndices.has(idx),
+    );
+    if (!hasUnflushed && !progressiveSummaryHasRunning) return;
+    const open = await checkPrOpenFailClosed(
+      sharedOctokit,
+      ref,
+      logger,
+      "Class 1 post-supersession summary flush",
+    );
+    if (!open.open || writeSignal.aborted) {
+      logger.warn(
+        "Skipping Class 1 summary flush - PR is not open or drain expired",
+        { reason: open.open ? "aborted" : open.reason },
+      );
+      return;
+    }
+    class1Flushed = true;
+    const flushSnapshot = new Set(completedPublishedIndices);
+    const class1Outcomes: ReviewerOutcome[] = inputs.map((entry, idx) => {
+      const slot = sharedOutcomeSlots[idx];
+      if (slot && (flushSnapshot.has(idx) || !slot.ok)) {
+        return slot;
+      }
+      return makeSupersededSkippedOutcome(entry, "head-moved");
+    });
+    await upsertCombinedSummary(
+      sharedOctokit,
+      ref,
+      renderCombinedSummary(
+        class1Outcomes,
+        ref,
+        config.commentScope ? { scope: config.commentScope } : undefined,
+      ),
+      {
+        signal: writeSignal,
+        createdReviewIds: createdRequestChangesReviewIds,
+        ...(config.commentScope ? { scope: config.commentScope } : {}),
+        admitMutation: async (stage) => {
+          if (ctx.terminatedReason !== "head-moved" || writeSignal.aborted) {
+            return false;
+          }
+          if (stage === "cleanup") {
+            return false;
+          }
+          const openNow = await checkPrOpenFailClosed(
+            sharedOctokit,
+            ref,
+            logger,
+            "Class 1 post-supersession summary pre-write open check",
+          );
+          return (
+            openNow.open &&
+            ctx.terminatedReason === "head-moved" &&
+            !writeSignal.aborted
+          );
+        },
+      },
+    );
+    for (const idx of flushSnapshot) {
+      summaryFlushedIndices.add(idx);
+    }
+    progressiveSummaryHasRunning = false;
+    logger.info("Flushed Class 1 post-supersession combined summary", {
+      completedReviewers: flushSnapshot.size,
+      totalReviewers: inputs.length,
+    });
+  };
 
   let outcomes: ReviewerOutcome[];
 
@@ -2945,16 +3613,13 @@ async function runReviewsInner(
     // dedup runs only against findings already confirmed published, and a
     // reviewer's findings are appended only after publishReviewPullRequest
     // succeeds.
-    const outcomeSlots: (ReviewerOutcome | undefined)[] = inputs.map((_, i) =>
-      preSkippedOutcomes.get(i),
-    );
+    const outcomeSlots = sharedOutcomeSlots;
     const traceSlots: (ReviewerTrace | undefined)[] = inputs.map(
       () => undefined,
     );
     // A failed shared prefetch lets reviewers observe different PR heads.
     const dedupByHead = new Map<string, DedupState>();
     let publishChain: Promise<void> = Promise.resolve();
-    let queuedPublishes = 0;
     let summaryDirty = false;
 
     const enqueuePublish = (
@@ -2963,11 +3628,13 @@ async function runReviewsInner(
       input: RunInput,
       producedOutcome: ProducedOutcome,
     ): Promise<void> => {
-      queuedPublishes++;
       const next = publishChain.then(async () => {
-        queuedPublishes--;
-        if (signal.aborted) {
-          throw abortReasonAsError(signal.reason);
+        // Strict Option 1C admission gate: once terminatedReason latches, admit
+        // ZERO new createReview / updateReviewComment / thread mutations.
+        if (ctx.terminatedReason !== null || writeSignal.aborted) {
+          throw abortReasonAsError(
+            signal.aborted ? signal.reason : writeSignal.reason,
+          );
         }
         let finalOutcome: ReviewerOutcome;
         if (!producedOutcome.ok) {
@@ -2999,6 +3666,8 @@ async function runReviewsInner(
               producedReview.headSha,
               logger,
               label,
+              shouldFailClosedPublishability(config, ctx),
+              ctx.terminatedReason,
             );
 
             if (!publishable.publishable) {
@@ -3286,7 +3955,11 @@ async function runReviewsInner(
                     formatFixCallout: true,
                   },
                 );
-                signal.throwIfAborted();
+                if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                  throw abortReasonAsError(
+                    signal.aborted ? signal.reason : writeSignal.reason,
+                  );
+                }
                 anyStreamingUpgradeAttempted = true;
                 try {
                   await updateReviewComment(
@@ -3294,7 +3967,7 @@ async function runReviewsInner(
                     ref,
                     upgrade.existing.commentId,
                     upgradedBody,
-                    signal,
+                    writeSignal,
                   );
                   const idx = dedupState.entries.findIndex(
                     (entry) =>
@@ -3361,7 +4034,9 @@ async function runReviewsInner(
 
               const ensureUpgradeRequestChanges =
                 async (): Promise<boolean> => {
-                  signal.throwIfAborted();
+                  if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                    return false;
+                  }
                   if (
                     !anyUpgradedToBlocker ||
                     dedupState.requestedChangesSubmitted ||
@@ -3384,7 +4059,9 @@ async function runReviewsInner(
                         createdRequestChangesReviewIds.push(reviewId);
                       },
                       config.commentScope,
-                      signal,
+                      writeSignal,
+                      () =>
+                        ctx.terminatedReason === null && !writeSignal.aborted,
                     );
                     if (sent) {
                       dedupState.requestedChangesSubmitted = true;
@@ -3414,6 +4091,8 @@ async function runReviewsInner(
               let publishMeta: PostReviewPublishMeta | undefined;
               const publishInput: RunInput = {
                 ...input,
+                signal: writeSignal,
+                admitMutation: () => ctx.terminatedReason === null,
                 prefetchedResolved: publishResolved,
                 ...(publishReviewThreadsSnapshot
                   ? { prefetchedReviewThreads: publishReviewThreadsSnapshot }
@@ -3434,7 +4113,11 @@ async function runReviewsInner(
                 },
               };
 
-              signal.throwIfAborted();
+              if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                throw abortReasonAsError(
+                  signal.aborted ? signal.reason : writeSignal.reason,
+                );
+              }
               try {
                 const summaryBody = await publishReviewPullRequest(
                   publishInput,
@@ -3557,8 +4240,12 @@ async function runReviewsInner(
                     reviewedHeadSha: producedReview.headSha,
                   },
                 };
+                completedPublishedIndices.add(index);
               } catch (err: unknown) {
-                signal.throwIfAborted();
+                writeSignal.throwIfAborted();
+                if (ctx.terminatedReason !== null && isAbortError(err)) {
+                  throw err;
+                }
                 if (publishMeta) {
                   const publishedFallbackModel =
                     diagnostics.model &&
@@ -3641,42 +4328,68 @@ async function runReviewsInner(
 
         outcomeSlots[index] = finalOutcome;
 
-        // Upsert progressive combined summary while other reviewers are still
-        // running, but only when this reviewer produced a real outcome (failed
-        // or active review). Empty/not-run/skipped stubs fold into the next
-        // active reviewer's summary or the final combined summary instead of
-        // firing redundant serial summary upserts.
+        // Eagerly upsert progressive combined summary immediately after each
+        // completed reviewer finishes postReview + thread reconcile while H1
+        // is live (shrinking the watermark-loss window to ~300ms). Empty/not-run/
+        // skipped stubs fold into the next active reviewer's summary or the
+        // final combined summary instead of firing redundant summary upserts.
         const isRealOutcome = (o: ReviewerOutcome): boolean =>
           !o.ok ||
           (o.result.skipped === undefined &&
             (!isNotRunSummary(o.result.summary) ||
               Boolean(o.result.summaryBody)));
-        // Drain already-produced reviews before spending GitHub round trips
-        // on a summary. Carry dirty state across empty/skipped queue entries.
         summaryDirty ||= isRealOutcome(finalOutcome);
         if (
           summaryDirty &&
-          queuedPublishes === 0 &&
+          ctx.terminatedReason === null &&
+          !writeSignal.aborted &&
           outcomeSlots.includes(undefined)
         ) {
           summaryDirty = false;
+          const progressiveAnchors = summaryAnchorShas(
+            outcomeSlots,
+            prefetchedPull?.headSha,
+          );
           const fresh = await checkSummaryFreshness(
             sharedOctokit,
             ref,
             logger,
             `progressive summary (${label})`,
-            summaryAnchorShas(outcomeSlots, prefetchedPull?.headSha),
+            progressiveAnchors,
+            shouldFailClosedPublishability(config, ctx),
+            ctx.terminatedReason,
           );
           if (!fresh.fresh) {
             logger.warn("Skipping progressive combined summary - stale run", {
               reviewer: label,
               reason: fresh.reason,
             });
-          } else {
-            signal.throwIfAborted();
+          } else if (ctx.terminatedReason === null && !writeSignal.aborted) {
+            const flushedSnapshot = new Set(completedPublishedIndices);
+            let progressiveRejectedReason: string | undefined;
             try {
               const progressiveOpts = {
-                signal,
+                signal: writeSignal,
+                admitMutation: async (stage?: "summary" | "cleanup") => {
+                  if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                    return false;
+                  }
+                  if (stage === "cleanup") return true;
+                  const stillFresh = await checkSummaryFreshness(
+                    sharedOctokit,
+                    ref,
+                    logger,
+                    `progressive summary pre-write (${label})`,
+                    progressiveAnchors,
+                    shouldFailClosedPublishability(config, ctx),
+                    ctx.terminatedReason,
+                  );
+                  if (!stillFresh.fresh) {
+                    progressiveRejectedReason = stillFresh.reason;
+                    return false;
+                  }
+                  return ctx.terminatedReason === null && !writeSignal.aborted;
+                },
                 ...(createdRequestChangesReviewIds.length > 0
                   ? { createdReviewIds: createdRequestChangesReviewIds }
                   : {}),
@@ -3695,18 +4408,29 @@ async function runReviewsInner(
                 ),
                 progressiveOpts,
               );
+              for (const idx of flushedSnapshot) {
+                summaryFlushedIndices.add(idx);
+              }
+              progressiveSummaryHasRunning = true;
             } catch (err: unknown) {
-              signal.throwIfAborted();
-              logger.warn("Progressive combined summary upsert failed", {
-                reviewer: label,
-                error: err instanceof Error ? err.message : String(err),
-              });
+              writeSignal.throwIfAborted();
+              if (progressiveRejectedReason) {
+                logger.warn(
+                  "Skipping progressive combined summary - PR moved during discovery",
+                  { reviewer: label, reason: progressiveRejectedReason },
+                );
+              } else {
+                logger.warn("Progressive combined summary upsert failed", {
+                  reviewer: label,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
             }
           }
         }
       });
       publishChain = next.catch(() => {});
-      return next;
+      return trackWrite(next);
     };
 
     try {
@@ -3719,6 +4443,7 @@ async function runReviewsInner(
             label,
             logger,
             collector.emit,
+            () => ctx.terminatedReason !== null,
           )
             .finally(() => {
               if (input.prewarmParticipantId) {
@@ -3791,6 +4516,7 @@ async function runReviewsInner(
             label,
             logger,
             collector.emit,
+            () => ctx.terminatedReason !== null,
           )
             .finally(() => {
               if (input.prewarmParticipantId) {
@@ -3861,6 +4587,8 @@ async function runReviewsInner(
             sha,
             logger,
             `batch head ${sha.slice(0, 7)}`,
+            shouldFailClosedPublishability(config, ctx),
+            ctx.terminatedReason,
           ),
         );
       }
@@ -3943,6 +4671,8 @@ async function runReviewsInner(
           producedReview.headSha,
           logger,
           p.label,
+          shouldFailClosedPublishability(config, ctx),
+          ctx.terminatedReason,
         ));
       if (!publishable.publishable) {
         logger.warn(`[${p.label}] skipping publish - PR no longer safe`, {
@@ -3989,6 +4719,8 @@ async function runReviewsInner(
       let publishMeta: PostReviewPublishMeta | undefined;
       const publishInput: RunInput = {
         ...p.input,
+        signal: writeSignal,
+        admitMutation: () => ctx.terminatedReason === null,
         prefetchedResolved: publishResolved,
         ...(suppressedFindings.length > 0 ? { suppressedFindings } : {}),
         ...(forcePostFindings && forcePostFindings.length > 0
@@ -4003,27 +4735,30 @@ async function runReviewsInner(
           }
         },
       };
-      signal.throwIfAborted();
-      try {
-        const summaryBody = await publishReviewPullRequest(
-          publishInput,
-          producedReview,
-          inline,
-          diagnostics,
+      if (ctx.terminatedReason !== null || writeSignal.aborted) {
+        throw abortReasonAsError(
+          signal.aborted ? signal.reason : writeSignal.reason,
         );
-        const reconciledResult = reconcileResultWithPublishMeta(
-          result,
-          publishMeta,
-        );
-        const confirmedPosted = publishMeta
-          ? publishMeta.postedComments.map((c) => c.finding)
-          : publishResolved && publishResolved.length > 0
-            ? inline.filter((f) => !isDismissedFinding(f, publishResolved))
-            : inline;
-        logger.info(`[${p.label}] ${formatResult(reconciledResult)}`);
-        return {
-          index: p.index,
-          outcome: {
+      }
+      const inFlight = (async () => {
+        try {
+          const summaryBody = await publishReviewPullRequest(
+            publishInput,
+            producedReview,
+            inline,
+            diagnostics,
+          );
+          const reconciledResult = reconcileResultWithPublishMeta(
+            result,
+            publishMeta,
+          );
+          const confirmedPosted = publishMeta
+            ? publishMeta.postedComments.map((c) => c.finding)
+            : publishResolved && publishResolved.length > 0
+              ? inline.filter((f) => !isDismissedFinding(f, publishResolved))
+              : inline;
+          logger.info(`[${p.label}] ${formatResult(reconciledResult)}`);
+          const publishedOutcome: ReviewerOutcome = {
             name: p.outcome.name,
             ok: true as const,
             result: {
@@ -4031,35 +4766,47 @@ async function runReviewsInner(
               summaryBody,
               reviewedHeadSha: producedReview.headSha,
             },
-          },
-          confirmedPosted,
-          ...(publishMeta ? { publishMeta } : {}),
-        };
-      } catch (err: unknown) {
-        signal.throwIfAborted();
-        // Publishing failed after a successful produce. Report it as a failed
-        // outcome so the combined summary surfaces it, without re-running the
-        // reviewer (the model calls already succeeded).
-        const reason = err instanceof Error ? err.message : String(err);
-        logger.error(`[${p.label}] review post failed`, {
-          error: reason,
-        });
-        return {
-          index: p.index,
-          outcome: {
+          };
+          sharedOutcomeSlots[p.index] = publishedOutcome;
+          completedPublishedIndices.add(p.index);
+          return {
+            index: p.index,
+            outcome: publishedOutcome,
+            confirmedPosted,
+            ...(publishMeta ? { publishMeta } : {}),
+          };
+        } catch (err: unknown) {
+          writeSignal.throwIfAborted();
+          if (ctx.terminatedReason !== null && isAbortError(err)) {
+            throw err;
+          }
+          // Publishing failed after a successful produce. Report it as a failed
+          // outcome so the combined summary surfaces it, without re-running the
+          // reviewer (the model calls already succeeded).
+          const reason = err instanceof Error ? err.message : String(err);
+          logger.error(`[${p.label}] review post failed`, {
+            error: reason,
+          });
+          const failedOutcome: ReviewerOutcome = {
             name: p.outcome.name,
             ok: false as const,
             error: reason,
             kind: err instanceof HarnessError ? err.kind : undefined,
             ...rowModelsFromInput(p.input),
             ...publishedBeforeFailure(publishMeta),
-          },
-          confirmedPosted: publishMeta
-            ? publishMeta.postedComments.map((c) => c.finding)
-            : [],
-          ...(publishMeta ? { publishMeta } : {}),
-        };
-      }
+          };
+          sharedOutcomeSlots[p.index] = failedOutcome;
+          return {
+            index: p.index,
+            outcome: failedOutcome,
+            confirmedPosted: publishMeta
+              ? publishMeta.postedComments.map((c) => c.finding)
+              : [],
+            ...(publishMeta ? { publishMeta } : {}),
+          };
+        }
+      })();
+      return await trackWrite(inFlight);
     };
 
     if (config.crossReviewerDedup && publishableActive.length >= 2) {
@@ -4448,14 +5195,20 @@ async function runReviewsInner(
                 formatFixCallout: true,
               },
             );
-            signal.throwIfAborted();
+            if (ctx.terminatedReason !== null || writeSignal.aborted) {
+              throw abortReasonAsError(
+                signal.aborted ? signal.reason : writeSignal.reason,
+              );
+            }
             try {
-              await updateReviewComment(
-                sharedOctokit,
-                ref,
-                upgrade.existing.commentId,
-                upgradedBody,
-                signal,
+              await trackWrite(
+                updateReviewComment(
+                  sharedOctokit,
+                  ref,
+                  upgrade.existing.commentId,
+                  upgradedBody,
+                  writeSignal,
+                ),
               );
               const idx = batchDedupState.entries.findIndex(
                 (entry) =>
@@ -4479,15 +5232,18 @@ async function runReviewsInner(
                   currentEntry.ownerSlotIndex,
                 );
                 if (ownerSlot) {
+                  const upgradedOwner = applyUpgradeToReviewerOutcome(
+                    ownerSlot,
+                    currentEntry.finding,
+                    updatedFinding,
+                    currentEntry.url,
+                  );
                   batchOutcomeSlots.set(
                     currentEntry.ownerSlotIndex,
-                    applyUpgradeToReviewerOutcome(
-                      ownerSlot,
-                      currentEntry.finding,
-                      updatedFinding,
-                      currentEntry.url,
-                    ),
+                    upgradedOwner,
                   );
+                  sharedOutcomeSlots[currentEntry.ownerSlotIndex] =
+                    upgradedOwner;
                 }
                 if (upgrade.upgradedToBlocker) {
                   upgradedToBlockerOwnerSlots.add(currentEntry.ownerSlotIndex);
@@ -4511,7 +5267,9 @@ async function runReviewsInner(
 
           const ensureBatchUpgradeRequestChanges =
             async (): Promise<boolean> => {
-              signal.throwIfAborted();
+              if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                return false;
+              }
               if (
                 !anyUpgradedToBlocker ||
                 batchDedupState.requestedChangesSubmitted ||
@@ -4520,21 +5278,24 @@ async function runReviewsInner(
                 return false;
               }
               try {
-                const sent = await submitRequestChangesReview(
-                  sharedOctokit,
-                  ref,
-                  producedReview.headSha,
-                  makeBlockerUpgradeMarker(
-                    config.commentScope,
-                    p.label,
+                const sent = await trackWrite(
+                  submitRequestChangesReview(
+                    sharedOctokit,
+                    ref,
                     producedReview.headSha,
+                    makeBlockerUpgradeMarker(
+                      config.commentScope,
+                      p.label,
+                      producedReview.headSha,
+                    ),
+                    logger,
+                    (reviewId) => {
+                      createdRequestChangesReviewIds.push(reviewId);
+                    },
+                    config.commentScope,
+                    writeSignal,
+                    () => ctx.terminatedReason === null && !writeSignal.aborted,
                   ),
-                  logger,
-                  (reviewId) => {
-                    createdRequestChangesReviewIds.push(reviewId);
-                  },
-                  config.commentScope,
-                  signal,
                 );
                 if (sent) {
                   batchDedupState.requestedChangesSubmitted = true;
@@ -4571,10 +5332,9 @@ async function runReviewsInner(
             for (const slotIdx of upgradedToBlockerOwnerSlots) {
               const owner = batchOutcomeSlots.get(slotIdx);
               if (owner) {
-                batchOutcomeSlots.set(
-                  slotIdx,
-                  markOutcomeRequestedChanges(owner),
-                );
+                const requestedOwner = markOutcomeRequestedChanges(owner);
+                batchOutcomeSlots.set(slotIdx, requestedOwner);
+                sharedOutcomeSlots[slotIdx] = requestedOwner;
               }
             }
           }
@@ -4582,6 +5342,7 @@ async function runReviewsInner(
             ? markOutcomeRequestedChanges(res.outcome, true)
             : res.outcome;
           batchOutcomeSlots.set(res.index, finalBatchOutcome);
+          sharedOutcomeSlots[res.index] = finalBatchOutcome;
         };
 
         const waveHasUpgrades = wave.some(
@@ -4639,6 +5400,11 @@ async function runReviewsInner(
   // Preserve the prior valid combined summary when every non-empty reviewer in
   // this run was skipped (e.g. head moved while reviewers ran); overwriting it
   // with an all-skipped placeholder would wipe out the earlier review summary.
+  if (ctx.terminatedReason !== null || writeSignal.aborted) {
+    throw abortReasonAsError(
+      signal.aborted ? signal.reason : writeSignal.reason,
+    );
+  }
   const anySkipped = outcomes.some(
     (o) => o.ok && o.result.skipped !== undefined,
   );
@@ -4657,44 +5423,133 @@ async function runReviewsInner(
   // Gate the combined summary on the PR being still open (issue #39) AND
   // still at the head this run reviewed: a push mid-run must not let this
   // run's blocker or scope-cleared state overwrite the newer run's summary.
+  const anchorShas = summaryAnchorShas(outcomes, prefetchedPull?.headSha);
   const fresh = await checkSummaryFreshness(
     sharedOctokit,
     ref,
     logger,
     "final combined summary",
-    summaryAnchorShas(outcomes, prefetchedPull?.headSha),
+    anchorShas,
+    shouldFailClosedPublishability(config, ctx),
+    ctx.terminatedReason,
   );
-  if (!fresh.fresh) {
-    if (fresh.reason === "merged" || fresh.reason === "closed") {
+  const handleStaleFinalSummary = async (
+    staleReason: string,
+  ): Promise<ReviewerOutcome[]> => {
+    if (
+      staleReason === "head-moved" &&
+      config.serializedPrLock === true &&
+      (completedPublishedIndices.size > 0 || progressiveSummaryHasRunning) &&
+      ctx.terminatedReason === null &&
+      typeof sharedOctokit.pulls?.get === "function"
+    ) {
+      // Confirm with a live PR read before latching so fail-closed lookup
+      // errors never trigger a spurious Class 1 flush.
+      try {
+        const { data: livePr } = await sharedOctokit.pulls.get({
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: ref.pull_number,
+        });
+        const liveHead = livePr.head?.sha;
+        const isClosed = livePr.state !== "open" || livePr.merged === true;
+        if (isClosed) {
+          ctx.prOpen = false;
+          triggerTermination({
+            reason: "pr-closed",
+            prState: livePr.state,
+            merged: livePr.merged === true,
+          });
+          throw new ReviewSupersededError("pr-closed");
+        }
+        if (liveHead && (anchorShas.size > 1 || !anchorShas.has(liveHead))) {
+          triggerTermination({
+            reason: "head-moved",
+            observedHeadSha: liveHead,
+          });
+          throw new ReviewSupersededError("head-moved");
+        }
+      } catch (confirmErr: unknown) {
+        if (confirmErr instanceof ReviewSupersededError) throw confirmErr;
+        logger.warn(
+          "Could not confirm live head move before Class 1 flush; skipping summary",
+          {
+            error:
+              confirmErr instanceof Error
+                ? confirmErr.message
+                : String(confirmErr),
+          },
+        );
+      }
+    }
+    if (staleReason === "merged" || staleReason === "closed") {
       ctx.prOpen = false;
     }
-    opts.onSummarySkipped?.(fresh.reason);
+    opts.onSummarySkipped?.(staleReason);
     logger.warn("Skipping combined summary - PR is no longer open or fresh", {
-      reason: fresh.reason,
+      reason: staleReason,
     });
     return outcomes;
+  };
+  if (!fresh.fresh) {
+    return await handleStaleFinalSummary(fresh.reason);
   }
 
-  signal.throwIfAborted();
+  if (ctx.terminatedReason !== null || writeSignal.aborted) {
+    throw abortReasonAsError(
+      signal.aborted ? signal.reason : writeSignal.reason,
+    );
+  }
   let combinedSummaryBody: string | undefined;
   let summaryScanTruncated = false;
+  let preWriteStaleReason: string | undefined;
   try {
-    const upserted = await upsertCombinedSummary(
-      sharedOctokit,
-      ref,
-      renderCombinedSummary(
-        outcomes,
-        ref,
-        config.commentScope ? { scope: config.commentScope } : undefined,
-      ),
-      {
-        signal,
-        createdReviewIds: createdRequestChangesReviewIds,
-        ...(config.commentScope ? { scope: config.commentScope } : {}),
-        onPreparedBody: (body) => {
-          combinedSummaryBody = body;
-        },
-      },
+    const flushedSnapshot = new Set(completedPublishedIndices);
+    const upserted = await trackWrite(
+      (async () => {
+        const res = await upsertCombinedSummary(
+          sharedOctokit,
+          ref,
+          renderCombinedSummary(
+            outcomes,
+            ref,
+            config.commentScope ? { scope: config.commentScope } : undefined,
+          ),
+          {
+            signal: writeSignal,
+            admitMutation: async (stage) => {
+              if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                return false;
+              }
+              if (stage === "cleanup") return true;
+              const stillFresh = await checkSummaryFreshness(
+                sharedOctokit,
+                ref,
+                logger,
+                "final combined summary pre-write",
+                anchorShas,
+                shouldFailClosedPublishability(config, ctx),
+                ctx.terminatedReason,
+              );
+              if (!stillFresh.fresh) {
+                preWriteStaleReason = stillFresh.reason;
+                return false;
+              }
+              return ctx.terminatedReason === null && !writeSignal.aborted;
+            },
+            createdReviewIds: createdRequestChangesReviewIds,
+            ...(config.commentScope ? { scope: config.commentScope } : {}),
+            onPreparedBody: (body) => {
+              combinedSummaryBody = body;
+            },
+          },
+        );
+        for (const idx of flushedSnapshot) {
+          summaryFlushedIndices.add(idx);
+        }
+        progressiveSummaryHasRunning = false;
+        return res;
+      })(),
     );
     if (typeof upserted === "string") {
       combinedSummaryBody = upserted;
@@ -4703,7 +5558,13 @@ async function runReviewsInner(
       summaryScanTruncated = Boolean(upserted.truncated);
     }
   } catch (err) {
-    signal.throwIfAborted();
+    writeSignal.throwIfAborted();
+    if (ctx.terminatedReason !== null) {
+      throw abortReasonAsError(signal.reason);
+    }
+    if (preWriteStaleReason) {
+      return await handleStaleFinalSummary(preWriteStaleReason);
+    }
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.
     if (combinedSummaryBody !== undefined) {
@@ -4791,21 +5652,28 @@ async function runReviewsInner(
       runHeadSha &&
       (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
     ) {
-      signal.throwIfAborted();
-      await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
-        signal,
-        runHeadSha,
-        hasActiveBlockers,
-        degraded,
-        incomplete,
-        ...(config.commentScope ? { scope: config.commentScope } : {}),
-        ...(typeof combinedSummaryBody === "string"
-          ? { combinedSummaryBody }
-          : {}),
-        ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
-        requireCombinedSummary: true,
-        inRunClearedThreadIds,
-      });
+      if (ctx.terminatedReason !== null || writeSignal.aborted) {
+        throw abortReasonAsError(
+          signal.aborted ? signal.reason : writeSignal.reason,
+        );
+      }
+      await trackWrite(
+        dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
+          signal: writeSignal,
+          admitMutation: () => ctx.terminatedReason === null,
+          runHeadSha,
+          hasActiveBlockers,
+          degraded,
+          incomplete,
+          ...(config.commentScope ? { scope: config.commentScope } : {}),
+          ...(typeof combinedSummaryBody === "string"
+            ? { combinedSummaryBody }
+            : {}),
+          ...(summaryScanTruncated ? { summaryScanTruncated: true } : {}),
+          requireCombinedSummary: true,
+          inRunClearedThreadIds,
+        }),
+      );
     }
   }
   return outcomes;

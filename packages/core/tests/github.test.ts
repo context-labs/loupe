@@ -12043,4 +12043,311 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
     expect(startedResolves).not.toContain("PRRT_DRAIN_4");
     expect(startedResolves).not.toContain("PRRT_DRAIN_5");
   });
+
+  it("blocks createReview inside postReview when admitMutation flips false after pre-write reads", async () => {
+    let allowMutation = true;
+    api = octokit({ threadPages: [[]] });
+    const origGraphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementation(async (query, vars) => {
+      // Flip admitMutation false while postReview is fetching prior threads.
+      allowMutation = false;
+      return origGraphql(query, vars);
+    });
+    const finding = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Null deref",
+      body: "Dereferences null value.",
+    };
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Found issue",
+          findings: [finding],
+          concerns: [],
+          highlights: [],
+        },
+        [finding],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: "d".repeat(40),
+          fileCount: 1,
+          admitMutation: () => allowMutation,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.pulls.createReview).not.toHaveBeenCalled();
+  });
+
+  it("blocks updateReviewComment, resolveReviewThread, and dismissReview when admitMutation returns false", async () => {
+    const shaOld = "a".repeat(40);
+    const shaNew = "d".repeat(40);
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "PRRT_FIXED_1",
+            path: "src/a.ts",
+            line: 10,
+            root: {
+              id: 501,
+              body: `🟡 **warning** Old finding\n\n<!-- loupe:code sha=${shaOld} -->`,
+              login: "loupe-bot",
+            },
+          },
+        ],
+      ],
+    });
+    // Flip admitMutation false before thread resolution in postReview (no new findings -> resolves fixed thread).
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        { summary: "Clean", findings: [], concerns: [], highlights: [] },
+        [],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          fileCount: 1,
+          refreshPaths: new Set(["src/a.ts"]),
+          admitMutation: () => false,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    const resolveThreadCalls = api.graphql.mock.calls.filter(([query]) =>
+      String(query).includes("resolveReviewThread"),
+    );
+    expect(resolveThreadCalls).toEqual([]);
+
+    // Kept-thread in-place edit is also blocked when admitMutation returns false.
+    const escalated = {
+      path: "src/a.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Old finding",
+      body: "Old finding escalated to blocker.",
+    };
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        {
+          summary: "Escalated",
+          findings: [escalated],
+          concerns: [],
+          highlights: [],
+        },
+        [escalated],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          fileCount: 1,
+          refreshPaths: new Set(["src/a.ts"]),
+          admitMutation: () => false,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.pulls.updateReviewComment).not.toHaveBeenCalled();
+
+    // dismissStaleLoupeRequestChanges stops before dismissReview when admitMutation returns false.
+    api = octokit({
+      login: "loupe[bot]",
+      reviews: [
+        {
+          id: 901,
+          state: "CHANGES_REQUESTED",
+          body: `<!-- loupe:review:code sha=${shaOld} -->`,
+          commit_id: shaOld,
+          user: { login: "loupe[bot]" },
+        },
+      ],
+      threadPages: [[]],
+    });
+    const dismissReview = vi.fn(async () => ({}));
+    const dismissApi = {
+      ...api,
+      pulls: {
+        ...api.pulls,
+        get: vi.fn(async () => ({
+          data: { state: "open", merged: false, head: { sha: shaNew } },
+        })),
+        dismissReview,
+      },
+    };
+    const cleanSummaryBody = assembleCombinedSummary(
+      [
+        {
+          reviewer: "code",
+          row: {
+            verdict: "✅ No issues",
+            scope: "1 file",
+            takeaway: "Clean.",
+            sha: shaNew,
+            commitUrl: `https://github.com/context-labs/loupe/commit/${shaNew}`,
+            blockers: 0,
+            warnings: 0,
+            nits: 0,
+            clean: true,
+          },
+          content: `#### **code** · 1 file\n\nClean.\n\n<!-- loupe:row:{"verdict":"✅ No issues","scope":"1 file","takeaway":"Clean.","sha":"${shaNew}","blockers":0,"warnings":0,"nits":0,"clean":true} -->\n<!-- loupe:summary:code sha=${shaNew} -->`,
+        },
+      ],
+      ref,
+    );
+    const dismissResult = await dismissStaleLoupeRequestChanges(
+      dismissApi as never,
+      ref,
+      logger,
+      {
+        runHeadSha: shaNew,
+        hasActiveBlockers: false,
+        degraded: false,
+        incomplete: false,
+        combinedSummaryBody: cleanSummaryBody,
+        requireCombinedSummary: true,
+        admitMutation: () => false,
+      },
+    );
+    expect(dismissResult.dismissedReviewIds).toEqual([]);
+    expect(dismissResult.skippedReason).toBe("superseded");
+    expect(dismissReview).not.toHaveBeenCalled();
+
+    // upsertCombinedSummary blocks writes when admitMutation flips false after comment discovery.
+    let admitSummary = true;
+    api = octokit({
+      issueComments: [
+        {
+          id: 777,
+          user: { login: "loupe-bot" },
+          body: cleanSummaryBody,
+        },
+      ],
+    });
+    api.paginate.mockImplementationOnce(async () => {
+      admitSummary = false;
+      return [
+        {
+          id: 777,
+          user: { login: "loupe-bot" },
+          body: cleanSummaryBody,
+        },
+      ];
+    });
+    await expect(
+      upsertCombinedSummary(api as never, ref, cleanSummaryBody, {
+        admitMutation: () => admitSummary,
+      }),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+
+    // Standalone postReview (deferSummary=false) blocks summary write if admitMutation flips false after reads.
+    let admitStandalone = true;
+    api = octokit({ threadPages: [[]] });
+    api.paginate.mockImplementation(async () => {
+      admitStandalone = false;
+      return [];
+    });
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        { summary: "Clean", findings: [], concerns: [], highlights: [] },
+        [],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          fileCount: 1,
+          refreshPaths: new Set(["src/a.ts"]),
+          deferSummary: false,
+          admitMutation: () => admitStandalone,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
+
+    // submitRequestChangesReview skips retry POST when admitMutation flips false during reconciliation.
+    let admitRetry = true;
+    api = octokit({ login: "loupe[bot]", reviews: [] });
+    api.pulls.createReview.mockRejectedValueOnce(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+    api.paginate.mockImplementationOnce(async () => {
+      admitRetry = false;
+      return [];
+    });
+    const sentAfterLatch = await submitRequestChangesReview(
+      api as never,
+      ref,
+      shaNew,
+      `<!-- loupe:blocker-upgrade -->`,
+      logger,
+      undefined,
+      undefined,
+      undefined,
+      () => admitRetry,
+    );
+    expect(sentAfterLatch).toBe(false);
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(api.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request: expect.objectContaining({
+          retries: 0,
+          admitMutation: expect.any(Function),
+        }),
+      }),
+    );
+
+    // upsertCombinedSummary passes "cleanup" stage to admitMutation for both stale-tagging and minimizing.
+    const observedStages: Array<string | undefined> = [];
+    const existingCombinedBody = `${cleanSummaryBody}\n\n<!-- loupe:summary:combined -->`;
+    const dupComments = [
+      {
+        id: 777,
+        node_id: "IC_main",
+        user: { login: "loupe[bot]" },
+        body: existingCombinedBody,
+      },
+      {
+        id: 778,
+        node_id: "IC_dup",
+        user: { login: "loupe[bot]" },
+        body: existingCombinedBody,
+      },
+    ];
+    api = octokit({ login: "loupe[bot]" });
+    api.paginate.mockResolvedValueOnce(dupComments);
+    await upsertCombinedSummary(api as never, ref, cleanSummaryBody, {
+      admitMutation: (stage) => {
+        observedStages.push(stage);
+        return true;
+      },
+    });
+    expect(observedStages).toEqual(["summary", "cleanup", "cleanup"]);
+    expect(api.graphql).toHaveBeenCalledTimes(1);
+
+    // Rejecting "cleanup" stage allows the summary write while skipping legacy/duplicate cleanup mutations.
+    api = octokit({ login: "loupe[bot]" });
+    api.paginate.mockResolvedValueOnce(dupComments);
+    await upsertCombinedSummary(api as never, ref, cleanSummaryBody, {
+      admitMutation: (stage) => stage === "summary",
+    });
+    expect(api.issues.updateComment).toHaveBeenCalledTimes(1);
+    expect(api.issues.updateComment).toHaveBeenCalledWith(
+      expect.objectContaining({ comment_id: 778 }),
+    );
+    expect(api.graphql).not.toHaveBeenCalled();
+  });
 });
