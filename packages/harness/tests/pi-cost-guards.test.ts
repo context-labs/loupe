@@ -801,10 +801,13 @@ describe("pi thinking-limit recovery stays on the same model", () => {
   });
 
   it("bounds dynamic-default Google models across all levels so pi-ai never emits unbounded thinkingBudget=-1", async () => {
-    const geminiProLatest = resolvePiModel("google/gemini-pro-latest", {
-      env: { GEMINI_API_KEY: "gemini-test-key-1234567890" },
-    }).model;
-    const budgets = thinkingBudgetsForCharLimit(60_000, geminiProLatest);
+    const dynamicBudgetGoogle = resolvePiModel(
+      "google/deep-research-preview-04-2026",
+      {
+        env: { GEMINI_API_KEY: "gemini-test-key-1234567890" },
+      },
+    ).model;
+    const budgets = thinkingBudgetsForCharLimit(60_000, dynamicBudgetGoogle);
     expect(budgets).toEqual({
       minimal: 128,
       low: 2_048,
@@ -813,8 +816,25 @@ describe("pi thinking-limit recovery stays on the same model", () => {
     });
     // Generous guard (>= 32,768 tokens) preserves native dynamic thinking (-1) instead of capping lower levels.
     expect(
-      thinkingBudgetsForCharLimit(200_000, geminiProLatest),
+      thinkingBudgetsForCharLimit(200_000, dynamicBudgetGoogle),
     ).toBeUndefined();
+
+    // Models declaring compat.thinkingConfig="level" (such as gemini-pro-latest in pi-ai 1.11+)
+    // serialize discrete thinkingLevel rather than token budgets, so tight guards step levels instead.
+    const geminiProLatest = resolvePiModel("google/gemini-pro-latest", {
+      env: { GEMINI_API_KEY: "gemini-test-key-1234567890" },
+    }).model;
+    const tightGeminiProBudgets = thinkingBudgetsForCharLimit(
+      4_096,
+      geminiProLatest,
+    );
+    expect(
+      thinkingLimitStepDownLevel(
+        geminiProLatest,
+        "high",
+        tightGeminiProBudgets,
+      ),
+    ).toBe("low");
 
     // Bedrock adaptive Claude models are effort-based, not token-budget models: tight guard must still step high -> low.
     const bedrockAdaptive = {
@@ -837,11 +857,11 @@ describe("pi thinking-limit recovery stays on the same model", () => {
       thinkingLimitStepDownLevel(bedrockAdaptive, "high", tightBedrockBudgets),
     ).toBe("low");
 
-    // Verify pi-ai serializes positive thinkingBudget instead of -1 on gemini-pro-latest.
+    // Verify pi-ai serializes positive thinkingBudget instead of -1 on dynamic-default budget models.
     const catalog = builtinModels();
     let captured: Record<string, unknown> | undefined;
     const stream = catalog.streamSimple(
-      geminiProLatest,
+      dynamicBudgetGoogle,
       {
         messages: [{ role: "user", content: "ping", timestamp: 1 }],
       },
@@ -863,6 +883,31 @@ describe("pi thinking-limit recovery stays on the same model", () => {
         }
       )?.thinkingConfig?.thinkingBudget,
     ).toBe(15_000);
+
+    // And verify gemini-pro-latest serializes discrete thinkingLevel (not thinkingBudget).
+    let capturedLevel: Record<string, unknown> | undefined;
+    const levelStream = catalog.streamSimple(
+      geminiProLatest,
+      {
+        messages: [{ role: "user", content: "ping", timestamp: 1 }],
+      },
+      {
+        apiKey: "gemini-test-key-1234567890",
+        reasoning: "high",
+        onPayload: (payload) => {
+          capturedLevel = payload as Record<string, unknown>;
+          throw new Error("stop-before-network");
+        },
+      },
+    );
+    await levelStream.result().catch(() => undefined);
+    expect(
+      (
+        capturedLevel?.["config"] as {
+          thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number };
+        }
+      )?.thinkingConfig,
+    ).toMatchObject({ thinkingLevel: "HIGH" });
   });
 
   it("aligns OpenRouter Gemini 2.5 reasoning.max_tokens with OpenRouter effort ratios without mutating generous guards or Gemini 3+ models", async () => {

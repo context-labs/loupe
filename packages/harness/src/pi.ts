@@ -671,10 +671,12 @@ function inferBuiltinProviderFromPlainId(modelId: string): string | undefined {
   return undefined;
 }
 
-function pickDefaultBuiltinSpec(ctxEnv: Record<string, string> | undefined): {
-  readonly provider: string;
-  readonly modelId: string;
-} {
+function pickDefaultBuiltinSpec(ctxEnv: Record<string, string> | undefined):
+  | {
+      readonly provider: string;
+      readonly modelId: string;
+    }
+  | undefined {
   if (
     resolveProviderApiKey("anthropic", ctxEnv) ||
     lookupEnvValue("ANTHROPIC_AUTH_TOKEN", ctxEnv)
@@ -693,7 +695,7 @@ function pickDefaultBuiltinSpec(ctxEnv: Record<string, string> | undefined): {
   if (resolveProviderApiKey("xai", ctxEnv)) {
     return { provider: "xai", modelId: "grok-4.6" };
   }
-  return { provider: "anthropic", modelId: "claude-opus-4-6" };
+  return undefined;
 }
 
 /**
@@ -727,6 +729,32 @@ export function resolvePiModel(
       : undefined;
   const finish = (resolved: ResolvedPiModel): ResolvedPiModel =>
     applyModelOverrides(resolved, spec, whip, extraOverrides);
+  const resolveMoonshotInferenceFallback = (
+    rest: string,
+  ): ResolvedPiModel | undefined => {
+    // Config-less fallback for users migrating from the default whip+Inference.net
+    // path to default pi without a provider block: when INFERENCE_API_KEY is
+    // present and no Moonshot key is configured, route moonshotai/* models
+    // through Inference.net rather than failing on a missing MOONSHOT_API_KEY.
+    if (
+      !whip &&
+      !resolveProviderApiKey("moonshotai", ctx.env) &&
+      lookupEnvValue("INFERENCE_API_KEY", ctx.env)
+    ) {
+      return resolveCustomModel(
+        {
+          name: "inference-net",
+          label: "Inference.net",
+          baseUrl: "https://api.inference.net/v1",
+          apiKeyEnv: "INFERENCE_API_KEY",
+        },
+        `moonshotai/${rest}`,
+        ctx.env,
+        undefined,
+      );
+    }
+    return undefined;
+  };
 
   if (!spec) {
     if (whip && primaryCustomProvider) {
@@ -735,10 +763,21 @@ export function resolvePiModel(
         return resolvePiModel(defaultId, ctx, extraOverrides);
       }
     }
-    const fallback = pickDefaultBuiltinSpec(ctx.env);
-    return finish(
-      resolveBuiltinModel(fallback.provider, fallback.modelId, ctx.env),
-    );
+    const keyedBuiltin = pickDefaultBuiltinSpec(ctx.env);
+    if (keyedBuiltin) {
+      return finish(
+        resolveBuiltinModel(
+          keyedBuiltin.provider,
+          keyedBuiltin.modelId,
+          ctx.env,
+        ),
+      );
+    }
+    const inferenceFallback = resolveMoonshotInferenceFallback("kimi-k3.1-pro");
+    if (inferenceFallback) {
+      return finish(inferenceFallback);
+    }
+    return finish(resolveBuiltinModel("anthropic", "claude-opus-4-6", ctx.env));
   }
 
   // 1. Explicit `provider:model` syntax.
@@ -752,6 +791,10 @@ export function resolvePiModel(
     }
     const normalized = normalizeProviderId(rawPrefix);
     if (catalog.getProvider(normalized)) {
+      if (normalized === "moonshotai") {
+        const inferenceFallback = resolveMoonshotInferenceFallback(rest);
+        if (inferenceFallback) return finish(inferenceFallback);
+      }
       return finish(resolveBuiltinModel(normalized, rest, ctx.env));
     }
   }
@@ -776,6 +819,10 @@ export function resolvePiModel(
     }
     const normalized = normalizeProviderId(rawPrefix);
     if (catalog.getProvider(normalized)) {
+      if (normalized === "moonshotai") {
+        const inferenceFallback = resolveMoonshotInferenceFallback(rest);
+        if (inferenceFallback) return finish(inferenceFallback);
+      }
       return finish(resolveBuiltinModel(normalized, rest, ctx.env));
     }
     if (primaryCustomProvider) {
@@ -1522,19 +1569,28 @@ function supportsOffThinking(model: Model<Api>): boolean {
 }
 
 function getGeminiMajorVersion(id: string): number | undefined {
-  const match = /\bgemini-(\d+)(?:\.\d+)?(?:-|$)/.exec(id);
+  const match = /gemini(?:-live)?-(\d+)/.exec(id.toLowerCase());
   if (!match?.[1]) return undefined;
   const major = Number.parseInt(match[1], 10);
   return Number.isFinite(major) ? major : undefined;
 }
 
 /**
- * Mirror `@earendil-works/pi-ai`'s Google wire-format split: Gemini 3+,
- * Gemini 4+, Gemma 4, and the flash-latest aliases use discrete
- * `thinkingLevel`; all other Google reasoning models (Gemini 2.5 and aliases
- * like `gemini-pro-latest`) use token-based `thinkingBudget`.
+ * Mirror `@earendil-works/pi-ai`'s Google wire-format split: explicit
+ * `compat.thinkingConfig` takes precedence (`"level"` vs `"budget"`), falling
+ * back to the model ID heuristic (Gemini 3+, Gemini 4+, Gemma 4, and
+ * flash-latest aliases use discrete `thinkingLevel`; all other Google
+ * reasoning models use token-based `thinkingBudget`).
  */
 function usesGoogleThinkingLevel(model: Model<Api>): boolean {
+  if (model.api === "google-generative-ai" || model.api === "google-vertex") {
+    const format = (
+      model as Model<"google-generative-ai"> | Model<"google-vertex">
+    ).compat?.thinkingConfig;
+    if (format !== undefined) {
+      return format === "level";
+    }
+  }
   const id = model.id.toLowerCase();
   return (
     /gemini-3(?:\.\d+)?-(?:pro|flash)/.test(id) ||
@@ -1802,7 +1858,7 @@ function nativeThinkingBudgetsForModel(
 /**
  * Provider-native thinking budgets aligned with the client-side thinking char
  * guard, so token-budget providers (Anthropic budget thinking, Gemini 2.5,
- * dynamic-budget Google models like `gemini-pro-latest`, OpenRouter Gemini 2.5,
+ * dynamic-budget Google models, OpenRouter Gemini 2.5,
  * Bedrock, budget-style OpenAI-compatible APIs) stop thinking on their own
  * before the guard has to abort a paid stream. Only levels whose native default
  * for `model` would exceed the guard are capped (except dynamic-default Google

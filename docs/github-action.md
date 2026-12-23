@@ -9,13 +9,13 @@ deps, and runs the reviewer against the PR. The install
 3 attempts (2s, then 5s backoff); the third attempt targets
 `https://registry.npmjs.org` directly with a `::warning::` in case a configured
 mirror is unreachable. Every attempt keeps `--frozen-lockfile --production`, so
-lockfile integrity is always enforced. External CLI harnesses (`claude`,
-`codex`) must be installed by the consuming workflow. For `whip`, CI runs
-(`CI=true` or `GITHUB_ACTIONS=true`) always skip `PATH` lookup and download
+lockfile integrity is always enforced. The default built-in `pi` harness runs
+in-process and requires no CLI installation step. External CLI harnesses
+(`claude`, `codex`) must be installed by the consuming workflow. For `whip`, CI
+runs (`CI=true` or `GITHUB_ACTIONS=true`) always skip `PATH` lookup and download
 the SHA-256-verified pinned `whip` release automatically (failing closed if
 verification or download fails), so workflows do not need a separate `whip`
-install step. The built-in `pi` harness runs in-process and requires no CLI
-installation step.
+install step.
 
 ## Minimal workflow
 
@@ -38,17 +38,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: context-labs/loupe@v0
         with:
-          harness: whip
+          harness: pi # default
           model: moonshotai/kimi-k3.1-pro
           config: .loupe.json
         env:
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
-          # Required if .loupe.json ships a whip provider block (fail closed on
-          # an unlisted host); set it to your provider's host.
+          # Required if .loupe.json ships a pi (or legacy whip) provider block
+          # (fail closed on an unlisted host); set it to your provider's host.
           LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
 ```
 
-See `examples/review.example.yml` for whip / claude / custom-prompt
+See `examples/review.example.yml` for pi / claude / custom-prompt / config-driven
 variants.
 
 ## Chat: `@loupe` in PR comments
@@ -128,10 +128,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: context-labs/loupe@v0
-        with: { harness: whip, config: .loupe.json }
+        with: { config: .loupe.json }
         env:
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
-          # Required if .loupe.json ships a whip provider block (fail closed).
+          # Required if .loupe.json ships a pi (or legacy whip) provider block (fail closed).
           LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
 ```
 
@@ -255,14 +255,14 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_CREDENTIAL_PROVIDERS`, `LOUPE_INFISICAL_ENV`,
 `LOUPE_INFISICAL_PROJECT_ID`, `LOUPE_PROFILE`, `LOUPE_VERIFY`, `LOUPE_FULL`,
 `LOUPE_ENSEMBLE`, `LOUPE_SKILLS`, `LOUPE_TIMEZONE`, `LOUPE_MAX_TURNS`,
-`LOUPE_COMPACTION_MAX_TOKENS` (positive integer discretionary `pi` compaction trigger threshold; overrides per-leg, per-reviewer, top-level, and `whip.modelOverrides` settings, default `64000`),
+`LOUPE_COMPACTION_MAX_TOKENS` (positive integer discretionary `pi` compaction trigger threshold; overrides per-leg, per-reviewer, top-level, and `pi.modelOverrides` / `whip.modelOverrides` settings, default `64000`),
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`,
 `LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
 `.loupe.json` or `false`; `true` enables streaming publication),
 `LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`), `LOUPE_PROMPT_LAYOUT` (`legacy` | `shared-prefix`), `LOUPE_PREWARM_PREFIX` (`true` | `false`), `LOUPE_PREWARM_WAIT_TIMEOUT_MS` (non-negative integer ms; default `25000`, `0` skips waiting), `LOUPE_SERIALIZED_PR_LOCK` (`true` | `false`, default `false`), `LOUPE_POLL_INTERVAL_SECONDS` (non-negative integer seconds, default `15`; `0` disables proactive ETag polling),
 `LOUPE_PATCH_ID_SKIP` (`off` | `shadow` | `on`; workflow env override and emergency kill switch taking precedence over `patch-id-skip` / `LOUPE_PATCH_ID_SKIP_INPUT` and `.loupe.json`),
 `LOUPE_PATCH_ID_SKIP_INPUT` (internal bridge for the `patch-id-skip` Action input so `LOUPE_PATCH_ID_SKIP=off` always wins),
-`LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),
+`LOUPE_ALLOWED_PROVIDER_HOSTS` (`pi`/`whip` provider-host allow-list; see [credentials.md](credentials.md)),
 `LOUPE_HARNESS_TIMEOUT_MS` (hard wall-clock cap per harness run in ms, covering both CLI subprocesses and in-process `pi` runs; default 15 minutes),
 `LOUPE_HARNESS_IDLE_TIMEOUT_MS` (continuous-silence cap in ms; default 5 minutes. For `whip`, reset on any stdout/stderr output, paused while any `subagent` tool call is active, and re-armed with a fresh window once the last `subagent` finishes; for in-process `pi`, reset on any agent event such as text/thinking deltas or tool start/end. Raise for legitimate long-silent model turns),
 `LOUPE_PI_MAX_TURN_THINKING_CHARS` (per-attempt continuous thinking character cap for in-process `pi`; default `60000`, set to `0` to disable),
