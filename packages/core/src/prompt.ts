@@ -733,26 +733,29 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       sharedFenceOpts,
     );
 
-    // Full (unfocused, unsharded) passes inline the full scoped diff in the
-    // shared prefix when it fits `inlineLimit` so concurrent full reviewers
-    // share KV cache over the diff. Sharded passes and incremental `focusPaths`
-    // passes keep only PR metadata + compact file tree + diff pointer in the
-    // shared prefix and inline only their assigned `focusPaths` hunks in the
-    // tail so incremental runs never embed un-reassessed PR diffs.
+    // Full (non-incremental) passes inline the canonical PR diff in the shared
+    // prefix when it fits `inlineLimit` regardless of whether a specific
+    // reviewer sharded, so sharded and unsharded full reviewers on the same PR
+    // share a byte-identical KV prefix. Incremental passes (`focusPaths`
+    // without sharding, or sharded incremental runs with `priorSha`/`deltaDiff`)
+    // keep only PR metadata + compact file tree + diff pointer in the shared
+    // prefix and inline only their assigned `focusPaths` hunks in the tail so
+    // incremental runs never embed un-reassessed PR diffs.
+    const isIncrementalPass = Boolean(
+      (focusSet && !input.shard) || rawDeltaDiff || input.priorSha,
+    );
     const inlineLimit =
       input.inlineDiffMaxChars ?? DEFAULT_INLINE_DIFF_MAX_CHARS;
     const sharedFullDiff =
       input.diffPath &&
-      !input.shard &&
-      !focusSet &&
+      !isIncrementalPass &&
       inlineLimit > 0 &&
       input.files.length > 0
         ? renderDiff(input.files)
         : "";
     const sharedDiffInlined =
       Boolean(input.diffPath) &&
-      !input.shard &&
-      !focusSet &&
+      !isIncrementalPass &&
       inlineLimit > 0 &&
       input.files.length > 0 &&
       sharedFullDiff.length <= inlineLimit;
@@ -771,7 +774,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
               PR_FILES_FENCE_OPTS,
             ),
             fenceUntrusted(
-              `The full scoped unified diff is already included below (and also written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
+              `The full PR unified diff is already included below (and also written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
               sharedFullDiff,
               PR_DIFF_FENCE_OPTS,
             ),
@@ -998,7 +1001,9 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
               sanitizedFocusPaths.map((p) => `- ${p}`).join("\n"),
               PR_FILES_FENCE_OPTS,
             ),
-            "Inspect every assigned file thoroughly. The full PR file tree is listed above and the complete PR diff is available on disk for cross-file context. Anchor findings on the defective line in any changed PR file.",
+            sharedDiffInlined
+              ? "Inspect every assigned file thoroughly. The full PR diff is already included above for cross-file context. Anchor findings on the defective line in any changed PR file."
+              : "Inspect every assigned file thoroughly. The full PR file tree is listed above and the complete PR diff is available on disk for cross-file context. Anchor findings on the defective line in any changed PR file.",
           ].join("\n")
         : [
             fenceUntrusted(

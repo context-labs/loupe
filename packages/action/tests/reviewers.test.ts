@@ -1667,6 +1667,13 @@ describe("promptLayout and prewarmPrefix config", () => {
     expect(docs?.skipUnanimousVerifyForNonBlockers).toBeUndefined();
     expect(docs?.repairModel).toBeUndefined();
 
+    const zeroTimeout = config({
+      prewarmWaitTimeoutMs: 0,
+      reviewers: [{ name: "code", prompt: "x", prewarmWaitTimeoutMs: 0 }],
+    });
+    expect(loadSettings(zeroTimeout).prewarmWaitTimeoutMs).toBe(0);
+    expect(loadReviewers(zeroTimeout)[0]?.prewarmWaitTimeoutMs).toBe(0);
+
     for (const invalid of [
       {
         verifyRouting: "self-grade",

@@ -1898,127 +1898,133 @@ async function runSingleReplayCase(
       readonly findings: readonly Finding[];
     }> = [];
 
-    for (const reviewer of reviewers) {
-      const mergedPrecedents = [opts.precedentsText, reviewer.precedentsText]
-        .map((t) => t?.trim())
-        .filter((t): t is string => Boolean(t))
-        .join("\n\n");
+    try {
+      for (const reviewer of reviewers) {
+        const mergedPrecedents = [opts.precedentsText, reviewer.precedentsText]
+          .map((t) => t?.trim())
+          .filter((t): t is string => Boolean(t))
+          .join("\n\n");
 
-      const req: LocalReviewRequest = {
-        harness: reviewer.resolvedHarness ?? opts.harness,
-        workdir: worktreeDir,
-        harnessEnv: reviewer.resolvedHarnessEnv ?? opts.harnessEnv ?? {},
-        ...(opts.whipConfig ? { whipConfig: opts.whipConfig } : {}),
-        conventionPaths,
-        diff: diffContext,
-        base: resolvedBase,
-        reviewerName: reviewer.name,
-        ...(reviewer.guidance !== undefined
-          ? { guidance: reviewer.guidance }
-          : {}),
-        ...(reviewer.include ? { include: reviewer.include } : {}),
-        ...(reviewer.exclude ? { exclude: reviewer.exclude } : {}),
-        ...(reviewer.whenChanged ? { whenChanged: reviewer.whenChanged } : {}),
-        ...(reviewer.dirs ? { dirs: reviewer.dirs } : {}),
-        ...(reviewer.pathInstructions
-          ? { pathInstructions: reviewer.pathInstructions }
-          : {}),
-        ...(reviewer.skills ? { skills: reviewer.skills } : {}),
-        ...(opts.model !== undefined
-          ? { model: opts.model }
-          : reviewer.model !== undefined
-            ? { model: reviewer.model }
+        const req: LocalReviewRequest = {
+          harness: reviewer.resolvedHarness ?? opts.harness,
+          workdir: worktreeDir,
+          harnessEnv: reviewer.resolvedHarnessEnv ?? opts.harnessEnv ?? {},
+          ...(opts.whipConfig ? { whipConfig: opts.whipConfig } : {}),
+          conventionPaths,
+          diff: diffContext,
+          base: resolvedBase,
+          reviewerName: reviewer.name,
+          ...(reviewer.guidance !== undefined
+            ? { guidance: reviewer.guidance }
             : {}),
-        ...(opts.reasoning !== undefined
-          ? { reasoning: opts.reasoning }
-          : reviewer.reasoning !== undefined
-            ? { reasoning: reviewer.reasoning }
+          ...(reviewer.include ? { include: reviewer.include } : {}),
+          ...(reviewer.exclude ? { exclude: reviewer.exclude } : {}),
+          ...(reviewer.whenChanged
+            ? { whenChanged: reviewer.whenChanged }
             : {}),
-        ...(opts.verify !== undefined
-          ? { verify: opts.verify }
-          : reviewer.verify !== undefined
-            ? { verify: reviewer.verify }
+          ...(reviewer.dirs ? { dirs: reviewer.dirs } : {}),
+          ...(reviewer.pathInstructions
+            ? { pathInstructions: reviewer.pathInstructions }
             : {}),
-        ...(opts.verifyHarness !== undefined
-          ? {
-              verifyHarness: opts.verifyHarness,
-              ...(opts.verifyHarnessEnv !== undefined
-                ? { verifyHarnessEnv: opts.verifyHarnessEnv }
-                : {}),
-            }
-          : reviewer.resolvedVerifyHarness !== undefined
+          ...(reviewer.skills ? { skills: reviewer.skills } : {}),
+          ...(opts.model !== undefined
+            ? { model: opts.model }
+            : reviewer.model !== undefined
+              ? { model: reviewer.model }
+              : {}),
+          ...(opts.reasoning !== undefined
+            ? { reasoning: opts.reasoning }
+            : reviewer.reasoning !== undefined
+              ? { reasoning: reviewer.reasoning }
+              : {}),
+          ...(opts.verify !== undefined
+            ? { verify: opts.verify }
+            : reviewer.verify !== undefined
+              ? { verify: reviewer.verify }
+              : {}),
+          ...(opts.verifyHarness !== undefined
             ? {
-                verifyHarness: reviewer.resolvedVerifyHarness,
-                verifyHarnessEnv: reviewer.resolvedVerifyHarnessEnv,
+                verifyHarness: opts.verifyHarness,
+                ...(opts.verifyHarnessEnv !== undefined
+                  ? { verifyHarnessEnv: opts.verifyHarnessEnv }
+                  : {}),
               }
+            : reviewer.resolvedVerifyHarness !== undefined
+              ? {
+                  verifyHarness: reviewer.resolvedVerifyHarness,
+                  verifyHarnessEnv: reviewer.resolvedVerifyHarnessEnv,
+                }
+              : {}),
+          ...(opts.verifyModel !== undefined
+            ? { verifyModel: opts.verifyModel }
+            : reviewer.verifyModel !== undefined
+              ? { verifyModel: reviewer.verifyModel }
+              : {}),
+          ...(opts.verifyReasoning !== undefined
+            ? { verifyReasoning: opts.verifyReasoning }
+            : reviewer.verifyReasoning !== undefined
+              ? { verifyReasoning: reviewer.verifyReasoning }
+              : {}),
+          ...(opts.verifyMaxTurns !== undefined
+            ? { verifyMaxTurns: opts.verifyMaxTurns }
+            : reviewer.verifyMaxTurns !== undefined
+              ? { verifyMaxTurns: reviewer.verifyMaxTurns }
+              : {}),
+          ...(opts.profile !== undefined
+            ? { profile: opts.profile }
+            : reviewer.profile !== undefined
+              ? { profile: reviewer.profile }
+              : {}),
+          ...(opts.agentic !== undefined
+            ? { agentic: opts.agentic }
+            : reviewer.agentic !== undefined
+              ? { agentic: reviewer.agentic }
+              : {}),
+          ...(opts.maxTurns !== undefined
+            ? { maxTurns: opts.maxTurns }
+            : reviewer.maxTurns !== undefined
+              ? { maxTurns: reviewer.maxTurns }
+              : {}),
+          ...(opts.compactionMaxTokens !== undefined
+            ? { compactionMaxTokens: opts.compactionMaxTokens }
+            : reviewer.compactionMaxTokens !== undefined
+              ? { compactionMaxTokens: reviewer.compactionMaxTokens }
+              : {}),
+          ...(reviewer.resolvedEnsembleModels
+            ? { ensembleModels: reviewer.resolvedEnsembleModels }
             : {}),
-        ...(opts.verifyModel !== undefined
-          ? { verifyModel: opts.verifyModel }
-          : reviewer.verifyModel !== undefined
-            ? { verifyModel: reviewer.verifyModel }
+          ...(reviewer.maxComments !== undefined
+            ? { maxComments: reviewer.maxComments }
             : {}),
-        ...(opts.verifyReasoning !== undefined
-          ? { verifyReasoning: opts.verifyReasoning }
-          : reviewer.verifyReasoning !== undefined
-            ? { verifyReasoning: reviewer.verifyReasoning }
+          ...(reviewer.procedure !== undefined
+            ? { procedure: reviewer.procedure }
             : {}),
-        ...(opts.verifyMaxTurns !== undefined
-          ? { verifyMaxTurns: opts.verifyMaxTurns }
-          : reviewer.verifyMaxTurns !== undefined
-            ? { verifyMaxTurns: reviewer.verifyMaxTurns }
+          ...(reviewer.promptCache !== undefined
+            ? { promptCache: reviewer.promptCache }
             : {}),
-        ...(opts.profile !== undefined
-          ? { profile: opts.profile }
-          : reviewer.profile !== undefined
-            ? { profile: reviewer.profile }
+          ...(reviewer.cacheRetention !== undefined
+            ? { cacheRetention: reviewer.cacheRetention }
             : {}),
-        ...(opts.agentic !== undefined
-          ? { agentic: opts.agentic }
-          : reviewer.agentic !== undefined
-            ? { agentic: reviewer.agentic }
+          ...(reviewer.timezone ? { timezone: reviewer.timezone } : {}),
+          ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),
+          ...(reviewer.hotspots !== undefined
+            ? { hotspots: reviewer.hotspots }
             : {}),
-        ...(opts.maxTurns !== undefined
-          ? { maxTurns: opts.maxTurns }
-          : reviewer.maxTurns !== undefined
-            ? { maxTurns: reviewer.maxTurns }
+          ...(reviewer.incidentMemoryText
+            ? { incidentMemoryText: reviewer.incidentMemoryText }
             : {}),
-        ...(opts.compactionMaxTokens !== undefined
-          ? { compactionMaxTokens: opts.compactionMaxTokens }
-          : reviewer.compactionMaxTokens !== undefined
-            ? { compactionMaxTokens: reviewer.compactionMaxTokens }
-            : {}),
-        ...(reviewer.resolvedEnsembleModels
-          ? { ensembleModels: reviewer.resolvedEnsembleModels }
-          : {}),
-        ...(reviewer.maxComments !== undefined
-          ? { maxComments: reviewer.maxComments }
-          : {}),
-        ...(reviewer.procedure !== undefined
-          ? { procedure: reviewer.procedure }
-          : {}),
-        ...(reviewer.promptCache !== undefined
-          ? { promptCache: reviewer.promptCache }
-          : {}),
-        ...(reviewer.cacheRetention !== undefined
-          ? { cacheRetention: reviewer.cacheRetention }
-          : {}),
-        ...(reviewer.timezone ? { timezone: reviewer.timezone } : {}),
-        ...(mergedPrecedents ? { precedentsText: mergedPrecedents } : {}),
-        ...(reviewer.hotspots !== undefined
-          ? { hotspots: reviewer.hotspots }
-          : {}),
-        ...(reviewer.incidentMemoryText
-          ? { incidentMemoryText: reviewer.incidentMemoryText }
-          : {}),
-        runCache,
-        logger,
-      };
+          runCache,
+          logger,
+        };
 
-      const reviewResult = await runner.runLocalReview(req);
-      perReviewerFindings.push({
-        reviewer: reviewer.name,
-        findings: [...reviewResult.inline, ...reviewResult.overflow],
-      });
+        const reviewResult = await runner.runLocalReview(req);
+        perReviewerFindings.push({
+          reviewer: reviewer.name,
+          findings: [...reviewResult.inline, ...reviewResult.overflow],
+        });
+      }
+    } finally {
+      runCache.dispose?.();
     }
 
     const stampReviewer = Boolean(opts.configPath || opts.reviewerFilter);

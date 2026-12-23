@@ -192,7 +192,7 @@ const reviewerSchema = z
     /** Pre-warm shared prompt prefixes before parallel fan-out. */
     prewarmPrefix: z.boolean().optional(),
     /** Max milliseconds to await a keyed/explicit-cache pre-warm before parallel fan-out (default 25000). */
-    prewarmWaitTimeoutMs: z.number().int().positive().optional(),
+    prewarmWaitTimeoutMs: z.number().int().nonnegative().optional(),
     /** Directory or directories this reviewer covers; overrides the top-level `dir`. */
     dir: z.union([z.string(), z.array(z.string())]).optional(),
     /** Optional path to a learned-precedents Markdown file, relative to the config file. */
@@ -640,7 +640,7 @@ const configSchema = z
     cacheRetention: cacheRetentionSchema.optional(),
     promptLayout: promptLayoutSchema.optional(),
     prewarmPrefix: z.boolean().optional(),
-    prewarmWaitTimeoutMs: z.number().int().positive().optional(),
+    prewarmWaitTimeoutMs: z.number().int().nonnegative().optional(),
     whip: whipConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {

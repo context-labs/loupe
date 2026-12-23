@@ -187,9 +187,9 @@ function asVerifyRouting(v: string | undefined): VerifyRouting | undefined {
 function asPrewarmWaitTimeoutMs(v: string | undefined): number | undefined {
   if (v === undefined) return undefined;
   const n = Number(v);
-  if (!Number.isInteger(n) || n <= 0) {
+  if (!Number.isInteger(n) || n < 0) {
     throw new Error(
-      `Invalid prewarm-wait-timeout-ms "${v}". Use a positive integer.`,
+      `Invalid prewarm-wait-timeout-ms "${v}". Use a non-negative integer.`,
     );
   }
   return n;

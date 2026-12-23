@@ -20,6 +20,7 @@ import {
   countSeverities,
   createInProgressCheckRun,
   createPrefixPrewarmCoordinator,
+  DEFAULT_PREWARM_WAIT_TIMEOUT_MS,
   createReviewRunCache,
   DEFAULT_CHECK_RUN_NAME,
   dedupeFindings,
@@ -2535,6 +2536,11 @@ async function runReviewsInner(
         : prefetchedPull.files;
     if (
       hasCanonicalCheckout &&
+      activeCollectors.some(
+        ({ input }) =>
+          (input.promptLayout ?? "legacy") === "shared-prefix" &&
+          (input.agentic ?? true),
+      ) &&
       typeof retainCanonicalDiffFile === "function" &&
       canonicalFiles.length > 0
     ) {
@@ -2563,22 +2569,25 @@ async function runReviewsInner(
     String(index),
   );
   const prewarmParticipantSet = new Set(prewarmParticipantIds);
-  const participantPrewarmWaitTimeoutMs = prewarmParticipants.reduce<
+  const defaultPrewarmWaitTimeoutMs =
+    typeof DEFAULT_PREWARM_WAIT_TIMEOUT_MS === "number"
+      ? DEFAULT_PREWARM_WAIT_TIMEOUT_MS
+      : 25_000;
+  const participantPrewarmTimeoutMs = prewarmParticipants.reduce<
     number | undefined
   >((acc, { input }) => {
     const v = input.prewarmWaitTimeoutMs;
-    if (v === undefined) return acc;
-    return acc === undefined ? v : Math.max(acc, v);
+    const effective =
+      v === undefined || v <= 0 ? defaultPrewarmWaitTimeoutMs : v;
+    return acc === undefined ? effective : Math.max(acc, effective);
   }, undefined);
-  const effectivePrewarmWaitTimeoutMs =
-    participantPrewarmWaitTimeoutMs ?? config.prewarmWaitTimeoutMs;
   const prewarmCoordinator =
     prewarmParticipantIds.length >= 2 &&
     typeof createPrefixPrewarmCoordinator === "function"
       ? createPrefixPrewarmCoordinator(prewarmParticipantIds, {
           logger,
-          ...(effectivePrewarmWaitTimeoutMs !== undefined
-            ? { prewarmWaitTimeoutMs: effectivePrewarmWaitTimeoutMs }
+          ...(participantPrewarmTimeoutMs !== undefined
+            ? { prewarmTimeoutMs: participantPrewarmTimeoutMs }
             : {}),
         })
       : undefined;

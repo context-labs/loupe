@@ -1683,4 +1683,102 @@ describe("Wave-2 adversarial safety regressions", () => {
     expect(produced.diagnostics.verify).toBe("passed");
     expect(produced.inline).toHaveLength(0);
   });
+
+  it("never shares a pre-verify rejection across adjacent non-overlapping line ranges", async () => {
+    const workdir = makeWorkdir();
+    const pull = makePull();
+    const runCache = createReviewRunCache();
+    let verifyCalls = 0;
+
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.phase?.startsWith("verify")) {
+          verifyCalls += 1;
+          const isLine2 = /src\/app\.ts`?:2\b/.test(ctx.userPrompt);
+          return JSON.stringify({
+            verdicts: [
+              {
+                index: 0,
+                real: !isLine2,
+                reason: isLine2
+                  ? "Line 2 is guarded"
+                  : "Line 4 is actually buggy",
+              },
+            ],
+          });
+        }
+        const isFirst =
+          ctx.systemPrompt.includes("Rev A") ||
+          ctx.userPrompt.includes("Rev A");
+        return JSON.stringify({
+          summary: "Found warning.",
+          findings: [
+            {
+              path: "src/app.ts",
+              line: isFirst ? 2 : 4,
+              severity: "warning",
+              title: "Unchecked result value",
+              body: "The return value is dereferenced without checking for undefined before property access.",
+            },
+          ],
+          concerns: [],
+        });
+      },
+    };
+
+    try {
+      const r1 = await produceReview({
+        octokit: stubOctokit,
+        ref: baseRef,
+        prefetchedPull: pull,
+        prefetchedHistory: makeHistory(),
+        prefetchedResolved: [],
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        verifiedHeadSha: headSha,
+        model: "openai/gpt-6.2-sol",
+        reviewerName: "code",
+        guidance: "Rev A",
+        verify: true,
+        verifyModel: "openai/gpt-6.3-astra",
+        hotspots: false,
+        prewarmPrefix: false,
+        runCache,
+        logger: makeLogger(),
+      });
+      const r2 = await produceReview({
+        octokit: stubOctokit,
+        ref: baseRef,
+        prefetchedPull: pull,
+        prefetchedHistory: makeHistory(),
+        prefetchedResolved: [],
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        verifiedHeadSha: headSha,
+        model: "openai/gpt-6.2-sol",
+        reviewerName: "side-effects",
+        guidance: "Rev B",
+        verify: true,
+        verifyModel: "openai/gpt-6.3-astra",
+        hotspots: false,
+        prewarmPrefix: false,
+        runCache,
+        logger: makeLogger(),
+      });
+
+      expect(r1.inline).toHaveLength(0);
+      expect(r2.inline).toHaveLength(1);
+      expect(r2.inline[0]!.line).toBe(4);
+      expect(verifyCalls).toBe(2);
+    } finally {
+      runCache.dispose?.();
+    }
+  });
 });

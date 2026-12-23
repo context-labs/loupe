@@ -1917,5 +1917,36 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
       { logger },
     );
     expect(unkeyedPrewarm).not.toHaveBeenCalled();
+
+    // 4. prewarmWaitTimeoutMs: 0 skips waiting without aborting the background prewarm call.
+    let zeroSignalAborted = false;
+    const zeroWaitPrewarm = vi.fn(async (signal: AbortSignal) => {
+      await new Promise((r) => setTimeout(r, 40));
+      zeroSignalAborted = signal.aborted;
+    });
+    const zeroStart = Date.now();
+    await prewarmSharedPrefixes(
+      [
+        {
+          harnessName: "pi",
+          model: "openai/gpt-6.3-astra",
+          sharedPrefixHash: "hash-zero-wait",
+          promptCacheKeyMode: "enabled",
+          prewarm: zeroWaitPrewarm,
+        },
+        {
+          harnessName: "pi",
+          model: "openai/gpt-6.3-astra",
+          sharedPrefixHash: "hash-zero-wait",
+          promptCacheKeyMode: "enabled",
+          prewarm: zeroWaitPrewarm,
+        },
+      ],
+      { logger, prewarmWaitTimeoutMs: 0 },
+    );
+    expect(Date.now() - zeroStart).toBeLessThan(35);
+    expect(zeroWaitPrewarm).toHaveBeenCalledTimes(1);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(zeroSignalAborted).toBe(false);
   });
 });

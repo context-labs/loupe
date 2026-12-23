@@ -770,6 +770,9 @@ describe("loadConfig default model with whip provider", () => {
       expect(() => loadConfig()).toThrow(/Invalid verify-routing/);
 
       vi.stubEnv("LOUPE_VERIFY_ROUTING", "default");
+      vi.stubEnv("LOUPE_PREWARM_WAIT_TIMEOUT_MS", "0");
+      expect(loadConfig().prewarmWaitTimeoutMs).toBe(0);
+
       vi.stubEnv("LOUPE_PREWARM_WAIT_TIMEOUT_MS", "-10");
       expect(() => loadConfig()).toThrow(/Invalid prewarm-wait-timeout-ms/);
     } finally {

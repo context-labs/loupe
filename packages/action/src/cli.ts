@@ -18,6 +18,7 @@ import {
   collectLocalDiff,
   compareEvalReports,
   createPrefixPrewarmCoordinator,
+  DEFAULT_PREWARM_WAIT_TIMEOUT_MS,
   createReviewRunCache,
   dedupeFindings,
   dismissStaleLoupeRequestChanges,
@@ -976,21 +977,19 @@ export function buildLocalReviewerSpecs(params: {
   const prewarmIds = resolvedConfigs
     .filter((entry) => entry.prewarmEnabled)
     .map((entry) => entry.participantId);
-  const prewarmWaitTimeoutMs = resolvedConfigs.reduce<number | undefined>(
-    (acc, { r }) => {
+  const prewarmTimeoutMs = resolvedConfigs
+    .filter((entry) => entry.prewarmEnabled)
+    .reduce<number | undefined>((acc, { r }) => {
       const v = r.prewarmWaitTimeoutMs ?? params.settings.prewarmWaitTimeoutMs;
-      if (v === undefined) return acc;
-      return acc === undefined ? v : Math.max(acc, v);
-    },
-    params.settings.prewarmWaitTimeoutMs,
-  );
+      const effective =
+        v === undefined || v <= 0 ? DEFAULT_PREWARM_WAIT_TIMEOUT_MS : v;
+      return acc === undefined ? effective : Math.max(acc, effective);
+    }, undefined);
   const prewarmCoordinator =
     prewarmIds.length >= 2
       ? createPrefixPrewarmCoordinator(prewarmIds, {
           logger: params.logger,
-          ...(prewarmWaitTimeoutMs !== undefined
-            ? { prewarmWaitTimeoutMs }
-            : {}),
+          ...(prewarmTimeoutMs !== undefined ? { prewarmTimeoutMs } : {}),
         })
       : undefined;
   const coordinatedRunCache = prewarmCoordinator

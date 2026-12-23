@@ -291,12 +291,15 @@ export function createPrefixPrewarmCoordinator(
     readonly wake: () => void;
   }>();
   const prewarmWaitTimeoutMs = Math.max(
-    1,
+    0,
     opts.prewarmWaitTimeoutMs ?? DEFAULT_PREWARM_WAIT_TIMEOUT_MS,
   );
   const prewarmTimeoutMs = Math.max(
     1,
-    opts.prewarmTimeoutMs ?? prewarmWaitTimeoutMs,
+    opts.prewarmTimeoutMs ??
+      (prewarmWaitTimeoutMs > 0
+        ? prewarmWaitTimeoutMs
+        : DEFAULT_PREWARM_WAIT_TIMEOUT_MS),
   );
   const barrierTimeoutMs = Math.max(
     1,
@@ -415,8 +418,9 @@ export function createPrefixPrewarmCoordinator(
     if (groupPromises.size === 0) return;
     const effectiveWaitTimeoutMs =
       waitTimeoutMsOverride !== undefined
-        ? Math.max(1, waitTimeoutMsOverride)
+        ? Math.max(0, waitTimeoutMsOverride)
         : prewarmWaitTimeoutMs;
+    if (effectiveWaitTimeoutMs === 0) return;
     const allSettled = Promise.all([...groupPromises]).then(
       () => {},
       () => {},

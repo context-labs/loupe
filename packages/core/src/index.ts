@@ -7331,11 +7331,7 @@ async function produceReviewCore(input: {
       const [s2, e2] = findingLineRange(candidate);
       const overlaps = s1 <= e2 && s2 <= e1;
       if (!overlaps) {
-        return isStrictDuplicateFinding(
-          slotFinding,
-          candidate,
-          DEDUPE_TIGHT_PROXIMITY,
-        );
+        return false;
       }
       const t1 = normalizeVerifyDedupTitle(slotFinding.title);
       const t2 = normalizeVerifyDedupTitle(candidate.title);

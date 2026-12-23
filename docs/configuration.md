@@ -64,7 +64,7 @@ whose globs match a changed file and posts each as its own labeled review
 | `cacheRetention`         | no       | `none` \| `short` \| `long`. Prompt cache retention policy forwarded to harnesses that support it (`pi` defaults to `short` when unset; `long` enables extended retention when supported by the provider/compat flags). Precedence (highest to lowest): `promptCache: false` (always forces `none`) > explicit Action input (`cache-retention` / `LOUPE_CACHE_RETENTION`), CLI `--cache-retention`, or MCP `cacheRetention` > per-leg `ensemble[].cacheRetention` > per-reviewer `cacheRetention` > top-level `cacheRetention` > harness default. |
 | `promptLayout`           | no       | `legacy` (default) \| `shared-prefix`. `legacy` keeps the original prompt ordering unchanged. `shared-prefix` places global static instructions in the system prompt and PR-canonical shared context (metadata, full PR file tree, canonical `pr.diff` path, inline diff, call sites, formal specs, type-check diagnostics, precedents, hotspots, incident memory, prior resolved discussions) ahead of a fenced per-reviewer tail (working-directory mapping, in-scope file list, `<reviewer-instructions>`, and shard/delta diff) so differently-scoped reviewers share a byte-identical KV prefix on the same PR, shares a `(repo, headSha, targetRoute)` prompt-cache key across concurrent reviewers and shards (using the harness-resolved provider/endpoint/model target so direct and gateway routes stay distinct), and adds an Anthropic `cache_control` breakpoint at the shared user prefix boundary (respecting the 4-block limit). Supported at both top level and per reviewer (precedence: explicit Action input / `LOUPE_PROMPT_LAYOUT` env / CLI `--prompt-layout` > per-reviewer > top-level config > `legacy`). |
 | `prewarmPrefix`          | no       | Boolean (requires `promptLayout: "shared-prefix"`; defaults to `true` there and is ignored under `promptLayout: "legacy"`). When enabled and 2+ planned detector sessions share `(harness, targetRoute, sharedPrefixHash)` on a model with keyed or explicit prompt caching (`promptCacheKeyMode: "enabled"`, `cacheControlFormat: "anthropic"`, native Anthropic Messages, or OpenAI Responses; unkeyed models skip pre-warm completely), sends one non-fatal warm-up call (`maxTokens: 1`, or `16` on `*-responses` APIs, `maxRetries: 0`, matching detector reasoning while skipping budget-based Anthropic thinking models whose cache budget depends on `max_tokens`, and attributing warm-up usage to the issuing session's totals) and awaits it up to `prewarmWaitTimeoutMs` before launching the parallel fan-out so concurrent legs hit warm cache reads instead of racing on simultaneous cold writes. Supported at both top level and per reviewer (precedence: explicit Action input / `LOUPE_PREWARM_PREFIX` env / CLI `--prewarm-prefix` or `--no-prewarm-prefix` > per-reviewer > top-level config). |
-| `prewarmWaitTimeoutMs`   | no       | Positive integer cap in milliseconds (default `25000`) to await a keyed/explicit-cache prefix pre-warm before launching parallel fan-out legs. On timeout, fan-out proceeds normally without failing the review. Supported at top level, per reviewer, and via `LOUPE_PREWARM_WAIT_TIMEOUT_MS`. Precedence: explicit env > per-reviewer > top-level config > `25000`. |
+| `prewarmWaitTimeoutMs`   | no       | Non-negative integer cap in milliseconds (default `25000`; `0` launches legs without waiting for pre-warm) to await a keyed/explicit-cache prefix pre-warm before launching parallel fan-out legs. On timeout, fan-out proceeds normally without failing the review. Supported at top level, per reviewer, and via `LOUPE_PREWARM_WAIT_TIMEOUT_MS`. Precedence: explicit env > per-reviewer > top-level config > `25000`. |
 | `priorComments`          | no       | What happens to this reviewer's earlier inline threads on a re-review: `resolve` (default: stateful thread reconciliation that keeps matching still-unfixed open discussions intact, edits kept root comments in place only on genuine upgrades, and resolves fixed threads with history preserved) \| `delete` (opt-in: delete prior comments before re-posting) \| `keep` (leave prior threads untouched so new comments accumulate). Also a top-level default and the `prior-comments` Action input / `--prior-comments` flag (precedence: explicit Action input / `LOUPE_PRIOR_COMMENTS` env > per-reviewer > top-level config). |
 | `maxComments`            | no       | Max inline comments posted (default 10). Applied before verification on `warning` findings (keeping every `blocker` in the verification set, and leaving `nit`s untouched since they skip verification) so excess warnings do not burn verifier calls or surface unverified; applied again at publish time where remaining extras are ranked out by severity (`blocker` > `warning` > `nit`) and listed in a collapsed "Additional findings" section of the summary; a demoted blocker still requests changes. Failed severity-escalation fallback comments are preserved inline ahead of normal cap ranking and can cause a review to exceed `maxComments`. Also a top-level default and the `max-comments` Action input / `--max-comments` flag (precedence: explicit Action input / `LOUPE_MAX_COMMENTS` env > per-reviewer > top-level config). |
 | `inlineDiffMaxChars`     | no       | Max rendered unified diff size (characters) to inline directly into agentic user prompts (default `60000`; `0` disables inlining and always uses the file tree + on-disk `pr.diff` pointer). Evaluated against the active focus files (reassessed delta files or assigned shard files) so follow-up commits and shards stay inlined even on large PRs. Supported at both top level and per reviewer. |
@@ -233,24 +233,28 @@ Two scopes:
   precedents, and prior resolved discussions to confirm or refute each item
   (e.g. whether an early return makes a crash unreachable, whether a caller
   nulls a value), so outside-diff claims are checked against the real code
-  instead of acquitting them. Batches smaller than 4 findings stay in one
-  bounded verify call; when 4 or more inline findings reach verification, loupe
+  instead of acquitting them. Batches smaller than 8 findings stay in one
+  bounded verify call; when 8 or more inline findings reach verification, loupe
   groups findings by file path (in deterministic first-appearance order) and
-  packs them into parallel shards of up to 3 findings (concurrency 3) using
-  global finding IDs and per-shard fail-open isolation; stateless `whip` shards
-  share the verifier's base `cacheKey` for KV-cache prefix reuse while stateful
-  harnesses like `pi` keep distinct `:verify:<idx>` shard keys.
+  packs them into parallel shards of up to 6 findings (concurrency 3) using
+  global finding IDs and per-shard fail-open isolation; both `whip` and `pi`
+  verify shards share the verifier's base `cacheKey` (`sharedCacheKey: true`)
+  for KV-cache prefix reuse (with shard-specific `confirmedNote` and
+  `sameBatchDuplicateNote` placed after `sharedPrefixLength`), while other
+  harnesses keep distinct `:verify:<idx>` shard keys.
   When a verifier shard returns non-empty malformed JSON or prose (excluding
   output consisting solely of closed or truncated leaked tool-call markup,
   which skips JSON repair and continues directly to the remaining retry and
   fallback recovery steps), loupe first runs a single-turn headless JSON syntax
-  repair attempt (`agentic: false`, `maxTurns: 1`, `reasoning: "low"`, omitting
-  unjudged indices rather than fabricating verdicts). If a shard still errors or returns an invalid verdict
-  set and the failure is retryable (not `quota`, `rate-limit`, or aborted),
-  loupe retries that shard once (with a distinct `/retry` cache key on stateful
-  harnesses, and stepping `verifyReasoning`/`reasoning` down from `xhigh`,
-  `high`, or `medium` to `low` after a `timeout` failure without ever raising
-  `low`, `minimal`, `none`, or unset values). On ensemble runs, if a primary
+  repair attempt (`agentic: false`, `maxTurns: 1`, `reasoning: "low"`, using
+  `repairModel` when configured and distinct from the shard's author models,
+  omitting unjudged indices rather than fabricating verdicts). If a shard still
+  errors or returns an invalid verdict set and the failure is retryable (not
+  `quota`, `rate-limit`, or aborted), loupe retries that shard once (keeping
+  the same `shardCacheKey` with `disableContinuation: true` instead of busting
+  the cache with a `/retry` suffix, and stepping `verifyReasoning`/`reasoning`
+  down from `xhigh`, `high`, or `medium` to `low` after a `timeout` failure
+  without ever raising `low`, `minimal`, `none`, or unset values). On ensemble runs, if a primary
   verifier (explicit `verifyModel` / `verifyHarness` or panel leg) still fails
   or returns invalid output on either majority verification (findings and
   concerns) or minority verification, loupe performs a bounded 1-hop fallback
