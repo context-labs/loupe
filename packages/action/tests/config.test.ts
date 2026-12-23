@@ -779,4 +779,12 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects arbitrary or unknown harness values in LOUPE_HARNESS", () => {
+    vi.stubEnv("GITHUB_TOKEN", "tok");
+    vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+    vi.stubEnv("LOUPE_PR_NUMBER", "7");
+    vi.stubEnv("LOUPE_HARNESS", "/bin/sh");
+    expect(() => loadConfig()).toThrow(/Invalid harness "\/bin\/sh"/);
+  });
 });

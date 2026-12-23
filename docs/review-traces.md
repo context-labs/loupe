@@ -2,11 +2,12 @@
 
 When loupe runs a review it already streams live progress through its logger.
 **Review traces** take the same normalized harness events a step further and
-render a bounded, readable Markdown transcript into the GitHub Actions **step
-summary** (`GITHUB_STEP_SUMMARY`) once every reviewer has finished — so a
-completion has an audit trail of what each reviewer actually did: the reasoning
-it emitted (collapsed), the tools it called and their results, the reply text it
-generated, and its final result or diagnostic.
+render a compact, safe Markdown summary into the GitHub Actions **step
+summary** (`GITHUB_STEP_SUMMARY`) once every reviewer has finished: status,
+harness, model, phase counts, inspection counts, and usage telemetry. By
+default, raw reasoning text, tool arguments/results, model replies, and raw
+error payloads are omitted from `GITHUB_STEP_SUMMARY` so untrusted or encoded
+credentials cannot leak into public Actions step summaries.
 
 This is observability only. It **never issues model calls** and writes **no
 trace files into the repo** (nothing is committed to the checkout); it only
@@ -34,17 +35,15 @@ For every reviewer (or the single default review), the summary gets one section
 
 - **metadata**: the harness (`whip`, `pi`, `claude`, ...), model, phase labels
   (`primary`, `fallback`, `ensemble:<model>`, `verify`,
-  `verify-minority/<harness>:<model>[:shard-N]`), and (when `usage`
+  `verify-minority/<harness>:<model>[:shard-N]`), thinking-character and
+  inspection counts, phase completion/failure status, and (when `usage`
   events were recorded) inline token count, cache hit %, cost, and duration
-  totals;
-- **reasoning** — a collapsed `<details>` block with the total reasoning char
-  count and the head of the aggregated reasoning text (bounded);
-- **reply** — a collapsed `<details>` block with the emitted assistant text
-  (the review JSON), bounded;
-- **tools** — a numbered list of observable tool calls with their arguments,
-  each followed by its result, both safe-Markdown-escaped and truncated;
-- **result** — a `done` event (final output, collapsed + bounded) or an `error`
-  event (the diagnostic), or a note that no terminal event was received.
+  totals.
+- **omitted raw payloads (default)**: raw reasoning text, tool inputs/results,
+  reply JSON, and raw error details are excluded from `GITHUB_STEP_SUMMARY` by
+  default. Programmatic callers and `bun run trace:preview` can pass
+  `{ includeDetails: true }` for local offline inspection (with defense-in-depth
+  redaction of known secrets, common encodings, and secret-shaped tokens).
 
 Output is **bounded**: tool args/results and reply blobs are truncated, reasoning
 is head-only, each reviewer section and the whole file have a character cap. The

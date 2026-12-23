@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -38,6 +40,7 @@ import {
   formatModelDisplay,
   formatModelList,
   hasCacheEnabledDetectorLeg,
+  type HarnessName,
   isDegraded,
   isDismissedFinding,
   listOpenLoupeFindings,
@@ -1005,6 +1008,13 @@ export type RunReviewsOptions = {
    */
   readonly prefetchedReviewers?: readonly Reviewer[];
   /**
+   * True only when `config` and `prefetchedReviewers` were loaded from a
+   * trusted base-branch checkout (for example `@loupe review` running from the
+   * default branch before checking out the PR head). Never set for PR-head
+   * `pull_request` checkouts.
+   */
+  readonly trustedConfig?: boolean;
+  /**
    * Publish the native "Loupe Review" check run on the reviewed head after the
    * run (default true). Fail-open: skipped silently without `checks: write`.
    */
@@ -1767,7 +1777,7 @@ async function runReviewsInner(
         exp?.harnessName ?? r.harness ?? config.harnessName;
       const resolvedReasoning =
         exp?.reasoning ?? r.reasoning ?? config.reasoning;
-      const resolvedEnsembleModels =
+      const rawEnsembleModels =
         exp?.ensembleModels ??
         (exp?.model !== undefined
           ? undefined
@@ -1775,6 +1785,16 @@ async function runReviewsInner(
             (config.ensembleModels.length
               ? config.ensembleModels
               : undefined)));
+      // An explicit workflow/CLI harness override must also override per-leg
+      // ensemble harnesses so a PR config leg cannot escape a pinned harness.
+      const resolvedEnsembleModels =
+        rawEnsembleModels && exp?.harnessName
+          ? rawEnsembleModels.map((leg) =>
+              typeof leg === "string" || leg.harness === undefined
+                ? leg
+                : { ...leg, harness: exp.harnessName as HarnessName },
+            )
+          : rawEnsembleModels;
       if (resolvedEnsembleModels && resolvedEnsembleModels.length >= 2) {
         const dup = findDuplicateEnsembleLeg(resolvedEnsembleModels, {
           harness: resolvedHarnessName,
@@ -1901,7 +1921,17 @@ async function runReviewsInner(
         hotspots: config.hotspots,
         incidentMemoryText: config.incidentMemoryText,
         ensembleModels: config.ensembleModels.length
-          ? config.ensembleModels
+          ? config.explicitInputs?.harnessName
+            ? config.ensembleModels.map((leg) =>
+                typeof leg === "string" || leg.harness === undefined
+                  ? leg
+                  : {
+                      ...leg,
+                      harness: config.explicitInputs
+                        ?.harnessName as HarnessName,
+                    },
+              )
+            : config.ensembleModels
           : undefined,
         skills: config.skills.length ? config.skills : undefined,
         timezone: config.timezone,
@@ -2026,7 +2056,135 @@ async function runReviewsInner(
   const changedFileSet = new Set(
     (prefetchedPull?.files ?? []).map((f) => f.path),
   );
-  const prModifiesConfig = configFilePaths.some((p) => changedFileSet.has(p));
+  // Check exact path matches plus every ancestor directory component so
+  // replacing a parent directory (for example `.loupe`) with a symlink in the
+  // PR is detected as modifying the policy path.
+  const isPathModifiedByPr = (paths: readonly string[]): boolean =>
+    paths.some((candidate) => {
+      if (changedFileSet.has(candidate)) return true;
+      const parts = candidate.split("/").filter(Boolean);
+      for (let i = 1; i < parts.length; i++) {
+        if (changedFileSet.has(parts.slice(0, i).join("/"))) return true;
+      }
+      return false;
+    });
+  // Walk every segment from `workdir` to `targetPath` so intermediate symlinks
+  // (e.g. `a/b -> c/d` where `c` is a symlink) cannot hide a PR-controlled
+  // config target from `changedFileSet`.
+  const hasSymlinkAlongPath = (
+    workdir: string,
+    targetPath: string,
+  ): boolean => {
+    const baseDir = resolve(workdir);
+    const rel = relative(baseDir, resolve(targetPath)).replace(/\\/g, "/");
+    if (!rel || rel.startsWith("..")) return false;
+    const parts = rel.split("/").filter(Boolean);
+    let cur = baseDir;
+    for (const part of parts) {
+      cur = join(cur, part);
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+  // Verify that when `config.workdir` is a git checkout, its HEAD (or GitHub
+  // Actions synthetic pull_request merge commit second parent `HEAD^2`) aligns
+  // with `prefetchedPull.headSha`. If the PR moved after checkout, the live
+  // `changedFileSet` describes a different revision than the config loaded from
+  // disk, so fail closed.
+  const isGitCheckoutMismatched = (
+    workdir: string,
+    headSha: string | undefined,
+  ): boolean => {
+    if (!headSha || !existsSync(join(workdir, ".git"))) return false;
+    const rev = (spec: string): string | undefined => {
+      const res = spawnSync(
+        "git",
+        ["-C", workdir, "rev-parse", "--verify", spec],
+        {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      return res.status === 0 ? res.stdout.trim() : undefined;
+    };
+    const localHead = rev("HEAD");
+    if (!localHead) return true;
+    if (localHead === headSha) return false;
+    const mergeParent = rev("HEAD^2");
+    return mergeParent !== headSha;
+  };
+  const prModifiesConfig = isPathModifiedByPr(configFilePaths);
+  const configPathHasSymlink = Boolean(
+    config.configPath && hasSymlinkAlongPath(config.workdir, config.configPath),
+  );
+  const checkoutRevisionUnverified =
+    opts.checkoutValid === false ||
+    (opts.checkedOutSha !== undefined &&
+      prefetchedPull?.headSha !== opts.checkedOutSha) ||
+    isGitCheckoutMismatched(config.workdir, prefetchedPull?.headSha);
+  const prConfigUntrusted =
+    !opts.trustedConfig &&
+    Boolean(config.configPath) &&
+    (prefetchedPull === undefined ||
+      prefetchedPull.filesTruncated === true ||
+      prModifiesConfig ||
+      configPathHasSymlink ||
+      checkoutRevisionUnverified);
+
+  // Fail closed when a PR-head Loupe config (modified by the PR, symlinked,
+  // loaded from a revision that does not match the live PR head, or whose
+  // changed-file list is unavailable/truncated) attempts to select a
+  // shell-capable or arbitrary harness without an explicit trusted workflow
+  // override. Only the in-process shell-free `pi` harness is permitted from an
+  // untrusted PR-head config.
+  if (prConfigUntrusted) {
+    const exp = config.explicitInputs;
+    const isSafePrHarness = (name: string): boolean =>
+      name.trim().toLowerCase() === "pi";
+    const untrustedReason =
+      prefetchedPull === undefined
+        ? "shared pull context prefetch was unavailable"
+        : prefetchedPull.filesTruncated === true
+          ? "PR changed-file list was truncated"
+          : configPathHasSymlink
+            ? "the Loupe config path traverses a symlink"
+            : checkoutRevisionUnverified
+              ? "checkout revision does not match the live PR head"
+              : "the PR modifies the Loupe config file";
+    for (const entry of inputs) {
+      if (!exp?.harnessName && !isSafePrHarness(entry.input.harnessName)) {
+        throw new Error(
+          `Refusing untrusted PR config harness "${entry.input.harnessName}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
+        );
+      }
+      if (
+        !exp?.verifyHarnessName &&
+        entry.input.verifyHarnessName !== undefined &&
+        !isSafePrHarness(entry.input.verifyHarnessName)
+      ) {
+        throw new Error(
+          `Refusing untrusted PR config verifyHarness "${entry.input.verifyHarnessName}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
+        );
+      }
+      if (!exp?.harnessName && entry.input.ensembleModels) {
+        for (const leg of entry.input.ensembleModels) {
+          if (
+            typeof leg !== "string" &&
+            leg.harness !== undefined &&
+            !isSafePrHarness(leg.harness)
+          ) {
+            throw new Error(
+              `Refusing untrusted PR config ensemble leg harness "${leg.harness}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
+            );
+          }
+        }
+      }
+    }
+  }
 
   // Do not let a PR weaken its own review by modifying precedents, incident
   // memory files, or the Loupe config file in the same PR. Fail closed when
@@ -2034,9 +2192,9 @@ async function runReviewsInner(
   // without verifying changed files.
   for (const entry of inputs) {
     if (entry.input.precedentsText !== undefined) {
-      if (prefetchedPull === undefined) {
+      if (prefetchedPull === undefined || prefetchedPull.filesTruncated) {
         logger.warn(
-          "Ignoring PR-head precedents because shared pull context prefetch was unavailable",
+          "Ignoring PR-head precedents because shared pull context prefetch was unavailable or truncated",
           {
             reviewer: entry.label,
             precedentsPaths: entry.precedentsPaths,
@@ -2045,7 +2203,7 @@ async function runReviewsInner(
         entry.input = { ...entry.input, precedentsText: undefined };
       } else if (
         prModifiesConfig ||
-        entry.precedentsPaths.some((p) => changedFileSet.has(p))
+        isPathModifiedByPr(entry.precedentsPaths)
       ) {
         logger.warn(
           "Ignoring PR-modified precedents or config-linked policy for this review until merged to base",
@@ -2059,9 +2217,9 @@ async function runReviewsInner(
       }
     }
     if (entry.input.incidentMemoryText !== undefined) {
-      if (prefetchedPull === undefined) {
+      if (prefetchedPull === undefined || prefetchedPull.filesTruncated) {
         logger.warn(
-          "Ignoring PR-head incident memory because shared pull context prefetch was unavailable",
+          "Ignoring PR-head incident memory because shared pull context prefetch was unavailable or truncated",
           {
             reviewer: entry.label,
             incidentMemoryPaths: entry.incidentMemoryPaths,
@@ -2070,7 +2228,7 @@ async function runReviewsInner(
         entry.input = { ...entry.input, incidentMemoryText: undefined };
       } else if (
         prModifiesConfig ||
-        entry.incidentMemoryPaths.some((p) => changedFileSet.has(p))
+        isPathModifiedByPr(entry.incidentMemoryPaths)
       ) {
         logger.warn(
           "Ignoring PR-modified incident memory or config-linked policy for this review until merged to base",

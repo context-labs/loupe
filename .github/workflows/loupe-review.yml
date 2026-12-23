@@ -77,6 +77,8 @@ jobs:
         uses: context-labs/loupe@8281ebb5e8d1d03f6b8418d98a1a09d93e615c31 # v0.45.0
         with:
           config: .loupe/config.json
+          harness: pi
+          verify-harness: pi
         env:
           INFERENCE_API_KEY: ${{ env.INFERENCE_NET_API_KEY }}
           LITELLM_API_KEY: ${{ env.LITELLM_API_KEY }}

@@ -3094,6 +3094,7 @@ export async function handleComment(
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
             prefetchedReviewers,
+            trustedConfig: true,
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },
@@ -3274,6 +3275,7 @@ export async function handleComment(
             checkoutValid: true,
             checkedOutSha: fixResult.headSha,
             prefetchedReviewers: trustedReviewers,
+            trustedConfig: true,
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },

@@ -45,9 +45,11 @@ import {
   scorePredictionsJsonl,
   severityRank,
   type Concern,
+  type EnsembleLegSpec,
   type EvalReport,
   type Finding,
   type FixFindingInput,
+  type HarnessName,
   type PriorComments,
   type ProducedReview,
   type Profile,
@@ -465,6 +467,18 @@ export type CliReviewerOverrideInput = {
   };
 };
 
+function overrideEnsembleHarness(
+  models: readonly EnsembleLegSpec[] | undefined,
+  explicitHarness: string | undefined,
+): readonly EnsembleLegSpec[] | undefined {
+  if (!models || !explicitHarness) return models;
+  return models.map((leg) =>
+    typeof leg === "string" || leg.harness === undefined
+      ? leg
+      : { ...leg, harness: explicitHarness as HarnessName },
+  );
+}
+
 /**
  * Resolve effective per-reviewer options for `loupe review --config`.
  * Explicit CLI flags override reviewer and top-level `.loupe.json` defaults;
@@ -480,6 +494,9 @@ export function resolveCliReviewerOptions({
     ...new Set([...(r.skills ?? []), ...(cli.skills ?? [])]),
   ];
   const explicitDirs = asDirs(cli.dir);
+  const rawEnsemble =
+    cli.explicitEnsemble ??
+    (cli.model === undefined ? (r.ensemble ?? base.ensembleModels) : undefined);
   return {
     harnessName: cli.harness ?? r.harness ?? base.harnessName,
     reviewerName: r.name,
@@ -500,7 +517,9 @@ export function resolveCliReviewerOptions({
     verify: cli.verifyExplicit
       ? cli.verify
       : (r.verify ?? settings.verify ?? true),
-    verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
+    verifyHarnessName: cli.harness
+      ? (cli.harness as HarnessName)
+      : (r.verifyHarness ?? settings.verifyHarness),
     verifyModel: r.verifyModel ?? settings.verifyModel,
     verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
     verifyMaxTurns: r.verifyMaxTurns ?? settings.verifyMaxTurns,
@@ -513,11 +532,7 @@ export function resolveCliReviewerOptions({
     precedentsText: r.precedentsText ?? settings.precedentsText,
     hotspots: r.hotspots ?? settings.hotspots,
     incidentMemoryText: r.incidentMemoryText ?? settings.incidentMemoryText,
-    ensembleModels:
-      cli.explicitEnsemble ??
-      (cli.model === undefined
-        ? (r.ensemble ?? base.ensembleModels)
-        : undefined),
+    ensembleModels: overrideEnsembleHarness(rawEnsemble, cli.harness),
     skills: mergedSkills.length > 0 ? mergedSkills : undefined,
     maxTurns: cli.maxTurns ?? r.maxTurns ?? base.maxTurns,
     compactionMaxTokens: r.compactionMaxTokens ?? settings.compactionMaxTokens,
@@ -1017,11 +1032,15 @@ export function buildLocalReviewerSpecs(params: {
             const resolved = await resolveEnsembleAndVerifyHarnesses({
               defaultHarnessName: reviewerHarnessName,
               verify,
-              verifyHarnessName:
-                r.verifyHarness ?? params.settings.verifyHarness,
+              verifyHarnessName: params.explicitHarness
+                ? (params.explicitHarness as HarnessName)
+                : (r.verifyHarness ?? params.settings.verifyHarness),
               ensembleModels:
                 params.explicitModel === undefined
-                  ? (r.ensemble ?? params.settings.ensemble)
+                  ? overrideEnsembleHarness(
+                      r.ensemble ?? params.settings.ensemble,
+                      params.explicitHarness,
+                    )
                   : undefined,
               cacheRetentionOverride: params.explicitCacheRetention,
               resolveOne: params.resolveOne,
@@ -1415,7 +1434,9 @@ program
           dirs,
           dryRun: opts.dryRun,
           verify,
-          verifyHarnessName: settings.verifyHarness,
+          verifyHarnessName: opts.harness
+            ? (opts.harness as HarnessName)
+            : settings.verifyHarness,
           verifyModel: settings.verifyModel,
           verifyReasoning: settings.verifyReasoning,
           verifyMaxTurns: settings.verifyMaxTurns,
@@ -1425,7 +1446,7 @@ program
           cacheRetentionOverride: parseCacheRetention(opts.cacheRetention),
           promptLayout,
           prewarmPrefix,
-          ensembleModels,
+          ensembleModels: overrideEnsembleHarness(ensembleModels, opts.harness),
           skills,
           timezone,
           maxTurns,

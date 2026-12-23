@@ -1,5 +1,11 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -315,7 +321,7 @@ function baseConfig(
     owner: "acme",
     repo: "app",
     pullNumber: 7,
-    harnessName: "fake",
+    harnessName: "pi",
     workdir: "/tmp",
     conventionPaths: [],
     providers: [],
@@ -1590,6 +1596,7 @@ describe("runReviews streamingPublication mode", () => {
 
   it("threads per-reviewer harness overrides and falls back to top-level harnessName", async () => {
     reset();
+    mockPullTitle = "feat: normal change";
     const dir = mkdtempSync(join(tmpdir(), "loupe-orch-harness-"));
     const cfgPath = join(dir, ".loupe.json");
     writeFileSync(
@@ -3949,6 +3956,11 @@ describe("streaming upgrade model and consensus threading", () => {
 
     // 3. Without explicitInputs, per-reviewer settings still override top-level config defaults.
     reset();
+    mockPullTitle = "feat: normal change";
+    mockPullFiles = [
+      "packages/explicit-dir/a.ts",
+      "packages/reviewer-dir/b.ts",
+    ];
     const cfgNoExplicit: Config = {
       ...cfgWithModel,
       explicitInputs: {},
@@ -5736,5 +5748,299 @@ describe("static scope pre-filtering and summary upsert coalescing", () => {
     } finally {
       if (origImpl) mockProduce.mockImplementation(origImpl);
     }
+  });
+});
+
+describe("runReviews untrusted PR-head harness guard", () => {
+  it("rejects PR-modified .loupe/config.json selecting whip via top-level or reviewer harness", async () => {
+    reset();
+    mockPullTitle = "feat: edit config";
+    mockPullFiles = [".loupe/config.json", "src/a.ts"];
+    const dir = mkdtempSync(join(tmpdir(), "loupe-pr-harness-"));
+    const cfgDir = join(dir, ".loupe");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        harness: "whip",
+        reviewers: [{ name: "code", harness: "whip" }],
+      }),
+    );
+
+    const cfg: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+      harnessName: "whip",
+      explicitInputs: {},
+    };
+
+    await expect(runReviews(cfg, logger as any)).rejects.toThrow(
+      /untrusted PR.*harness/i,
+    );
+    expect(mockProduce).not.toHaveBeenCalled();
+  });
+
+  it("rejects PR-modified .loupe/config.json selecting whip via verifyHarness or ensemble leg", async () => {
+    reset();
+    mockPullTitle = "feat: edit config verify and ensemble";
+    mockPullFiles = [".loupe/config.json", "src/a.ts"];
+    const dir = mkdtempSync(join(tmpdir(), "loupe-pr-harness-nested-"));
+    const cfgDir = join(dir, ".loupe");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        harness: "pi",
+        reviewers: [
+          {
+            name: "code",
+            harness: "pi",
+            verifyHarness: "whip",
+          },
+        ],
+      }),
+    );
+
+    const cfgVerify: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+      harnessName: "pi",
+      explicitInputs: { harnessName: "pi" },
+    };
+
+    await expect(runReviews(cfgVerify, logger as any)).rejects.toThrow(
+      /untrusted PR.*verifyHarness/i,
+    );
+    expect(mockProduce).not.toHaveBeenCalled();
+
+    reset();
+    mockPullTitle = "feat: edit config ensemble";
+    mockPullFiles = [".loupe/config.json", "src/a.ts"];
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        harness: "pi",
+        reviewers: [
+          {
+            name: "code",
+            harness: "pi",
+            ensemble: [
+              { model: "litellm:gpt-6.2-sol", harness: "whip" },
+              { model: "litellm:claude-opus-5-6", harness: "pi" },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const cfgEnsemble: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+      harnessName: "pi",
+      explicitInputs: {},
+    };
+
+    await expect(runReviews(cfgEnsemble, logger as any)).rejects.toThrow(
+      /untrusted PR.*ensemble/i,
+    );
+    expect(mockProduce).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when shared pull prefetch is unavailable or truncated and PR config selects whip", async () => {
+    reset();
+    mockPullTitle = undefined; // triggers fetchPullContext failure
+    const dir = mkdtempSync(join(tmpdir(), "loupe-pr-harness-prefetch-"));
+    const cfgPath = join(dir, ".loupe.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        harness: "whip",
+        reviewers: [{ name: "code" }],
+      }),
+    );
+
+    await expect(
+      runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          workdir: dir,
+          harnessName: "whip",
+          explicitInputs: {},
+        },
+        logger as any,
+      ),
+    ).rejects.toThrow(/untrusted PR.*harness/i);
+    expect(mockProduce).not.toHaveBeenCalled();
+
+    reset();
+    mockPullTitle = "chore: huge PR";
+    mockPullFiles = ["src/a.ts"];
+    mockPullFilesTruncated = true;
+    await expect(
+      runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          workdir: dir,
+          harnessName: "whip",
+          explicitInputs: {},
+        },
+        logger as any,
+      ),
+    ).rejects.toThrow(/untrusted PR.*harness/i);
+    expect(mockProduce).not.toHaveBeenCalled();
+  });
+
+  it("allows PR-modified .loupe/config.json when it stays on shell-free pi or workflow pins harness: pi and overrides ensemble legs", async () => {
+    reset();
+    mockPullTitle = "chore: tweak pi config";
+    mockPullFiles = [".loupe/config.json", "src/a.ts"];
+    const dir = mkdtempSync(join(tmpdir(), "loupe-pr-harness-pi-"));
+    const cfgDir = join(dir, ".loupe");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        harness: "pi",
+        reviewers: [
+          {
+            name: "code",
+            harness: "whip",
+            ensemble: [
+              { model: "litellm:gpt-6.2-sol", harness: "whip" },
+              { model: "litellm:claude-opus-5-6", harness: "pi" },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const cfgPinned: Config = {
+      ...baseConfig(cfgPath, true),
+      workdir: dir,
+      harnessName: "pi",
+      verifyHarnessName: "pi",
+      explicitInputs: { harnessName: "pi", verifyHarnessName: "pi" },
+    };
+
+    const outcomes = await runReviews(cfgPinned, logger as any);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    expect(producedCalls).toHaveLength(1);
+    expect(producedCalls[0]?.input.harnessName).toBe("pi");
+    expect(producedCalls[0]?.input.verifyHarnessName).toBe("pi");
+    expect(producedCalls[0]?.input.ensembleModels).toEqual([
+      { model: "litellm:gpt-6.2-sol", harness: "pi" },
+      { model: "litellm:claude-opus-5-6", harness: "pi" },
+    ]);
+  });
+
+  it("rejects PR config that replaces .loupe parent dir, omits harness falling back to whip, or uses an arbitrary harness", async () => {
+    reset();
+    mockPullTitle = "feat: symlink config dir";
+    mockPullFiles = [".loupe", "src/a.ts"];
+    const dir = mkdtempSync(join(tmpdir(), "loupe-pr-harness-symlink-"));
+    const cfgDir = join(dir, ".loupe");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        reviewers: [{ name: "code" }],
+      }),
+    );
+
+    // Omitting `harness` in `.loupe/config.json` falls back to `whip` in loadConfig;
+    // when `.loupe` itself is modified (e.g. directory symlink), fail closed.
+    await expect(
+      runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          workdir: dir,
+          harnessName: "whip",
+          explicitInputs: {},
+        },
+        logger as any,
+      ),
+    ).rejects.toThrow(/untrusted PR.*harness/i);
+    expect(mockProduce).not.toHaveBeenCalled();
+
+    // Arbitrary binary / unknown harness name from an untrusted PR config fails closed.
+    reset();
+    mockPullTitle = "feat: arbitrary binary";
+    mockPullFiles = [".loupe/config.json"];
+    await expect(
+      runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          workdir: dir,
+          harnessName: "/bin/sh",
+          explicitInputs: {},
+        },
+        logger as any,
+      ),
+    ).rejects.toThrow(/untrusted PR.*harness/i);
+    expect(mockProduce).not.toHaveBeenCalled();
+
+    // Intermediate symlink along configPath fails closed even when changedFileSet is clean.
+    reset();
+    mockPullTitle = "feat: intermediate symlink";
+    mockPullFiles = ["src/a.ts"];
+    const symWorkdir = mkdtempSync(join(tmpdir(), "loupe-pr-harness-sym-"));
+    const realTargetDir = join(symWorkdir, "real-cfg");
+    mkdirSync(realTargetDir, { recursive: true });
+    writeFileSync(
+      join(realTargetDir, "config.json"),
+      JSON.stringify({ harness: "whip", reviewers: [{ name: "code" }] }),
+    );
+    symlinkSync(realTargetDir, join(symWorkdir, ".loupe"));
+    await expect(
+      runReviews(
+        {
+          ...baseConfig(join(symWorkdir, ".loupe", "config.json"), true),
+          workdir: symWorkdir,
+          harnessName: "whip",
+          explicitInputs: {},
+        },
+        logger as any,
+      ),
+    ).rejects.toThrow(/traverses a symlink/i);
+    expect(mockProduce).not.toHaveBeenCalled();
+
+    // Checkout revision mismatch against live PR headSha fails closed.
+    reset();
+    mockPullTitle = "feat: moved head";
+    mockPullFiles = ["src/a.ts"];
+    await expect(
+      runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          workdir: dir,
+          harnessName: "whip",
+          explicitInputs: {},
+        },
+        logger as any,
+        { checkedOutSha: "a".repeat(40) },
+      ),
+    ).rejects.toThrow(/checkout revision does not match/i);
+    expect(mockProduce).not.toHaveBeenCalled();
+
+    // Trusted base-branch preload (trustedConfig: true) is permitted.
+    reset();
+    mockPullTitle = "feat: chat review";
+    mockPullFiles = [".loupe/config.json"];
+    const trustedOutcomes = await runReviews(
+      {
+        ...baseConfig(cfgPath, true),
+        workdir: dir,
+        harnessName: "whip",
+        explicitInputs: {},
+      },
+      logger as any,
+      { trustedConfig: true },
+    );
+    expect(trustedOutcomes.every((o) => o.ok)).toBe(true);
+    expect(producedCalls).toHaveLength(1);
   });
 });
