@@ -39,6 +39,20 @@ vi.mock("../src/orchestrate", () => ({
       this.exitCode = signal === "SIGINT" ? 130 : 143;
     }
   },
+  ReviewSupersededError: class extends Error {
+    readonly reason: "head-moved" | "pr-closed";
+    readonly outcomes: readonly unknown[];
+    readonly exitCode = 0;
+    constructor(
+      reason: "head-moved" | "pr-closed",
+      outcomes: readonly unknown[] = [],
+    ) {
+      super(`Loupe review superseded (${reason})`);
+      this.name = "AbortError";
+      this.reason = reason;
+      this.outcomes = outcomes;
+    }
+  },
 }));
 vi.mock("../src/output", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -53,6 +67,7 @@ import { handleMainError, runMain } from "../src/main";
 import {
   CombinedSummaryPublicationError,
   ReviewSignalAbortError,
+  ReviewSupersededError,
 } from "../src/orchestrate";
 
 const outputsOf = (): Record<string, string> =>
@@ -242,6 +257,33 @@ describe("runMain structured outputs", () => {
     expect(outputsOf()).toEqual({
       status: "failed",
       verdict: "failed",
+      blockers: "0",
+      warnings: "0",
+      nits: "0",
+    });
+    expect(annotateFailureMock).not.toHaveBeenCalled();
+  });
+
+  it("writes status=superseded/pr-closed, verdict=skipped, and exitCode=0 on ReviewSupersededError", () => {
+    process.exitCode = 1;
+    handleMainError(new ReviewSupersededError("head-moved"));
+    expect(process.exitCode).toBe(0);
+    expect(outputsOf()).toEqual({
+      status: "superseded",
+      verdict: "skipped",
+      blockers: "0",
+      warnings: "0",
+      nits: "0",
+    });
+    expect(annotateFailureMock).not.toHaveBeenCalled();
+
+    setOutputMock.mockReset();
+    process.exitCode = 1;
+    handleMainError(new ReviewSupersededError("pr-closed"));
+    expect(process.exitCode).toBe(0);
+    expect(outputsOf()).toEqual({
+      status: "pr-closed",
+      verdict: "skipped",
       blockers: "0",
       warnings: "0",
       nits: "0",

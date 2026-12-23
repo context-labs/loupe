@@ -197,8 +197,8 @@ the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `full`, `max-turns`,
 `verify-command`, `verify-command-globs`, `max-comments`, `prompt-cache`,
 `cache-retention`, `prompt-layout`, `prewarm-prefix`, `prior-comments`,
-`cross-reviewer-dedup`, `streaming-publication`, `patch-id-skip`, `convention-paths`,
-`credential-providers`, `github-token`. Outputs: `status`, `verdict`,
+`cross-reviewer-dedup`, `streaming-publication`, `patch-id-skip`, `serialized-pr-lock`,
+`poll-interval-seconds`, `convention-paths`, `credential-providers`, `github-token`. Outputs: `status`, `verdict`,
 `blockers`, `warnings`, `nits`. Grant the optional `checks: write` to get a
 fail-open **Loupe Review** check run with line annotations; see
 [docs/github-action.md](docs/github-action.md#check-run).

@@ -117,9 +117,12 @@ CLI, env vars, or `.loupe.json` - those live in `action`.
    5xx/network update error re-reads the run and retries `checks.update` once
    only when it is still `in_progress` with zero annotations (never retrying on
    4xx, completed runs, or runs with annotations, and never creating a
-   duplicate). On `SIGINT`/`SIGTERM`, `runReviews` aborts active reviewers and
-   finalizes any `in_progress` check run to `cancelled` under a 4s cap before
-   cleaning up listeners. Always fail-open: it never changes the run's status.
+   duplicate). `runReviews` splits cancellation into `llmController` (aborted
+   immediately on proactive ETag watcher supersession/close or `SIGINT`/`SIGTERM`)
+   and `writeController` (bounded 25s drain on ETag supersession, 5.5s on
+   `SIGINT`/`SIGTERM`), finalizing any owned `in_progress` check run to
+   `cancelled` in parallel with in-flight publish drain before cleaning up
+   listeners. Always fail-open: it never changes the run's status.
 
 ### core files
 
