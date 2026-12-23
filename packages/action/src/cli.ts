@@ -956,11 +956,31 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     return { configPath: undefined, settings: {} };
   }
   const cwd = opts.cwd ?? process.cwd();
-  const configPath = resolveEvalConfigPath(
+  const rawFromCwd = isAbsolute(opts.explicitConfig)
+    ? opts.explicitConfig
+    : `${resolve(cwd)}${sep}${opts.explicitConfig}`;
+  const rawConfigPath =
+    isAbsolute(opts.explicitConfig) || existsSync(rawFromCwd)
+      ? rawFromCwd
+      : `${resolve(opts.repoDir)}${sep}${opts.explicitConfig}`;
+  const realpathFn =
+    typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+  let configPath = resolveEvalConfigPath(
     opts.explicitConfig,
     opts.repoDir,
     cwd,
   );
+  let canonicalizationFailed = false;
+  try {
+    configPath = realpathFn(rawConfigPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      canonicalizationFailed = true;
+    }
+  }
   const checkoutDirs: string[] = [opts.repoDir, cwd];
   let gitDiscoveryFailed = false;
   for (const dir of [opts.repoDir, cwd]) {
@@ -973,6 +993,7 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
   }
   const inCheckout =
     gitDiscoveryFailed ||
+    canonicalizationFailed ||
     checkoutDirs.some((dir) => isPathInsideDir(dir, configPath));
   const requireProviderGuard =
     inCheckout || opts.allowedProviderHosts !== undefined;

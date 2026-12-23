@@ -1914,6 +1914,24 @@ describe("promptLayout and prewarmPrefix CLI wiring", () => {
           logger: noopLogger,
         }),
       ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+
+      // 3. Symlink + ".." path traversal that lexically looks external but resolves
+      //    into the checkout on disk must be canonicalized before classification.
+      const linkRepo = join(parent, "link-repo");
+      const linkRepoSub = join(linkRepo, "sub");
+      mkdirSync(linkRepoSub, { recursive: true });
+      writeFileSync(join(linkRepo, ".loupe.json"), evilConfig);
+      const extLink = join(extDir, "to-repo-sub");
+      symlinkSync(linkRepoSub, extLink);
+      const traversalConfig = `${extLink}/../.loupe.json`;
+      expect(() =>
+        loadEvalCliSettings({
+          explicitConfig: traversalConfig,
+          repoDir: linkRepo,
+          cwd: extDir,
+          logger: noopLogger,
+        }),
+      ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
     } finally {
       if (prevEnv === undefined)
         delete process.env.LOUPE_ALLOWED_PROVIDER_HOSTS;
