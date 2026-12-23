@@ -85,7 +85,11 @@ const MENTION = /@loupe\b/i;
 
 type ReplySink = {
   readonly post: (body: string) => Promise<number>;
-  readonly update: (commentId: number, body: string) => Promise<void>;
+  readonly update: (
+    commentId: number,
+    body: string,
+    signal?: AbortSignal,
+  ) => Promise<void>;
 };
 
 function makeReplySink(
@@ -100,9 +104,21 @@ function makeReplySink(
     return {
       post: (body) =>
         replyToReviewComment(octokit, ref, replyRootCommentId, body),
-      update: async (commentId, body) => {
+      update: async (commentId, body, signal) => {
         if (typeof octokit.pulls?.updateReviewComment === "function") {
-          await updateReviewComment(octokit, ref, commentId, body);
+          if (signal) {
+            await updateReviewComment(octokit, ref, commentId, body, signal);
+          } else {
+            await updateReviewComment(octokit, ref, commentId, body);
+          }
+        } else if (signal) {
+          await replyToReviewComment(
+            octokit,
+            ref,
+            replyRootCommentId,
+            body,
+            signal,
+          );
         } else {
           await replyToReviewComment(octokit, ref, replyRootCommentId, body);
         }
@@ -111,8 +127,10 @@ function makeReplySink(
   }
   return {
     post: (body) => postIssueComment(octokit, ref, body),
-    update: (commentId, body) =>
-      updateIssueComment(octokit, ref, commentId, body),
+    update: (commentId, body, signal) =>
+      signal
+        ? updateIssueComment(octokit, ref, commentId, body, signal)
+        : updateIssueComment(octokit, ref, commentId, body),
   };
 }
 
@@ -3162,7 +3180,9 @@ export async function handleComment(
               ? "⏸️ Re-review superseded: a newer commit was pushed while this review was running."
               : "⏹️ Re-review cancelled: this pull request was closed or merged.";
           try {
-            await reply.update(ackId, message);
+            // Bound the cancellation acknowledgement write strictly so a slow
+            // or rate-limited edit cannot hold a serialized PR lock open.
+            await reply.update(ackId, message, AbortSignal.timeout(3_000));
           } catch (ackErr: unknown) {
             logger.warn(
               "Could not update superseded re-review acknowledgement",

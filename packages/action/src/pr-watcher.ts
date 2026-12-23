@@ -305,13 +305,14 @@ export function createPrWatcher(opts: PrWatcherOptions): PrWatcher {
 
       if (status === 403 || status === 429) {
         backoffLevel = Math.min(backoffLevel + 1, MAX_BACKOFF_EXPONENT);
-        const expDelay = Math.min(
-          maxBackoffMs,
-          pollIntervalMs * Math.pow(2, backoffLevel),
+        const expDelay = Math.max(
+          pollIntervalMs,
+          Math.min(maxBackoffMs, pollIntervalMs * Math.pow(2, backoffLevel)),
         );
+        // Honor the server's Retry-After beyond the exponential cap (max 1h).
         const retryAfterMs = parseRetryAfterMs(
           readErrorHeaders(err),
-          maxBackoffMs,
+          Math.max(maxBackoffMs, 3_600_000),
         );
         const nextDelay =
           Math.max(expDelay, retryAfterMs ?? 0) + computeJitterMs(expDelay);

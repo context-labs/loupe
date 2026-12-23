@@ -9297,6 +9297,12 @@ export type UpsertCombinedSummaryOptions = {
   readonly scope?: string;
   /** Receive the merged summary before attempting the GitHub write. */
   readonly onPreparedBody?: (body: string) => void;
+  /**
+   * Optional admission gate checked immediately before each GitHub write
+   * mutation. When it returns `false`, the write is rejected so a superseded
+   * or closed run cannot overwrite a newer summary after comment discovery.
+   */
+  readonly admitMutation?: () => boolean | Promise<boolean>;
 };
 
 export type UpsertCombinedSummaryResult = {
@@ -10347,8 +10353,14 @@ export async function upsertCombinedSummary(
       .filter(Boolean)
       .join("\n\n");
   }
+  const assertSummaryMutationAdmitted = async (): Promise<void> => {
+    opts?.signal?.throwIfAborted();
+    if (opts?.admitMutation && !(await opts.admitMutation())) {
+      throw new Error("Review superseded: mutation rejected");
+    }
+  };
   opts?.onPreparedBody?.(markedBody);
-  opts?.signal?.throwIfAborted();
+  await assertSummaryMutationAdmitted();
   if (prior) {
     await octokit.issues.updateComment({
       ...requestSignal(opts?.signal),
@@ -10391,7 +10403,12 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
         : consolidatedScopedCommentIds.has(comment.id)
           ? "> ℹ️ This scoped Loupe summary has been consolidated into the main summary."
           : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
-      opts?.signal?.throwIfAborted();
+      if (
+        opts?.signal?.aborted ||
+        (opts?.admitMutation && !(await opts.admitMutation()))
+      ) {
+        break;
+      }
       try {
         await octokit.issues.updateComment({
           ...requestSignal(opts?.signal),
@@ -10410,7 +10427,12 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
         nodeId.length > 0 &&
         typeof octokit.graphql === "function"
       ) {
-        opts?.signal?.throwIfAborted();
+        if (
+          opts?.signal?.aborted ||
+          (opts?.admitMutation && !(await opts.admitMutation()))
+        ) {
+          break;
+        }
         try {
           await octokit.graphql(MINIMIZE_COMMENT_MUTATION, {
             ...requestSignal(opts?.signal),
@@ -11901,7 +11923,7 @@ export async function postReview(
   });
 
   if (!opts.deferSummary) {
-    opts.signal?.throwIfAborted();
+    assertMutationAdmitted();
     if (priorStandaloneSummary) {
       await octokit.issues.updateComment({
         ...requestSignal(opts.signal),
@@ -11920,7 +11942,7 @@ export async function postReview(
       });
     }
     for (const staleScoped of activeScopedToRetire) {
-      opts.signal?.throwIfAborted();
+      assertMutationAdmitted();
       try {
         await octokit.issues.updateComment({
           ...requestSignal(opts.signal),
@@ -11930,6 +11952,7 @@ export async function postReview(
           body: `${staleScoped.body}\n\n> ℹ️ Superseded by a full Loupe review.\n<!-- loupe:summary:stale -->`,
         });
       } catch (err) {
+        if (opts.signal?.aborted) throw err;
         logger.warn("Could not mark superseded scoped summary stale", {
           commentId: staleScoped.id,
           error: err instanceof Error ? err.message : String(err),

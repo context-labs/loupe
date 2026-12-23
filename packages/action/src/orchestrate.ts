@@ -1826,8 +1826,10 @@ async function startInProgressCheckRunFailOpen(
   ctx.checkRunCreatePromise = createWork;
   await createWork;
   // Launch orphan reconciliation in the background under `llmSignal` + a short
-  // deadline so it never blocks watcher startup, LLM review start, or drain.
+  // deadline ONLY when `serializedPrLock` is true (so an unlocked run never
+  // cancels a still-live prior-head run that is reviewing or draining).
   if (
+    config.serializedPrLock === true &&
     createdCheckRunId !== undefined &&
     ctx.terminatedReason === null &&
     !llmSignal?.aborted &&
@@ -3232,6 +3234,22 @@ async function runReviewsInner(
         signal: writeSignal,
         createdReviewIds: createdRequestChangesReviewIds,
         ...(config.commentScope ? { scope: config.commentScope } : {}),
+        admitMutation: async () => {
+          if (ctx.terminatedReason !== "head-moved" || writeSignal.aborted) {
+            return false;
+          }
+          const openNow = await checkPrOpenFailClosed(
+            sharedOctokit,
+            ref,
+            logger,
+            "Class 1 post-supersession summary pre-write open check",
+          );
+          return (
+            openNow.open &&
+            ctx.terminatedReason === "head-moved" &&
+            !writeSignal.aborted
+          );
+        },
       },
     );
     for (const idx of flushSnapshot) {
@@ -4003,6 +4021,8 @@ async function runReviewsInner(
             try {
               const progressiveOpts = {
                 signal: writeSignal,
+                admitMutation: () =>
+                  ctx.terminatedReason === null && !writeSignal.aborted,
                 ...(createdRequestChangesReviewIds.length > 0
                   ? { createdReviewIds: createdRequestChangesReviewIds }
                   : {}),
@@ -4838,15 +4858,18 @@ async function runReviewsInner(
                   currentEntry.ownerSlotIndex,
                 );
                 if (ownerSlot) {
+                  const upgradedOwner = applyUpgradeToReviewerOutcome(
+                    ownerSlot,
+                    currentEntry.finding,
+                    updatedFinding,
+                    currentEntry.url,
+                  );
                   batchOutcomeSlots.set(
                     currentEntry.ownerSlotIndex,
-                    applyUpgradeToReviewerOutcome(
-                      ownerSlot,
-                      currentEntry.finding,
-                      updatedFinding,
-                      currentEntry.url,
-                    ),
+                    upgradedOwner,
                   );
+                  sharedOutcomeSlots[currentEntry.ownerSlotIndex] =
+                    upgradedOwner;
                 }
                 if (upgrade.upgradedToBlocker) {
                   upgradedToBlockerOwnerSlots.add(currentEntry.ownerSlotIndex);
@@ -4934,10 +4957,9 @@ async function runReviewsInner(
             for (const slotIdx of upgradedToBlockerOwnerSlots) {
               const owner = batchOutcomeSlots.get(slotIdx);
               if (owner) {
-                batchOutcomeSlots.set(
-                  slotIdx,
-                  markOutcomeRequestedChanges(owner),
-                );
+                const requestedOwner = markOutcomeRequestedChanges(owner);
+                batchOutcomeSlots.set(slotIdx, requestedOwner);
+                sharedOutcomeSlots[slotIdx] = requestedOwner;
               }
             }
           }
@@ -5026,16 +5048,63 @@ async function runReviewsInner(
   // Gate the combined summary on the PR being still open (issue #39) AND
   // still at the head this run reviewed: a push mid-run must not let this
   // run's blocker or scope-cleared state overwrite the newer run's summary.
+  const anchorShas = summaryAnchorShas(outcomes, prefetchedPull?.headSha);
   const fresh = await checkSummaryFreshness(
     sharedOctokit,
     ref,
     logger,
     "final combined summary",
-    summaryAnchorShas(outcomes, prefetchedPull?.headSha),
+    anchorShas,
     shouldFailClosedPublishability(config, ctx),
     ctx.terminatedReason,
   );
   if (!fresh.fresh) {
+    if (
+      fresh.reason === "head-moved" &&
+      config.serializedPrLock === true &&
+      (completedPublishedIndices.size > 0 || progressiveSummaryHasRunning) &&
+      ctx.terminatedReason === null &&
+      typeof sharedOctokit.pulls?.get === "function"
+    ) {
+      // Confirm with a live PR read before latching so fail-closed lookup
+      // errors never trigger a spurious Class 1 flush.
+      try {
+        const { data: livePr } = await sharedOctokit.pulls.get({
+          owner: ref.owner,
+          repo: ref.repo,
+          pull_number: ref.pull_number,
+        });
+        const liveHead = livePr.head?.sha;
+        const isClosed = livePr.state !== "open" || livePr.merged === true;
+        if (isClosed) {
+          ctx.prOpen = false;
+          triggerTermination({
+            reason: "pr-closed",
+            prState: livePr.state,
+            merged: livePr.merged === true,
+          });
+          throw new ReviewSupersededError("pr-closed");
+        }
+        if (liveHead && (anchorShas.size > 1 || !anchorShas.has(liveHead))) {
+          triggerTermination({
+            reason: "head-moved",
+            observedHeadSha: liveHead,
+          });
+          throw new ReviewSupersededError("head-moved");
+        }
+      } catch (confirmErr: unknown) {
+        if (confirmErr instanceof ReviewSupersededError) throw confirmErr;
+        logger.warn(
+          "Could not confirm live head move before Class 1 flush; skipping summary",
+          {
+            error:
+              confirmErr instanceof Error
+                ? confirmErr.message
+                : String(confirmErr),
+          },
+        );
+      }
+    }
     if (fresh.reason === "merged" || fresh.reason === "closed") {
       ctx.prOpen = false;
     }
@@ -5067,6 +5136,8 @@ async function runReviewsInner(
           ),
           {
             signal: writeSignal,
+            admitMutation: () =>
+              ctx.terminatedReason === null && !writeSignal.aborted,
             createdReviewIds: createdRequestChangesReviewIds,
             ...(config.commentScope ? { scope: config.commentScope } : {}),
             onPreparedBody: (body) => {

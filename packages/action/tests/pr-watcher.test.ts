@@ -379,4 +379,49 @@ describe("createPrWatcher", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(get).not.toHaveBeenCalled();
   });
+
+  it("honors Retry-After above maxBackoffMs and never backs off below pollIntervalMs", async () => {
+    const get = vi
+      .fn()
+      // 1st poll: 429 with Retry-After: 600 (600s > default 120s maxBackoffMs)
+      .mockRejectedValueOnce(
+        Object.assign(new Error("rate limited"), {
+          status: 429,
+          response: { headers: { "retry-after": "600" } },
+        }),
+      )
+      // 2nd poll: 403 without Retry-After when pollIntervalMs=300_000 (> maxBackoffMs=120_000)
+      .mockRejectedValueOnce(Object.assign(new Error("abuse"), { status: 403 }))
+      .mockResolvedValueOnce({
+        status: 200,
+        data: { state: "open", merged: false, head: { sha: HEAD_1 } },
+      });
+
+    const watcher = createPrWatcher({
+      octokit: { pulls: { get } } as unknown as Octokit,
+      ref: REF,
+      runHeadSha: HEAD_1,
+      pollIntervalMs: 300_000,
+      maxBackoffMs: 120_000,
+      jitterFn: () => 0,
+      logger: makeLogger(),
+      onTerminate: vi.fn(),
+    });
+    watcher.start();
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(get).toHaveBeenCalledTimes(1);
+
+    // Must NOT retry after 120s (maxBackoffMs) or 300s; must wait full 600s Retry-After.
+    await vi.advanceTimersByTimeAsync(599_999);
+    expect(get).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(get).toHaveBeenCalledTimes(2);
+
+    // Next 403 without Retry-After must wait at least pollIntervalMs (300s), not 120s.
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(get).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(get).toHaveBeenCalledTimes(3);
+  });
 });

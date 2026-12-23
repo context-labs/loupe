@@ -1260,9 +1260,10 @@ const DEFAULT_MAX_PRIOR_ORPHAN_SHAS = 5;
  * - Only inspects commits strictly BEFORE `currentHeadSha` in the PR commit
  *   history (never newer commits pushed after `currentHeadSha`, and skipped
  *   entirely if `currentHeadSha` is absent from `listCommits`).
+ * - Requires `serializedPrLock: true` (Mode B) so an unlocked concurrent run
+ *   never cancels a still-live prior-head run that is reviewing or draining.
  * - Requires `currentCheckRunId` and enforces `run.id < currentCheckRunId` on
  *   BOTH prior SHAs and `currentHeadSha` so a newer check run is never cancelled.
- * - Never cancels a check run on `currentHeadSha` unless `serializedPrLock` is true.
  * - Fail-open: API or permission errors are logged and never block the review.
  */
 export async function reconcileOrphanedInProgressCheckRuns(
@@ -1281,7 +1282,11 @@ export async function reconcileOrphanedInProgressCheckRuns(
   const maxPriorShas = opts.maxPriorShas ?? DEFAULT_MAX_PRIOR_ORPHAN_SHAS;
   const cancelledIds: number[] = [];
 
-  if (ref.pull_number === undefined || opts.currentCheckRunId === undefined) {
+  if (
+    opts.serializedPrLock !== true ||
+    ref.pull_number === undefined ||
+    opts.currentCheckRunId === undefined
+  ) {
     return { cancelledIds };
   }
   const currentCheckRunId = opts.currentCheckRunId;

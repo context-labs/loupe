@@ -12220,5 +12220,62 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
     expect(dismissResult.dismissedReviewIds).toEqual([]);
     expect(dismissResult.skippedReason).toBe("superseded");
     expect(dismissReview).not.toHaveBeenCalled();
+
+    // upsertCombinedSummary blocks writes when admitMutation flips false after comment discovery.
+    let admitSummary = true;
+    api = octokit({
+      issueComments: [
+        {
+          id: 777,
+          user: { login: "loupe-bot" },
+          body: cleanSummaryBody,
+        },
+      ],
+    });
+    api.paginate.mockImplementationOnce(async () => {
+      admitSummary = false;
+      return [
+        {
+          id: 777,
+          user: { login: "loupe-bot" },
+          body: cleanSummaryBody,
+        },
+      ];
+    });
+    await expect(
+      upsertCombinedSummary(api as never, ref, cleanSummaryBody, {
+        admitMutation: () => admitSummary,
+      }),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+
+    // Standalone postReview (deferSummary=false) blocks summary write if admitMutation flips false after reads.
+    let admitStandalone = true;
+    api = octokit({ threadPages: [[]] });
+    api.paginate.mockImplementation(async () => {
+      admitStandalone = false;
+      return [];
+    });
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        { summary: "Clean", findings: [], concerns: [], highlights: [] },
+        [],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: shaNew,
+          fileCount: 1,
+          refreshPaths: new Set(["src/a.ts"]),
+          deferSummary: false,
+          admitMutation: () => admitStandalone,
+        },
+      ),
+    ).rejects.toThrow("Review superseded: mutation rejected");
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+    expect(api.issues.updateComment).not.toHaveBeenCalled();
   });
 });

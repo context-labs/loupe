@@ -81,6 +81,7 @@ VARIABLES
   class1SummaryClobbered,     \* BOOLEAN: post-supersession Class 1 flush overwrote Run B's newer H2 summary
   summaryR1Flushed,           \* BOOLEAN: r1's completed review recorded in combined summary
   summaryR2Status,            \* "none" | "running" | "skipped" | "H1"
+  inFlightSummaryR2,          \* "none" | "running" | "skipped" | "H1": r2 row snapshotted when summary write starts
   checkRunA,                  \* "in_progress" | "success" | "cancelled" | "neutral"
   runBState                   \* "idle" | "running" | "done"
 
@@ -91,11 +92,13 @@ vars == <<serializedLock, prHead, prOpen, cachedEtag, mismatchStreak,
           checkWriteHung, drainTimedOut, drainWedged, postExitWriteOccurred,
           latePostOccurred, postCloseSummaryWrite, summaryOwner,
           summaryClobbered, summaryIsClass1Flush, class1SummaryClobbered,
-          summaryR1Flushed, summaryR2Status, checkRunA, runBState>>
+          summaryR1Flushed, summaryR2Status, inFlightSummaryR2,
+          checkRunA, runBState>>
 
 hangVars == <<publishWriteHung, checkWriteHung>>
 summaryMetaVars == <<summaryOwner, summaryClobbered, summaryIsClass1Flush,
-                     class1SummaryClobbered, summaryR1Flushed, summaryR2Status>>
+                     class1SummaryClobbered, summaryR1Flushed,
+                     summaryR2Status, inFlightSummaryR2>>
 
 TypeOK ==
   /\ serializedLock \in BOOLEAN
@@ -125,6 +128,7 @@ TypeOK ==
   /\ class1SummaryClobbered \in BOOLEAN
   /\ summaryR1Flushed \in BOOLEAN
   /\ summaryR2Status \in {"none", "running", "skipped", "H1"}
+  /\ inFlightSummaryR2 \in {"none", "running", "skipped", "H1"}
   /\ checkRunA \in {"in_progress", "success", "cancelled", "neutral"}
   /\ runBState \in {"idle", "running", "done"}
 
@@ -156,6 +160,7 @@ Init ==
   /\ class1SummaryClobbered = FALSE
   /\ summaryR1Flushed = FALSE
   /\ summaryR2Status = "none"
+  /\ inFlightSummaryR2 = "none"
   /\ checkRunA = "in_progress"
   /\ runBState = "idle"
 
@@ -377,6 +382,7 @@ EagerUpsertSummaryR1 ==
   /\ prHead = "H1"
   /\ inFlightWrite' = "summary"
   /\ summaryIsClass1Flush' = FALSE
+  /\ inFlightSummaryR2' = IF rState["r2"] = "posted" THEN "H1" ELSE "running"
   /\ UNCHANGED <<serializedLock, prHead, prOpen, cachedEtag, mismatchStreak,
                  stale304MissedSupersession, terminatedReason, everLatched,
                  spuriousSupersession, runAState, rState, inFlightReviewer,
@@ -388,8 +394,10 @@ EagerUpsertSummaryR1 ==
 StartClass1SummaryFlush ==
   /\ runAState = "draining"
   /\ rState["r1"] = "posted"
-  /\ rState["r2"] = "aborted"
-  /\ (~summaryR1Flushed \/ summaryR2Status = "running")
+  /\ rState["r2"] \in {"aborted", "posted"}
+  /\ (~summaryR1Flushed
+        \/ summaryR2Status = "running"
+        \/ (rState["r2"] = "posted" /\ summaryR2Status # "H1"))
   /\ inFlightWrite = "none"
   /\ IF EnforceSerializedPrLock THEN serializedLock = TRUE ELSE TRUE
   /\ IF SuppressSummaryOnPrClosed
@@ -397,6 +405,10 @@ StartClass1SummaryFlush ==
      ELSE terminatedReason \in {"head-moved", "pr-closed"}
   /\ inFlightWrite' = "summary"
   /\ summaryIsClass1Flush' = TRUE
+  /\ inFlightSummaryR2' =
+       IF rState["r2"] = "posted" THEN "H1"
+       ELSE IF PreserveAbortedWatermark THEN "skipped"
+       ELSE "H1"
   /\ postCloseSummaryWrite' = (postCloseSummaryWrite \/ (terminatedReason = "pr-closed"))
   /\ UNCHANGED <<serializedLock, prHead, prOpen, cachedEtag, mismatchStreak,
                  stale304MissedSupersession, terminatedReason, everLatched,
@@ -417,11 +429,8 @@ CompleteSummaryWrite ==
   /\ summaryIsClass1Flush' = FALSE
   /\ summaryR1Flushed' = TRUE
   /\ postExitWriteOccurred' = (postExitWriteOccurred \/ (runAState = "exited"))
-  /\ summaryR2Status' =
-       IF rState["r2"] = "posted" THEN "H1"
-       ELSE IF rState["r2"] = "aborted" THEN
-         (IF PreserveAbortedWatermark THEN "skipped" ELSE "H1")
-       ELSE "running"
+  /\ summaryR2Status' = inFlightSummaryR2
+  /\ inFlightSummaryR2' = "none"
   /\ UNCHANGED <<serializedLock, prHead, prOpen, cachedEtag, mismatchStreak,
                  stale304MissedSupersession, terminatedReason, everLatched,
                  spuriousSupersession, runAState, rState, inFlightReviewer,
@@ -495,6 +504,7 @@ DrainTimeoutOrWedge ==
           /\ inFlightReviewer' = "none"
           /\ checkWriteInFlight' = FALSE
           /\ summaryIsClass1Flush' = FALSE
+          /\ inFlightSummaryR2' = "none"
           /\ publishWriteHung' = FALSE
           /\ checkWriteHung' = FALSE
           /\ drainTimedOut' = TRUE
@@ -505,8 +515,8 @@ DrainTimeoutOrWedge ==
      ELSE /\ ~drainWedged
           /\ drainWedged' = TRUE
           /\ UNCHANGED <<inFlightWrite, inFlightReviewer, checkWriteInFlight,
-                         summaryIsClass1Flush, hangVars, drainTimedOut, rState,
-                         runAState>>
+                         summaryIsClass1Flush, inFlightSummaryR2, hangVars,
+                         drainTimedOut, rState, runAState>>
   /\ UNCHANGED <<serializedLock, prHead, prOpen, cachedEtag, mismatchStreak,
                  stale304MissedSupersession, terminatedReason, everLatched,
                  spuriousSupersession, postExitWriteOccurred, latePostOccurred,
@@ -523,7 +533,7 @@ RunAExit ==
           /\ checkRunA # "in_progress"
           /\ \A r \in Reviewers : rState[r] \in {"posted", "aborted"}
           /\ (serializedLock /\ terminatedReason = "head-moved" /\ rState["r1"] = "posted" /\ prOpen)
-               => (summaryR1Flushed /\ summaryR2Status # "running")
+               => (summaryR1Flushed /\ summaryR2Status # "running" /\ (rState["r2"] = "posted" => summaryR2Status = "H1"))
      ELSE
           /\ runAState = "draining"
           /\ (inFlightWrite \in {"publish", "summary"} \/ checkWriteInFlight)
@@ -565,7 +575,7 @@ RunBWriteSummary ==
                  drainWedged, postExitWriteOccurred, latePostOccurred,
                  postCloseSummaryWrite, summaryClobbered, summaryIsClass1Flush,
                  class1SummaryClobbered, summaryR1Flushed, summaryR2Status,
-                 checkRunA>>
+                 inFlightSummaryR2, checkRunA>>
 
 Done ==
   /\ (runAState = "exited" \/ drainWedged)

@@ -853,7 +853,7 @@ describe("superseded termination & graceful drain", () => {
 
     const { checksUpdate } = makeOctokit({ listCommits });
     const runResult = runReviews(
-      baseConfig({ serializedPrLock: false }),
+      baseConfig({ serializedPrLock: true }),
       makeLogger(),
       {
         pollIntervalMs: 20,
@@ -875,6 +875,43 @@ describe("superseded termination & graceful drain", () => {
 
     const err = await runResult;
     expect(err).toBeInstanceOf(ReviewSupersededError);
+    expect(checksUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 77,
+        status: "completed",
+        conclusion: "cancelled",
+      }),
+    );
+  });
+
+  it("triggers Class 1 summary flush from the final freshness gate in Mode B even when polling is disabled", async () => {
+    produceHandler = async (_input, name) => makeProduced(name);
+    publishHandler = async (_produced, name) => {
+      // Simulate head moving right after the last reviewer finishes publishing
+      // before the final combined summary freshness gate runs.
+      if (name === "r2") {
+        mockPullHead = HEAD_2;
+      }
+      return undefined;
+    };
+    const { checksUpdate } = makeOctokit();
+    const err = await runReviews(
+      baseConfig({
+        serializedPrLock: true,
+        streamingPublication: false,
+        pollIntervalSeconds: 0,
+      }),
+      makeLogger(),
+      { pollIntervalMs: 0 },
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ReviewSupersededError);
+    expect((err as InstanceType<typeof ReviewSupersededError>).reason).toBe(
+      "head-moved",
+    );
+    // Class 1 flush captured both completed reviewers' H1 watermarks!
+    expect(summaryCalls).toHaveLength(1);
+    expect(summaryCalls[0]?.body).toContain(`sha=${HEAD_1}`);
     expect(checksUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
         check_run_id: 77,

@@ -33,7 +33,7 @@ picks up the new code.
   advisory (`continue-on-error`) in every consuming workflow.
 
 The advisory posture still hides the exit code, but the action exposes a `status`
-output (`ok | degraded | quota | rate-limit | failed`) a workflow can branch on
+output (`ok | degraded | quota | rate-limit | superseded | pr-closed | failed`) a workflow can branch on
 (see "Branching on failure" in `github-action.md`). This makes a billing/quota
 failure or degraded review coverage machine-readable instead of a silently green job.
 
