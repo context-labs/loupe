@@ -162,12 +162,36 @@ export type PullContext = {
   readonly filesTruncated?: boolean;
 };
 
+const SUPERSEDED_MUTATION_ERROR_MESSAGE =
+  "Review superseded: mutation rejected";
+
+function createSupersededMutationError(): Error {
+  const err = new Error(SUPERSEDED_MUTATION_ERROR_MESSAGE);
+  err.name = "SupersededMutationError";
+  return err;
+}
+
+function isSupersededMutationError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "SupersededMutationError" ||
+      err.message === SUPERSEDED_MUTATION_ERROR_MESSAGE)
+  );
+}
+
 const ResilientOctokit = Octokit.plugin(
   (octokit) => {
     // Register inside both retry loops so even an already scheduled attempt
-    // checks cancellation before reaching the transport.
+    // (including a plugin-throttling replay after a retry-after wait) checks
+    // cancellation and mutation admission right before reaching the transport.
     octokit.hook.before("request", (options) => {
-      options.request?.signal?.throwIfAborted();
+      const reqOpts = options.request as
+        | { signal?: AbortSignal; admitMutation?: () => boolean }
+        | undefined;
+      reqOpts?.signal?.throwIfAborted();
+      if (reqOpts?.admitMutation && !reqOpts.admitMutation()) {
+        throw createSupersededMutationError();
+      }
     });
     octokit.hook.error("request", (error, options) => {
       // A cancelled fetch can surface as a retryable HTTP 500.
@@ -181,13 +205,17 @@ const ResilientOctokit = Octokit.plugin(
 
 function requestSignal(
   signal?: AbortSignal,
-  opts?: { readonly noRetry?: boolean },
+  opts?: {
+    readonly noRetry?: boolean;
+    readonly admitMutation?: () => boolean;
+  },
 ) {
-  if (!signal && !opts?.noRetry) return {};
+  if (!signal && !opts?.noRetry && !opts?.admitMutation) return {};
   return {
     request: {
       ...(signal ? { signal } : {}),
       ...(opts?.noRetry ? { retries: 0, noThrottleRetry: true } : {}),
+      ...(opts?.admitMutation ? { admitMutation: opts.admitMutation } : {}),
     },
   };
 }
@@ -222,11 +250,16 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
     throttle: {
       onRateLimit: (retryAfter, options, _octokit, retryCount) => {
         const reqOpts = options.request as
-          | { signal?: AbortSignal; noThrottleRetry?: boolean }
+          | {
+              signal?: AbortSignal;
+              noThrottleRetry?: boolean;
+              admitMutation?: () => boolean;
+            }
           | undefined;
         const shouldRetry =
           !reqOpts?.signal?.aborted &&
           !reqOpts?.noThrottleRetry &&
+          (!reqOpts?.admitMutation || reqOpts.admitMutation()) &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub primary rate limit hit", {
@@ -240,11 +273,16 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
       },
       onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
         const reqOpts = options.request as
-          | { signal?: AbortSignal; noThrottleRetry?: boolean }
+          | {
+              signal?: AbortSignal;
+              noThrottleRetry?: boolean;
+              admitMutation?: () => boolean;
+            }
           | undefined;
         const shouldRetry =
           !reqOpts?.signal?.aborted &&
           !reqOpts?.noThrottleRetry &&
+          (!reqOpts?.admitMutation || reqOpts.admitMutation()) &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub secondary rate limit hit", {
@@ -3893,12 +3931,13 @@ export async function submitRequestChangesReview(
         event: "REQUEST_CHANGES",
         comments: [],
         // Review creation is not idempotent: disable Octokit automatic retries
-        // and throttling retries so retries only happen through this loop
-        // after reconciliation and re-checking admitMutation.
+        // and reconcile against GitHub before deciding whether to retry. Pass
+        // admitMutation so plugin-throttling still retries short 403/429 rate
+        // limits while blocking any replay if supersession latches during wait.
         request: {
           retries: 0,
-          noThrottleRetry: true,
           ...(signal ? { signal } : {}),
+          ...(admitMutation ? { admitMutation } : {}),
         },
       });
       const reviewId = (created as { data?: { id?: unknown } } | undefined)
@@ -3908,6 +3947,13 @@ export async function submitRequestChangesReview(
       }
       return true;
     } catch (err) {
+      if (isSupersededMutationError(err)) {
+        logger.debug(
+          "Skipping REQUEST_CHANGES createReview retry: run superseded before replay",
+          { attempt, headSha: headSha.slice(0, 7) },
+        );
+        return false;
+      }
       if (isOwnPullRequestRejection(err)) {
         logger.warn(
           "cannot request changes on own pull request; blocker upgrade stays visible in the comment",
@@ -11312,10 +11358,14 @@ export async function postReview(
           ...payload,
           event: wantChanges ? "REQUEST_CHANGES" : "COMMENT",
           // Review creation is not idempotent: disable Octokit automatic retries
-          // so ambiguous 5xx/timeout errors reconcile before retrying missing items.
+          // so ambiguous 5xx/timeout errors reconcile before retrying missing
+          // items, while gating plugin-throttling replays on admitMutation.
           request: {
             retries: 0,
             ...(opts.signal ? { signal: opts.signal } : {}),
+            ...(opts.admitMutation
+              ? { admitMutation: opts.admitMutation }
+              : {}),
           },
         });
         if (typeof created?.data?.id === "number") {
@@ -13998,7 +14048,7 @@ export async function dismissStaleLoupeRequestChanges(
     }
     try {
       await octokit.pulls.dismissReview({
-        ...requestSignal(opts.signal),
+        ...requestSignal(opts.signal, { admitMutation: opts.admitMutation }),
         owner: ref.owner,
         repo: ref.repo,
         pull_number: ref.pull_number,
@@ -14007,6 +14057,10 @@ export async function dismissStaleLoupeRequestChanges(
       });
       dismissedReviewIds.push(reviewId);
     } catch (err: unknown) {
+      if (isSupersededMutationError(err)) {
+        stoppedReason = "superseded";
+        break;
+      }
       logger.warn("Could not dismiss stale Loupe REQUEST_CHANGES review", {
         reviewId,
         error: err instanceof Error ? err.message : String(err),

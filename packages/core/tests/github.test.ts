@@ -9769,9 +9769,7 @@ describe("idempotent pulls.createReview on transient failures", () => {
     expect(ok).toBe(true);
     expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
     expect(api.pulls.createReview).toHaveBeenCalledWith(
-      expect.objectContaining({
-        request: { retries: 0, noThrottleRetry: true },
-      }),
+      expect.objectContaining({ request: { retries: 0 } }),
     );
     expect(createdIds).toEqual([777]);
   });
@@ -12307,7 +12305,7 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
       expect.objectContaining({
         request: expect.objectContaining({
           retries: 0,
-          noThrottleRetry: true,
+          admitMutation: expect.any(Function),
         }),
       }),
     );
