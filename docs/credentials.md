@@ -137,7 +137,8 @@ block, alongside a defense-in-depth re-check of `BLOCKED_API_KEY_ENVS`):
 
 Explicit operator-owned `--config` files outside a checkout (or passed directly
 to `loupe review`, `loupe local`, `loupe fix --findings`, or `loupe eval` when
-outside `--repo-dir` and `cwd` without `--allowed-provider-hosts`) skip
+outside `--repo-dir`, `cwd`, and their enclosing Git checkout roots without
+`--allowed-provider-hosts`, provided Git checkout root discovery succeeds) skip
 `ProviderGuard` (host allow-list, embedded-credential, and private/local-address
 checks) while still enforcing the config schema's `https:` and
 `BLOCKED_API_KEY_ENVS` rules.

@@ -708,16 +708,33 @@ export function resolveEvalConfigPath(
   return resolve(repoDir, configPath);
 }
 
-function resolveGitCheckoutRoot(dir: string): string | undefined {
+type GitCheckoutRootResult =
+  | { readonly kind: "root"; readonly path: string }
+  | { readonly kind: "not-repo" }
+  | { readonly kind: "error" };
+
+const GIT_NOT_A_REPO_RE =
+  /not a git repository \(or any (?:of the parent directories|parent up to mount point)/i;
+
+function resolveGitCheckoutRoot(dir: string): GitCheckoutRootResult {
   const res = spawnSync("git", ["rev-parse", "--show-toplevel"], {
     cwd: resolve(dir),
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
     timeout: 5_000,
   });
-  if (res.error || res.status !== 0) return undefined;
-  const root = res.stdout.trim();
-  return root.length > 0 ? root : undefined;
+  if (!res.error && res.status === 0) {
+    const root = res.stdout.replace(/\r?\n$/, "");
+    return root.length > 0 ? { kind: "root", path: root } : { kind: "error" };
+  }
+  if (
+    !res.error &&
+    res.status === 128 &&
+    GIT_NOT_A_REPO_RE.test(res.stderr ?? "")
+  ) {
+    return { kind: "not-repo" };
+  }
+  return { kind: "error" };
 }
 
 const DOTENV_ALLOWED_HOSTS_ASSIGNMENT_RE =
@@ -945,13 +962,18 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     cwd,
   );
   const checkoutDirs: string[] = [opts.repoDir, cwd];
+  let gitDiscoveryFailed = false;
   for (const dir of [opts.repoDir, cwd]) {
-    const gitRoot = resolveGitCheckoutRoot(dir);
-    if (gitRoot) checkoutDirs.push(gitRoot);
+    const gitRes = resolveGitCheckoutRoot(dir);
+    if (gitRes.kind === "root") {
+      checkoutDirs.push(gitRes.path);
+    } else if (gitRes.kind === "error") {
+      gitDiscoveryFailed = true;
+    }
   }
-  const inCheckout = checkoutDirs.some((dir) =>
-    isPathInsideDir(dir, configPath),
-  );
+  const inCheckout =
+    gitDiscoveryFailed ||
+    checkoutDirs.some((dir) => isPathInsideDir(dir, configPath));
   const requireProviderGuard =
     inCheckout || opts.allowedProviderHosts !== undefined;
   if (!requireProviderGuard) {
