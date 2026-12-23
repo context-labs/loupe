@@ -136,9 +136,11 @@ jobs:
     continue-on-error: true
     timeout-minutes: 25
     concurrency:
+      # Share this exact group with your chat workflow. GitHub Actions keeps at
+      # most one pending job per group; if a queued chat/review is evicted while
+      # another holds the lock, re-comment or run `@loupe review`.
       group: loupe-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: false
-      queue: max # prevents chat runs from evicting a queued review of the newest head
     permissions:
       contents: read
       pull-requests: write
