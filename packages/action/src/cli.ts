@@ -1505,6 +1505,45 @@ program
           // Fetch one shared PullContext so every sequential reviewer evaluates
           // and sweeps against the same PR head SHA (preventing split-head
           // suppression in aggregate stale-review dismissal).
+          // Memoize immutable base/head changed-file comparison across
+          // reviewers so guidance provenance never trusts a revision-raced
+          // `pulls.listFiles` list.
+          let immutableComparePromise:
+            | Promise<ReadonlySet<string> | undefined>
+            | undefined;
+          const fetchImmutableChangedSet = (
+            baseSha: string | undefined,
+            headSha: string | undefined,
+          ): Promise<ReadonlySet<string> | undefined> => {
+            if (!immutableComparePromise) {
+              immutableComparePromise = (async () => {
+                const compareApi = octokit.repos?.compareCommitsWithBasehead;
+                if (!baseSha || !headSha || typeof compareApi !== "function") {
+                  return undefined;
+                }
+                try {
+                  const { data: cmp } = await compareApi({
+                    owner,
+                    repo,
+                    basehead: `${baseSha}...${headSha}`,
+                  });
+                  // GitHub compare API caps `files` at 300 without file pagination.
+                  if (!Array.isArray(cmp.files) || cmp.files.length >= 300) {
+                    return undefined;
+                  }
+                  const set = new Set<string>();
+                  for (const f of cmp.files) {
+                    set.add(f.filename);
+                    if (f.previous_filename) set.add(f.previous_filename);
+                  }
+                  return set;
+                } catch {
+                  return undefined;
+                }
+              })();
+            }
+            return immutableComparePromise;
+          };
           const { failed } = await executeCliReview({
             octokit,
             owner,
@@ -1528,7 +1567,7 @@ program
             entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
               label: r.name,
               agentic: reviewerOpts.agentic,
-              run: (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+              run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
                 // Match `loadSettings` / `loadReviewers`, which resolve `--config`
                 // relative to process cwd (not `--workdir`).
                 const configAbs = opts.config
@@ -1537,17 +1576,23 @@ program
                 const workdirAbs = resolve(opts.workdir);
                 // Resolve guidance containment and PR-relative paths against
                 // the Git repository top-level (not a scoped `--workdir`
-                // subdirectory), so root-level `--config` / `promptFile` edits
-                // are still detected when `--workdir` points to a subdir.
+                // subdirectory). Strip only the terminating line ending so
+                // directories ending with spaces are preserved verbatim.
                 const topLevelRes = spawnSync(
                   "git",
                   ["-C", workdirAbs, "rev-parse", "--show-toplevel"],
                   { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
                 );
-                const repoRootAbs =
-                  topLevelRes.status === 0 && topLevelRes.stdout.trim()
-                    ? resolve(topLevelRes.stdout.trim())
-                    : workdirAbs;
+                const rawTopLevel =
+                  topLevelRes.status === 0
+                    ? topLevelRes.stdout.replace(/\r?\n$/, "")
+                    : "";
+                const repoRootUsable = Boolean(
+                  rawTopLevel && existsSync(rawTopLevel),
+                );
+                const repoRootAbs = repoRootUsable
+                  ? resolve(rawTopLevel)
+                  : workdirAbs;
                 const configRel = configAbs
                   ? relative(repoRootAbs, configAbs).replace(/\\/g, "/")
                   : undefined;
@@ -1555,7 +1600,9 @@ program
                   configAbs && isPathInsideDir(repoRootAbs, configAbs),
                 );
                 const configPathUnverifiable =
-                  configInWorkdir && (!configRel || configRel.startsWith(".."));
+                  !repoRootUsable ||
+                  (configInWorkdir &&
+                    (!configRel || configRel.startsWith("..")));
                 const promptAbs =
                   configAbs && r.promptFile
                     ? resolve(dirname(configAbs), r.promptFile)
@@ -1567,18 +1614,23 @@ program
                   promptAbs && isPathInsideDir(repoRootAbs, promptAbs),
                 );
                 const promptPathUnverifiable =
-                  promptInWorkdir && (!promptRel || promptRel.startsWith(".."));
+                  !repoRootUsable ||
+                  (promptInWorkdir &&
+                    (!promptRel || promptRel.startsWith("..")));
                 const changedSet = new Set<string>();
                 for (const file of prefetchedPull?.files ?? []) {
                   changedSet.add(file.path);
                   if (file.previousPath) changedSet.add(file.previousPath);
                 }
-                const matchesChanged = (p: string | undefined): boolean => {
+                const matchesInSet = (
+                  p: string | undefined,
+                  fileSet: ReadonlySet<string>,
+                ): boolean => {
                   if (!p || p.startsWith("..")) return false;
-                  if (changedSet.has(p)) return true;
+                  if (fileSet.has(p)) return true;
                   const segs = p.split("/").filter(Boolean);
                   for (let i = 1; i < segs.length; i++) {
-                    if (changedSet.has(segs.slice(0, i).join("/"))) return true;
+                    if (fileSet.has(segs.slice(0, i).join("/"))) return true;
                   }
                   return false;
                 };
@@ -1602,10 +1654,14 @@ program
                   }
                   return false;
                 };
-                const untrustedGuidance =
-                  (configInWorkdir || promptInWorkdir) &&
-                  (reviewerOpts.guidance !== undefined ||
-                    (reviewerOpts.pathInstructions?.length ?? 0) > 0) &&
+                const hasGuidance =
+                  reviewerOpts.guidance !== undefined ||
+                  (reviewerOpts.pathInstructions?.length ?? 0) > 0;
+                const mayBeRepoGuidance =
+                  !repoRootUsable || configInWorkdir || promptInWorkdir;
+                let untrustedGuidance =
+                  mayBeRepoGuidance &&
+                  hasGuidance &&
                   (prefetchedPull === undefined ||
                     prefetchedPull.filesTruncated === true ||
                     !checkoutValid ||
@@ -1615,8 +1671,29 @@ program
                     promptPathUnverifiable ||
                     hasSymlinkAlong(configAbs) ||
                     hasSymlinkAlong(promptAbs) ||
-                    matchesChanged(configRel) ||
-                    matchesChanged(promptRel));
+                    matchesInSet(configRel, changedSet) ||
+                    matchesInSet(promptRel, changedSet));
+                // Bind guidance paths against an immutable `baseSha...headSha`
+                // comparison so a push between `pulls.get` and `pulls.listFiles`
+                // cannot mask a guidance modification in the verified checkout.
+                if (
+                  !untrustedGuidance &&
+                  mayBeRepoGuidance &&
+                  hasGuidance &&
+                  prefetchedPull
+                ) {
+                  const immutableSet = await fetchImmutableChangedSet(
+                    prefetchedPull.baseSha,
+                    prefetchedPull.headSha,
+                  );
+                  if (
+                    immutableSet === undefined ||
+                    matchesInSet(configRel, immutableSet) ||
+                    matchesInSet(promptRel, immutableSet)
+                  ) {
+                    untrustedGuidance = true;
+                  }
+                }
                 return reviewPullRequest({
                   ...base,
                   ...reviewerOpts,
