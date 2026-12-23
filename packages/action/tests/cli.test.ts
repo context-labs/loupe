@@ -1508,6 +1508,81 @@ describe("promptLayout and prewarmPrefix CLI wiring", () => {
     ).toEqual(["0", "1"]);
   });
 
+  it("overrides reviewer harness, verifyHarness, and ensemble leg harnesses when explicit --harness is set", () => {
+    const resolved = resolveCliReviewerOptions({
+      reviewer: {
+        name: "code",
+        harness: "whip",
+        verifyHarness: "whip",
+        ensemble: [
+          { model: "litellm:gpt-6.2-sol", harness: "whip" },
+          { model: "litellm:claude-opus-5-6", harness: "codex" },
+        ],
+      },
+      settings: {
+        harness: "whip",
+        verifyHarness: "claude",
+      },
+      cli: {
+        harness: "pi",
+        agentic: true,
+        agenticExplicit: false,
+        verify: true,
+        verifyExplicit: false,
+        promptCache: true,
+        promptCacheExplicit: false,
+        prewarmPrefixExplicit: false,
+      },
+      base: {
+        harnessName: "pi",
+        model: "litellm:claude-opus-5-6",
+        profile: "chill",
+      },
+    });
+    expect(resolved.harnessName).toBe("pi");
+    expect(resolved.verifyHarnessName).toBe("pi");
+    expect(resolved.ensembleModels).toEqual([
+      { model: "litellm:gpt-6.2-sol", harness: "pi" },
+      { model: "litellm:claude-opus-5-6", harness: "pi" },
+    ]);
+
+    // When neither reviewer nor settings configures verifyHarness, explicit
+    // --harness leaves verifyHarnessName unset so automatic ensemble verifier
+    // selection stays intact.
+    const unconfiguredVerify = resolveCliReviewerOptions({
+      reviewer: {
+        name: "code",
+        harness: "whip",
+        ensemble: [
+          { model: "litellm:gpt-6.2-sol", harness: "whip" },
+          { model: "litellm:claude-opus-5-6", harness: "codex" },
+        ],
+      },
+      settings: { harness: "whip" },
+      cli: {
+        harness: "pi",
+        agentic: true,
+        agenticExplicit: false,
+        verify: true,
+        verifyExplicit: false,
+        promptCache: true,
+        promptCacheExplicit: false,
+        prewarmPrefixExplicit: false,
+      },
+      base: {
+        harnessName: "pi",
+        model: "litellm:claude-opus-5-6",
+        profile: "chill",
+      },
+    });
+    expect(unconfiguredVerify.harnessName).toBe("pi");
+    expect(unconfiguredVerify.verifyHarnessName).toBeUndefined();
+    expect(unconfiguredVerify.ensembleModels).toEqual([
+      { model: "litellm:gpt-6.2-sol", harness: "pi" },
+      { model: "litellm:claude-opus-5-6", harness: "pi" },
+    ]);
+  });
+
   it("defaults --harness to pi in review, local, eval, and fix help text", () => {
     const cliPath = join(__dirname, "../src/cli.ts");
     for (const cmd of ["review", "local", "eval", "fix"] as const) {

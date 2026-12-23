@@ -183,7 +183,7 @@ check run.
 
 | Flag                                     | Default                                         | Purpose                                                                                         |
 | ---------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `-H, --harness <name>`                   | `pi`                                            | Harness: `pi` (in-process, no CLI install), `whip`, `claude`, `codex`.                          |
+| `-H, --harness <name>`                   | `pi`                                            | Harness: `pi` (in-process, no CLI install), `whip`, `claude`, `codex`. Overrides top-level, per-reviewer, per-leg `ensemble[].harness`, and any configured `verifyHarness` in `.loupe.json` (leaving an unset `verifyHarness` automatic). |
 | `-m, --model <name>`                     | `pi.defaultModel` -> `pi.models[0]` -> `moonshotai/kimi-k3.1-pro` | Model id passed to the harness (overrides top-level/reviewer `model` in `.loupe.json`; legacy `whip.*` alias also supported; with `pi`, supports `provider:model` or `provider/model`). |
 | `-r, --reasoning <level>`                | harness default                                 | `low` \| `medium` \| `high`, passed to the harness natively.                                    |
 | `--prior-comments <policy>`              | `resolve`                                       | Prior inline comments on re-review: `resolve` \| `delete` \| `keep`.                            |

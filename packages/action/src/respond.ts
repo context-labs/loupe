@@ -3071,6 +3071,78 @@ export async function handleComment(
     return;
   }
 
+  // Verify whether the initial chat checkout in `config.workdir` is actually
+  // a clean trusted base-branch revision (never inferring provenance from the
+  // GitHub event name, since even `issue_comment` / `workflow_dispatch`
+  // workflows can explicitly check out the PR head/merge ref).
+  const verifyTrustedBaseCheckout = async (): Promise<boolean> => {
+    if (!config.configPath) return false;
+    const baseDir = resolve(config.workdir);
+    if (!existsSync(join(baseDir, ".git"))) return false;
+    const absConfig = resolve(config.configPath);
+    const relConfig = relative(baseDir, absConfig).replace(/\\/g, "/");
+    if (!relConfig || relConfig.startsWith("..")) return false;
+    // Reject any symlink segment along configPath.
+    let cur = baseDir;
+    for (const part of relConfig.split("/").filter(Boolean)) {
+      cur = join(cur, part);
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return false;
+      } catch {
+        return false;
+      }
+    }
+    // Require the config file to be a regular tracked blob in HEAD and match
+    // the committed blob bytes verbatim (so ignored untracked files, symlinks,
+    // or uncommitted local edits can never pass as trusted base config).
+    const lsTree = spawnSync(
+      "git",
+      ["-C", baseDir, "ls-tree", "HEAD", "--", relConfig],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (lsTree.status !== 0) return false;
+    const treeMatch = /^(100644|100755) blob ([0-9a-f]{40,64})\t/.exec(
+      lsTree.stdout.trim(),
+    );
+    if (!treeMatch?.[2]) return false;
+    const committedBlob = spawnSync(
+      "git",
+      ["-C", baseDir, "cat-file", "blob", treeMatch[2]],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (committedBlob.status !== 0 || !Buffer.isBuffer(committedBlob.stdout)) {
+      return false;
+    }
+    try {
+      const diskBytes = readFileSync(absConfig);
+      if (!diskBytes.equals(committedBlob.stdout)) return false;
+    } catch {
+      return false;
+    }
+    const headRes = spawnSync(
+      "git",
+      ["-C", baseDir, "rev-parse", "--verify", "HEAD"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const localHead = headRes.status === 0 ? headRes.stdout.trim() : "";
+    if (!localHead) return false;
+    const baseSha = initialPr.base?.sha;
+    if (baseSha && localHead === baseSha) return true;
+    const defaultBranch = initialPr.base?.repo?.default_branch;
+    const compareApi = octokit.repos?.compareCommitsWithBasehead;
+    if (!defaultBranch || typeof compareApi !== "function") return false;
+    try {
+      const { data: cmp } = await compareApi({
+        owner: ref.owner,
+        repo: ref.repo,
+        basehead: `${localHead}...${defaultBranch}`,
+      });
+      return cmp.status === "ahead" || cmp.status === "identical";
+    } catch {
+      return false;
+    }
+  };
+
   if (isReviewCommand) {
     logger.info("Chat command: review", { delta: isDeltaReview });
     const ackId = await reply.post(
@@ -3092,9 +3164,10 @@ export async function handleComment(
         await reply.update(ackId, initialClosure);
         return [];
       }
-      // Load reviewers from the trusted base checkout BEFORE switching workdir
-      // to the PR head, so a PR branch cannot tamper with reviewer definitions
-      // or break older branches that predate `.loupe/config.json`.
+      // Verify base-checkout provenance and load reviewers BEFORE switching
+      // workdir to the PR head, so a PR branch cannot tamper with reviewer
+      // definitions or bypass the harness guard.
+      const trustedConfig = await verifyTrustedBaseCheckout();
       const prefetchedReviewers = config.configPath
         ? loadReviewers(config.configPath)
         : undefined;
@@ -3122,6 +3195,7 @@ export async function handleComment(
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
             prefetchedReviewers,
+            trustedConfig,
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },
@@ -3263,11 +3337,15 @@ export async function handleComment(
       let findings: readonly OpenLoupeFinding[] | undefined;
       let findingsHead: string | undefined;
       let extraInstruction: string | undefined;
-      // Reviewer definitions are only ever read here, from the trusted base
-      // checkout, before runFix switches the working tree to the PR head.
+      // Reviewer definitions and checkout trust are captured BEFORE runFix
+      // switches the working tree to the PR head.
       let trustedReviewers: readonly Reviewer[] | undefined;
       let trustedReviewersFailed = false;
+      let initialCheckoutVerifiedBasePromise: Promise<boolean> | undefined;
       const preloadTrustedReviewers = (): void => {
+        if (!initialCheckoutVerifiedBasePromise) {
+          initialCheckoutVerifiedBasePromise = verifyTrustedBaseCheckout();
+        }
         if (!config.configPath || trustedReviewers || trustedReviewersFailed) {
           return;
         }
@@ -3328,11 +3406,15 @@ export async function handleComment(
               headSha: fixResult.headSha.slice(0, 9),
             },
           );
+          const trustedConfig = initialCheckoutVerifiedBasePromise
+            ? await initialCheckoutVerifiedBasePromise
+            : false;
           const outcomes = await runReviews(config, logger, {
             full: false,
             checkoutValid: true,
             checkedOutSha: fixResult.headSha,
             prefetchedReviewers: trustedReviewers,
+            trustedConfig,
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },
@@ -3379,13 +3461,32 @@ export async function handleComment(
             process.exitCode = err.exitCode;
             throw err;
           }
+          const errMessage = err instanceof Error ? err.message : String(err);
           logger.warn(
             "Automatic post-fix incremental re-review failed; keeping fix reply intact",
             {
               headSha: fixResult.headSha.slice(0, 9),
-              error: err instanceof Error ? err.message : String(err),
+              error: errMessage,
             },
           );
+          if (/Refusing untrusted PR config/i.test(errMessage)) {
+            try {
+              await reply.update(
+                replyCommentId,
+                `${pushed}\n\n⚠️ Automatic incremental re-review was refused because the initial checkout could not be verified for an unpinned non-\`pi\` harness. Pin \`harness: pi\` (and \`verify-harness: pi\`) or check out the default branch, then rerun with \`@loupe review delta\`.${modelFooter}`,
+              );
+            } catch (updateErr: unknown) {
+              logger.warn(
+                "Could not update fix reply with post-fix re-review refusal notice",
+                {
+                  error:
+                    updateErr instanceof Error
+                      ? updateErr.message
+                      : String(updateErr),
+                },
+              );
+            }
+          }
         }
       };
       // True when every target finding's reviewer sets `verifyCommand: false`.

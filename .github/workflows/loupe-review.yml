@@ -150,6 +150,8 @@ jobs:
         uses: context-labs/loupe@d212479dc98057bffffaa9c34269eed4110d715a # v0.48.0
         with:
           config: .loupe/config.json
+          harness: pi
+          verify-harness: pi
           serialized-pr-lock: "true"
           poll-interval-seconds: "15"
         env:

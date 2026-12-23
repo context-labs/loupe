@@ -126,6 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - uses: context-labs/loupe@v0
         with: { config: .loupe.json }
@@ -283,9 +284,11 @@ supply a verified comment payload (ignored on all other triggers, so
 After every reviewer finishes, loupe appends a bounded Markdown **review trace**
 to the Actions step summary (`GITHUB_STEP_SUMMARY`). When more than one reviewer
 ran, the trace starts with an overview table
-(`Reviewer | Status | Harness | Model | Inspections`). The trace includes each
-reviewer's collapsed reasoning, tool calls/results, reply text, and final
-result/error. It is automatic (the action
+(`Reviewer | Status | Harness | Model | Inspections`). By default the summary
+contains compact summary-only metadata (status, harness, model, phase and
+inspection counts, and usage telemetry); raw reasoning, tool args/results,
+reply text, and raw error payloads are omitted from `GITHUB_STEP_SUMMARY`. It
+is automatic (the action
 already sets `GITHUB_STEP_SUMMARY`), offline (no model calls), and writes
 nothing into the repo. For local verification, set
 `GITHUB_STEP_SUMMARY=/tmp/loupe-summary.md`. See [Review traces](review-traces.md).

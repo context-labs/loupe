@@ -212,12 +212,13 @@ function asPrewarmWaitTimeoutMs(v: string | undefined): number | undefined {
   return n;
 }
 
-function asHarnessName(v: string | undefined): HarnessName | undefined {
+function asHarnessName(
+  v: string | undefined,
+  field: "harness" | "verify-harness" = "verify-harness",
+): HarnessName | undefined {
   if (v === undefined) return undefined;
   if ((HARNESSES as readonly string[]).includes(v)) return v as HarnessName;
-  throw new Error(
-    `Invalid verify-harness "${v}". Use: ${HARNESSES.join(", ")}`,
-  );
+  throw new Error(`Invalid ${field} "${v}". Use: ${HARNESSES.join(", ")}`);
 }
 
 function asPriorComments(v: string | undefined): PriorComments | undefined {
@@ -456,11 +457,14 @@ export function loadConfig(
     ? loadSettings(configPath, { allowedProviderHosts, logger })
     : {};
 
-  const explicitHarnessName = env.LOUPE_HARNESS;
+  const explicitHarnessName = asHarnessName(env.LOUPE_HARNESS, "harness");
   const explicitDirs = asDirs(env.LOUPE_DIR);
   const explicitModel = env.LOUPE_MODEL;
   const explicitReasoning = asReasoning(env.LOUPE_REASONING);
-  const explicitVerifyHarnessName = asHarnessName(env.LOUPE_VERIFY_HARNESS);
+  const explicitVerifyHarnessName = asHarnessName(
+    env.LOUPE_VERIFY_HARNESS,
+    "verify-harness",
+  );
   const explicitVerifyModel = env.LOUPE_VERIFY_MODEL;
   const explicitVerifyReasoning = asReasoning(env.LOUPE_VERIFY_REASONING);
   const explicitVerifyMaxTurns = asVerifyMaxTurns(env.LOUPE_VERIFY_MAX_TURNS);

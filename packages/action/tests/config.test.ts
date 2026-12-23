@@ -780,6 +780,14 @@ describe("loadConfig default model with whip provider", () => {
     }
   });
 
+  it("rejects arbitrary or unknown harness values in LOUPE_HARNESS", () => {
+    vi.stubEnv("GITHUB_TOKEN", "tok");
+    vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+    vi.stubEnv("LOUPE_PR_NUMBER", "7");
+    vi.stubEnv("LOUPE_HARNESS", "/bin/sh");
+    expect(() => loadConfig()).toThrow(/Invalid harness "\/bin\/sh"/);
+  });
+
   it("parses LOUPE_SERIALIZED_PR_LOCK and LOUPE_POLL_INTERVAL_SECONDS and uses exec bun in action.yml", () => {
     const actionYml = readFileSync(
       join(__dirname, "..", "..", "..", "action.yml"),
