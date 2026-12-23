@@ -25,14 +25,14 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 
 | Harness | Keys | Notes |
 |---|---|---|
-| `whip` | (none) | With a `.loupe.json` `whip` block, loupe forwards each env var named by `provider.apiKeyEnv` and `providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
-| `pi` | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (22 built-in env vars + custom `whip` `apiKeyEnv` vars) | In-process multi-provider harness (no CLI install). Also forwards every `apiKeyEnv` declared on `whip.provider` and `whip.providers[]` (subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
+| `pi` (default) | See [Pi forwarded provider keys](#pi-forwarded-provider-keys) (22 built-in env vars + custom `pi`/`whip` `apiKeyEnv` vars) | In-process multi-provider harness (no CLI install). Also forwards every `apiKeyEnv` declared on `pi.provider` and `pi.providers[]` (or legacy `whip` alias, subject to the same HTTPS, `LOUPE_ALLOWED_PROVIDER_HOSTS`, and forbidden-env-prefix guards below). |
+| `whip` | (none) | Opt-in via `harness: "whip"` / `--harness whip`. With a `.loupe.json` `pi` (or legacy `whip`) block, loupe forwards each env var named by `provider.apiKeyEnv` and `providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`) into the whip subprocess. Without a block, whip uses its own local login (`~/.whip`); inference.net is its built-in default provider. |
 | `claude` | `ANTHROPIC_API_KEY` | Falls back to the local `claude` login if the key is absent. |
 | `codex` | `OPENAI_API_KEY`, `CODEX_API_KEY` | Runs in a fresh temporary `HOME`/`CODEX_HOME`, so existing local `~/.codex/auth.json` logins are not inherited; a forwarded `CODEX_API_KEY` or `OPENAI_API_KEY` (mirrored to `CODEX_API_KEY` when `CODEX_API_KEY` is unset/empty) is required. |
 
 ### Pi forwarded provider keys
 
-`PI_CREDENTIAL_KEYS` forwards all built-in provider credentials below (plus any custom `whip.provider.apiKeyEnv` when configured):
+`PI_CREDENTIAL_KEYS` forwards all built-in provider credentials below (plus any custom `pi.provider.apiKeyEnv` / `whip.provider.apiKeyEnv` when configured):
 
 | Provider | Forwarded env vars |
 |---|---|
@@ -49,16 +49,16 @@ Each harness declares `credentialKeys` — the env vars it wants forwarded:
 | `moonshotai` | `MOONSHOT_API_KEY`, `MOONSHOTAI_API_KEY` |
 | `cerebras` | `CEREBRAS_API_KEY` |
 | `amazon-bedrock` (alias `bedrock`) | `AWS_BEARER_TOKEN_BEDROCK` (bearer auth), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (SigV4 IAM auth) |
-| Custom (`whip.provider` / `whip.providers`) | `INFERENCE_API_KEY`, `LITELLM_API_KEY` (and any env var named by `whip.provider.apiKeyEnv` or `whip.providers[].apiKeyEnv`) |
+| Custom (`pi.provider` / `pi.providers` or legacy `whip.*`) | `INFERENCE_API_KEY`, `LITELLM_API_KEY` (and any env var named by `provider.apiKeyEnv` or `providers[].apiKeyEnv`) |
 
-### Pi model routing (`harness: "pi"`)
+### Pi model routing (`harness: "pi"`, default)
 
 `pi` resolves each model spec independently so `ensemble` and `verifyModel` can mix providers in a single review:
 
-- **Custom provider panel (`whip` block):** if a model uses `<provider>:<model>` or `<provider>/<model>` matching `whip.provider` or any entry in `whip.providers[]`, or matches a plain model ID declared in `whip.models`, `whip.provider.models`, or `whip.providers[].models`, Pi routes it to that custom provider's `baseUrl` using its `apiKeyEnv` (custom providers take precedence over built-in inference for declared model IDs).
-- **Built-in providers (`provider:model` or `provider/model`):** routes directly to `anthropic`, `openai`, `google` (alias `gemini`), `openrouter`, `xai`, `amazon-bedrock` (alias `bedrock`), etc. using that provider's forwarded API key.
-- **Plain model IDs (e.g. `claude-sonnet-4-6`, `gpt-5.4`):** matched against declared custom providers first, then built-in providers, falling back to `whip.provider` when configured.
-- **Optional `whip` tuning fields for `pi`:** `.loupe.json` `whip` accepts `providers` (additional custom OpenAI-compatible providers), `fallbackModels` (ordered list of fallback model specs Pi switches to monotonically after bounded per-turn transient 429/5xx/network retries), `compat` (default OpenAI-completions compatibility overrides), `modelOverrides` (map of model ID to `{ contextWindow?, maxTokens?, compat? }`), and provider-wide `contextWindow` / `maxTokens` defaults for newly released or custom models. Programmatic callers can also pass `fallbackModels` and `cacheRetention` (`"none" | "short" | "long"`) on `HarnessContext` or configure retries and timeouts via `PiHarnessOptions`.
+- **Custom provider panel (`pi` block, or legacy `whip` alias):** if a model uses `<provider>:<model>` or `<provider>/<model>` matching `provider` or any entry in `providers[]`, or matches a plain model ID declared in `models`, `provider.models`, or `providers[].models`, Pi routes it to that custom provider's `baseUrl` using its `apiKeyEnv` (custom providers take precedence over built-in inference for declared model IDs).
+- **Built-in providers (`provider:model` or `provider/model`):** routes directly to `anthropic`, `openai`, `google` (alias `gemini`), `openrouter`, `xai`, `amazon-bedrock` (alias `bedrock`), etc. using that provider's forwarded API key. When no `pi`/`whip` provider block is configured and `INFERENCE_API_KEY` is set without `MOONSHOT_API_KEY` / `MOONSHOTAI_API_KEY`, `moonshotai/*` models (including the default `moonshotai/kimi-k3.1-pro`) automatically route through `https://api.inference.net/v1`.
+- **Plain model IDs (e.g. `claude-sonnet-4-6`, `gpt-5.4`):** matched against declared custom providers first, then built-in providers, falling back to `provider` when configured.
+- **Optional `pi` tuning fields (also accepted under legacy `whip`):** `.loupe.json` `pi` accepts `providers` (additional custom OpenAI-compatible providers), `fallbackModels` (ordered list of fallback model specs Pi switches to monotonically after bounded per-turn transient 429/5xx/network retries), `compat` (default OpenAI-completions compatibility overrides), `modelOverrides` (map of model ID to `{ contextWindow?, maxTokens?, compactionMaxTokens?, compat? }`), and provider-wide `contextWindow` / `maxTokens` defaults for newly released or custom models. Programmatic callers can also pass `fallbackModels` and `cacheRetention` (`"none" | "short" | "long"`) on `HarnessContext` or configure retries and timeouts via `PiHarnessOptions`.
 
 Resolution is **best-effort**: loupe forwards whatever keys the chain can supply
 and does not hard-fail on a missing one: locally logged-in harnesses (`whip`,
@@ -72,34 +72,34 @@ own auth error (visible at `LOG_LEVEL=debug`).
 > commands always run through the shell-free in-process `pi` harness even when
 > `whip`, `claude`, or `codex` is configured. Local CLI logins (`~/.whip`,
 > `~/.claude`) are not used on those paths: configure API keys via the
-> credential chain (`INFERENCE_API_KEY` for default config-less `whip`,
-> `whip.provider.apiKeyEnv` when a `whip` block is configured,
+> credential chain (`INFERENCE_API_KEY` for config-less `pi`/`whip` with the default model,
+> `pi.provider.apiKeyEnv` / `whip.provider.apiKeyEnv` when a provider block is configured,
 > `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY` / `CODEX_API_KEY`, which Loupe
 > mirrors to `OPENAI_API_KEY` for `codex`).
 
 ## In CI
 
-The harness runs on the runner, so its key must reach the job env. With a whip
-provider block, expose every var named by `whip.provider.apiKeyEnv` and
-`whip.providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`, via
+The harness runs on the runner, so its key must reach the job env. With a `pi`
+(or legacy `whip`) provider block, expose every var named by `provider.apiKeyEnv`
+and `providers[].apiKeyEnv` (e.g. `INFERENCE_API_KEY`, `LITELLM_API_KEY`, via
 Infisical or plain secrets) to the job; loupe forwards all configured provider
-`apiKeyEnv` vars into the whip subprocess and `pi` (other harnesses get the keys
-in their `credentialKeys`).
-A whip provider block also needs `LOUPE_ALLOWED_PROVIDER_HOSTS` set to list
-every configured provider host (comma-separated, fail closed; see below). See
-[github-action.md](github-action.md).
+`apiKeyEnv` vars into `pi` and the `whip` subprocess (other harnesses get the
+keys in their `credentialKeys`).
+A `pi`/`whip` provider block also needs `LOUPE_ALLOWED_PROVIDER_HOSTS` set to
+list every configured provider host (comma-separated, fail closed; see below).
+See [github-action.md](github-action.md).
 
-## Repo-supplied provider block (`.loupe.json` `whip`)
+## Repo-supplied provider block (`.loupe.json` `pi` / `whip`)
 
 `.loupe.json` (or `.loupe/config.json`) is read from the checked-out PR head or
-local repo, so on a fork/untrusted PR or an MCP workspace the `whip.provider`
-and `whip.providers[]` blocks may be attacker-controlled. They select where
-model traffic goes (`baseUrl`) and which env var's value is sent as the
-credential (`apiKeyEnv`).
+local repo, so on a fork/untrusted PR or an MCP workspace the `pi.provider` /
+`pi.providers[]` (or legacy `whip` alias) blocks may be attacker-controlled.
+They select where model traffic goes (`baseUrl`) and which env var's value is
+sent as the credential (`apiKeyEnv`).
 
 Unconditional config-schema rules (enforced everywhere, including direct local
-CLI, GitHub Action, and `loupe mcp`, across both `whip.provider` and
-`whip.providers[]`):
+CLI, GitHub Action, and `loupe mcp`, across both `provider` and `providers[]`;
+setting both `pi` and `whip` simultaneously is also rejected):
 
 - `baseUrl` must be an `https:` URL.
 - `apiKeyEnv` must be an env-var name (`[A-Z][A-Z0-9_]*`) and may not name an
@@ -112,12 +112,12 @@ CLI, GitHub Action, and `loupe mcp`, across both `whip.provider` and
   `NODE_OPTIONS`, `BUN_OPTIONS`). Those variables may be present in the runner or workstation env
   but are never a model-provider key, and naming one would send it to `baseUrl`.
 
-Additional `WhipGuard` rules enforced in **GitHub Action**, **`loupe mcp`**,
+Additional `ProviderGuard` (`WhipGuard`) rules enforced in **GitHub Action**, **`loupe mcp`**,
 **auto-discovered `.loupe.json` / `.loupe/config.json` files in `loupe local`
 and `loupe fix`**, and **any `--config` path resolving inside the PR checkout
-during `loupe fix <pr>`** (which always attach a `WhipGuard`, checked across
-every provider in `whip.provider` and `whip.providers[]`, alongside a
-defense-in-depth re-check of `BLOCKED_API_KEY_ENVS`):
+during `loupe fix <pr>`** (which always attach a `ProviderGuard`, checked across
+every provider in `provider` and `providers[]` of the `pi` or legacy `whip`
+block, alongside a defense-in-depth re-check of `BLOCKED_API_KEY_ENVS`):
 
 - `baseUrl` must not contain embedded credentials (`username`/`password`) and
   may not target private, loopback, link-local, metadata, or local network
@@ -126,8 +126,8 @@ defense-in-depth re-check of `BLOCKED_API_KEY_ENVS`):
 - Host allow-list: env `LOUPE_ALLOWED_PROVIDER_HOSTS` (comma-separated,
   or via `--allowed-provider-hosts` for `loupe mcp`, `loupe local`, and
   `loupe fix`). **Set** -> every configured provider `baseUrl` host must be a
-  member or the run fails. **Unset/empty** -> any repo-supplied `whip` block is
-  refused (fail closed); set `LOUPE_ALLOWED_PROVIDER_HOSTS` or pass
+  member or the run fails. **Unset/empty** -> any repo-supplied `pi` or `whip`
+  block is refused (fail closed); set `LOUPE_ALLOWED_PROVIDER_HOSTS` or pass
   `--allowed-provider-hosts` to list every configured host before use. In
   `loupe local` and `loupe fix`, `LOUPE_ALLOWED_PROVIDER_HOSTS` from
   `process.env` is ignored (fail closed) whenever a Bun auto-loaded `.env*` file
@@ -136,6 +136,6 @@ defense-in-depth re-check of `BLOCKED_API_KEY_ENVS`):
 
 Explicit operator-owned `--config` files outside a PR checkout (or passed
 directly to `loupe review`, `loupe local`, `loupe eval`, or
-`loupe fix --findings`) skip `WhipGuard` (host allow-list, embedded-credential,
+`loupe fix --findings`) skip `ProviderGuard` (host allow-list, embedded-credential,
 and private/local-address checks) while still enforcing the config schema's
 `https:` and `BLOCKED_API_KEY_ENVS` rules.

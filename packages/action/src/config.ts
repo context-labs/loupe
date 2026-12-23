@@ -79,9 +79,9 @@ const envSchema = z.object({
     .string()
     .default("CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md"),
   LOUPE_CREDENTIAL_PROVIDERS: z.string().default("env"),
-  // Operator allow-list of permitted whip provider hosts (comma-separated).
-  // Non-empty = a repo's whip baseUrl host must be a member; empty = fail
-  // closed (refuse any repo-supplied whip provider block).
+  // Operator allow-list of permitted pi/whip provider hosts (comma-separated).
+  // Non-empty = a repo's provider baseUrl host must be a member; empty = fail
+  // closed (refuse any repo-supplied pi/whip provider block).
   LOUPE_ALLOWED_PROVIDER_HOSTS: z.string().default(""),
   LOUPE_INFISICAL_ENV: z.string().optional(),
   LOUPE_INFISICAL_PROJECT_ID: z.string().optional(),
@@ -182,7 +182,7 @@ function asPollIntervalSeconds(v: string | undefined): number {
   return n;
 }
 
-const HARNESSES = ["whip", "pi", "claude", "codex"] as const;
+const HARNESSES = ["pi", "whip", "claude", "codex"] as const;
 const REASONING = ["low", "medium", "high"] as const;
 const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
@@ -587,7 +587,7 @@ export function loadConfig(
     owner,
     repo,
     pullNumber: resolvePullNumber(env.LOUPE_PR_NUMBER, eventPath),
-    harnessName: explicitHarnessName ?? file.harness ?? "whip",
+    harnessName: explicitHarnessName ?? file.harness ?? "pi",
     workdir,
     conventionPaths: env.LOUPE_CONVENTION_PATHS.split(",")
       .map((p) => p.trim())
@@ -597,8 +597,8 @@ export function loadConfig(
     model:
       explicitModel ??
       file.model ??
-      file.whip?.defaultModel ??
-      file.whip?.models[0] ??
+      (file.pi ?? file.whip)?.defaultModel ??
+      (file.pi ?? file.whip)?.models[0] ??
       "moonshotai/kimi-k3.1-pro",
     reasoning: explicitReasoning ?? file.reasoning,
     verifyHarnessName: explicitVerifyHarnessName ?? file.verifyHarness,
@@ -669,7 +669,7 @@ export function loadConfig(
     skipTitlePatterns: file.skipTitlePatterns,
     serializedPrLock: env.LOUPE_SERIALIZED_PR_LOCK,
     pollIntervalSeconds: asPollIntervalSeconds(env.LOUPE_POLL_INTERVAL_SECONDS),
-    whipConfig: file.whip,
+    whipConfig: file.pi ?? file.whip,
     eventName,
     eventPath,
   };

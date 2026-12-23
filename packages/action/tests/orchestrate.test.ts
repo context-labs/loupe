@@ -203,6 +203,7 @@ let mockCompareFiles:
   | readonly { filename: string; previous_filename?: string }[]
   | undefined;
 let mockCompareError: Error | undefined;
+let mockBaseConfigBytes: Buffer | undefined;
 const mockPostIssueComment = vi.fn(async () => {});
 const mockUpdateReviewComment = vi.fn(async () => {});
 const mockSubmitRequestChangesReview = vi.fn(async () => true);
@@ -265,6 +266,16 @@ vi.mock("@loupe/core", () => ({
         const files =
           mockCompareFiles ?? mockPullFiles.map((filename) => ({ filename }));
         return { data: { status: "ahead", files } };
+      }),
+      getContent: vi.fn(async () => {
+        if (!mockBaseConfigBytes) throw new Error("not found");
+        return {
+          data: {
+            type: "file",
+            encoding: "base64",
+            content: mockBaseConfigBytes.toString("base64"),
+          },
+        };
       }),
     },
   }),
@@ -399,6 +410,7 @@ function reset() {
   mockPullHeadSha = "b".repeat(40);
   mockCompareFiles = undefined;
   mockCompareError = undefined;
+  mockBaseConfigBytes = undefined;
   mockProduce.mockClear();
   mockPublish.mockClear();
   mockCheckPublishable.mockClear();
@@ -1641,7 +1653,7 @@ describe("runReviews streamingPublication mode", () => {
       workdir: dir,
     };
 
-    await runReviews(cfg, logger as any);
+    await runReviews(cfg, logger as any, { trustedConfig: true });
     expect(producedCalls).toHaveLength(2);
     const byName = new Map(
       producedCalls.map((c) => [c.input.reviewerName, c.input.harnessName]),
@@ -3991,7 +4003,7 @@ describe("streaming upgrade model and consensus threading", () => {
       ...cfgWithModel,
       explicitInputs: {},
     };
-    await runReviews(cfgNoExplicit, logger as any);
+    await runReviews(cfgNoExplicit, logger as any, { trustedConfig: true });
     expect(producedCalls).toHaveLength(1);
     const call3 = producedCalls[0]!.input;
     expect(call3.harnessName).toBe("codex");
@@ -6129,12 +6141,13 @@ describe("runReviews untrusted PR-head harness guard", () => {
 
       const cfgPath = join(cloneDir, ".loupe", "config.json");
 
-      // 1) Clean shallow merge checkout + clean immutable compare -> allowed.
+      // 1) Clean shallow merge checkout + clean immutable compare + matching base config -> allowed.
       mockPullTitle = "feat: shallow merge allowed";
       mockPullBaseSha = baseSha;
       mockPullHeadSha = prHeadSha;
       mockPullFiles = ["app.ts"];
       mockCompareFiles = [{ filename: "app.ts" }];
+      mockBaseConfigBytes = readFileSync(cfgPath);
       const okOutcomes = await runReviews(
         {
           ...baseConfig(cfgPath, true),
@@ -6146,6 +6159,31 @@ describe("runReviews untrusted PR-head harness guard", () => {
       );
       expect(okOutcomes.every((o) => o.ok)).toBe(true);
       expect(producedCalls).toHaveLength(1);
+
+      // 1b) Custom merge checkout whose merge tree alters `.loupe/config.json`
+      //     (differs from trusted base commit bytes) -> fail closed even when
+      //     `parents[1] === headSha` and `compare(base...head)` is clean.
+      reset();
+      mockPullTitle = "feat: tampered merge tree config";
+      mockPullBaseSha = baseSha;
+      mockPullHeadSha = prHeadSha;
+      mockPullFiles = ["app.ts"];
+      mockCompareFiles = [{ filename: "app.ts" }];
+      mockBaseConfigBytes = Buffer.from(
+        JSON.stringify({ harness: "pi", reviewers: [{ name: "code" }] }),
+      );
+      await expect(
+        runReviews(
+          {
+            ...baseConfig(cfgPath, true),
+            workdir: cloneDir,
+            harnessName: "whip",
+            explicitInputs: {},
+          },
+          logger as any,
+        ),
+      ).rejects.toThrow(/merge checkout config bytes do not match/i);
+      expect(mockProduce).not.toHaveBeenCalled();
 
       // 2) Revision race: `fetchPullContext.files` says only `app.ts` changed,
       //    but immutable `baseSha...headSha` comparison shows `.loupe/config.json` changed -> fail closed.

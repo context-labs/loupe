@@ -1053,7 +1053,7 @@ export function buildLocalReviewerSpecs(params: {
               harness: resolved.harness,
               harnessEnv: resolved.harnessEnv,
               workdir: params.workdir,
-              whipConfig: params.settings.whip,
+              whipConfig: params.settings.pi ?? params.settings.whip,
               conventionPaths: params.conventionPaths,
               dirs: params.explicitDirs ?? r.dirs ?? params.dirs,
               reviewerName: r.name,
@@ -1214,7 +1214,7 @@ program
   .command("review")
   .description("Review a pull request and post inline comments")
   .argument("<pr>", "PR URL (github.com/owner/repo/pull/N) or owner/repo#N")
-  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option("-H, --harness <name>", "agent harness to review with (default pi)")
   .option(
     "-m, --model <name>",
     "model id for the harness (default moonshotai/kimi-k3.1-pro)",
@@ -1367,12 +1367,13 @@ program
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
         const settings = opts.config ? loadSettings(opts.config) : {};
-        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const providerConfig = settings.pi ?? settings.whip;
+        const harnessName = opts.harness ?? settings.harness ?? "pi";
         const model =
           opts.model ??
           settings.model ??
-          settings.whip?.defaultModel ??
-          settings.whip?.models[0] ??
+          providerConfig?.defaultModel ??
+          providerConfig?.models[0] ??
           "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
@@ -1457,7 +1458,7 @@ program
           compactionMaxTokens: settings.compactionMaxTokens,
           maxComments,
           priorComments,
-          whipConfig: settings.whip,
+          whipConfig: providerConfig,
           ...(settings.commentScope
             ? { commentScope: settings.commentScope }
             : {}),
@@ -1793,7 +1794,7 @@ program
     "convention docs to enforce",
     "CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md",
   )
-  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option("-H, --harness <name>", "agent harness to review with (default pi)")
   .option(
     "-m, --model <name>",
     "model id for the harness (default moonshotai/kimi-k3.1-pro)",
@@ -1838,7 +1839,7 @@ program
   )
   .option(
     "--allowed-provider-hosts <hosts>",
-    "comma-separated allow-list of whip provider hosts for auto-discovered configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+    "comma-separated allow-list of pi/whip provider hosts for auto-discovered configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
   )
   .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
   .option("--infisical-env <env>", "Infisical environment slug")
@@ -1901,12 +1902,13 @@ program
           logger,
         });
 
-        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const providerConfig = settings.pi ?? settings.whip;
+        const harnessName = opts.harness ?? settings.harness ?? "pi";
         const model =
           opts.model ??
           settings.model ??
-          settings.whip?.defaultModel ??
-          settings.whip?.models[0] ??
+          providerConfig?.defaultModel ??
+          providerConfig?.models[0] ??
           "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
@@ -1974,7 +1976,7 @@ program
           const pending = resolveHarness({
             harnessName: name,
             providers,
-            whipConfig: settings.whip,
+            whipConfig: providerConfig,
             logger,
           });
           resolvedHarnesses.set(name, pending);
@@ -2039,7 +2041,7 @@ program
                 harness,
                 harnessEnv,
                 workdir: opts.workdir,
-                whipConfig: settings.whip,
+                whipConfig: providerConfig,
                 conventionPaths,
                 dirs,
                 agentic: opts.agentic,
@@ -2361,7 +2363,7 @@ program
   .option("--concurrency <n>", "concurrent replay cases (default 2)", (v) =>
     parsePositiveInt("--concurrency", v),
   )
-  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option("-H, --harness <name>", "agent harness to review with (default pi)")
   .option("-m, --model <name>", "model id override for the eval run")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
   .option(
@@ -2457,7 +2459,8 @@ program
           const settings = resolvedConfigPath
             ? loadSettings(resolvedConfigPath)
             : {};
-          const harnessName = opts.harness ?? settings.harness ?? "whip";
+          const providerConfig = settings.pi ?? settings.whip;
+          const harnessName = opts.harness ?? settings.harness ?? "pi";
           const providers = resolveProviders(opts.providers, {
             env: opts.infisicalEnv,
             projectId: opts.infisicalProject,
@@ -2465,7 +2468,7 @@ program
           const { harness, harnessEnv } = await resolveHarness({
             harnessName,
             providers,
-            whipConfig: settings.whip,
+            whipConfig: providerConfig,
             logger,
           });
           const verifyOverride =
@@ -2503,10 +2506,10 @@ program
               resolveHarness({
                 harnessName: name,
                 providers,
-                whipConfig: settings.whip,
+                whipConfig: providerConfig,
                 logger,
               }),
-            whipConfig: settings.whip,
+            whipConfig: providerConfig,
             model: modelOverride,
             reasoning: reasoningOverride,
             verify: verifyOverride,
@@ -2590,9 +2593,9 @@ program
   .option("--severity <level>", "minimum severity to fix: blocker|warning|nit")
   .option(
     "--config <path>",
-    "optional .loupe.json or .loupe/config.json for default harness/model/whip",
+    "optional .loupe.json or .loupe/config.json for default harness/model/pi",
   )
-  .option("-H, --harness <name>", "agent CLI to fix with (default whip)")
+  .option("-H, --harness <name>", "agent harness to fix with (default pi)")
   .option("-m, --model <name>", "model id for the fix harness")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
   .option(
@@ -2607,7 +2610,7 @@ program
   )
   .option(
     "--allowed-provider-hosts <hosts>",
-    "comma-separated allow-list of whip provider hosts for auto-discovered or PR-checkout configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+    "comma-separated allow-list of pi/whip provider hosts for auto-discovered or PR-checkout configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
   )
   .option("--format <format>", "output format: text|json", "text")
   .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
@@ -2719,12 +2722,13 @@ program
             : {}),
           logger,
         });
-        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const providerConfig = settings.pi ?? settings.whip;
+        const harnessName = opts.harness ?? settings.harness ?? "pi";
         const model =
           opts.model ??
           settings.model ??
-          settings.whip?.defaultModel ??
-          settings.whip?.models[0] ??
+          providerConfig?.defaultModel ??
+          providerConfig?.models[0] ??
           "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
@@ -2741,7 +2745,7 @@ program
         const { harness, harnessEnv } = await resolveHarness({
           harnessName,
           providers,
-          whipConfig: settings.whip,
+          whipConfig: providerConfig,
           logger,
         });
 
@@ -2750,7 +2754,7 @@ program
           findings,
           harness,
           harnessEnv,
-          whipConfig: settings.whip,
+          whipConfig: providerConfig,
           model,
           reasoning,
           promptCache: settings.promptCache,
@@ -2813,7 +2817,7 @@ program
   )
   .option(
     "--allowed-provider-hosts <hosts>",
-    "Comma-separated allow-list of whip provider hosts for .loupe.json / .loupe/config.json configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+    "Comma-separated allow-list of pi/whip provider hosts for .loupe.json / .loupe/config.json configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
   )
   .option(
     "--verify-command <cmd>",

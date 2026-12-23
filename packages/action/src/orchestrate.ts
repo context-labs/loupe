@@ -2797,6 +2797,52 @@ async function runReviewsInner(
           untrustedReason = "immutable base/head comparison failed";
         }
       }
+      // For merge checkouts (e.g. `refs/pull/N/merge`), parent SHAs alone do
+      // not authenticate the merge commit's tree: verify the checked-out
+      // config bytes match the trusted base commit's file via GitHub's API.
+      if (
+        !untrustedReason &&
+        gitCheckout.mergeBaseSha &&
+        effectiveConfigRelPath &&
+        config.configPath
+      ) {
+        const getContentApi = sharedOctokit.repos?.getContent;
+        if (typeof getContentApi !== "function") {
+          untrustedReason =
+            "merge checkout config could not be authenticated against base";
+        } else {
+          try {
+            const { data: baseFile } = await getContentApi({
+              owner: ref.owner,
+              repo: ref.repo,
+              path: effectiveConfigRelPath,
+              ref: compareBaseSha,
+            });
+            if (
+              Array.isArray(baseFile) ||
+              baseFile.type !== "file" ||
+              baseFile.encoding !== "base64" ||
+              typeof baseFile.content !== "string"
+            ) {
+              untrustedReason =
+                "merge checkout config could not be authenticated against base";
+            } else {
+              const baseBytes = Buffer.from(
+                baseFile.content.replace(/\n/g, ""),
+                "base64",
+              );
+              const diskBytes = readFileSync(resolve(config.configPath));
+              if (!diskBytes.equals(baseBytes)) {
+                untrustedReason =
+                  "merge checkout config bytes do not match the trusted base commit";
+              }
+            }
+          } catch {
+            untrustedReason =
+              "merge checkout config could not be authenticated against base";
+          }
+        }
+      }
     }
 
     if (untrustedReason) {

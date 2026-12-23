@@ -837,4 +837,126 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("defaults harnessName to pi when omitted, leaves verifyHarnessName unset to inherit pi, and still honors explicit whip opt-in", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-default-pi-"));
+    try {
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_HARNESS", "");
+      vi.stubEnv("LOUPE_VERIFY_HARNESS", "");
+
+      const defaults = loadConfig();
+      expect(defaults.harnessName).toBe("pi");
+      expect(defaults.verifyHarnessName).toBeUndefined();
+
+      vi.stubEnv("LOUPE_HARNESS", "whip");
+      const explicitWhipEnv = loadConfig();
+      expect(explicitWhipEnv.harnessName).toBe("whip");
+
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          harness: "whip",
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      vi.stubEnv("LOUPE_HARNESS", "");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      const explicitWhipFile = loadConfig();
+      expect(explicitWhipFile.harnessName).toBe("whip");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports canonical pi provider config block identically to whip and enforces provider host allow-list", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-pi-block-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          pi: {
+            provider: {
+              name: "custom-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3", "zai/glm-5.3-flash"],
+            defaultModel: "zai/glm-5.3-flash",
+          },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_MODEL", "");
+      vi.stubEnv("LOUPE_HARNESS", "");
+      vi.stubEnv("LOUPE_ALLOWED_PROVIDER_HOSTS", "");
+
+      expect(() => loadConfig()).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+
+      vi.stubEnv("LOUPE_ALLOWED_PROVIDER_HOSTS", "gw.example.com");
+      const cfg = loadConfig();
+      expect(cfg.harnessName).toBe("pi");
+      expect(cfg.model).toBe("zai/glm-5.3-flash");
+      expect(cfg.whipConfig?.provider.baseUrl).toBe(
+        "https://gw.example.com/v1",
+      );
+
+      // Falls back to pi.models[0] when defaultModel is omitted.
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          pi: {
+            provider: {
+              name: "custom-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3"],
+          },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+      expect(loadConfig().model).toBe("zai/glm-5.3");
+
+      // Rejects specifying both pi and whip simultaneously.
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          pi: {
+            provider: {
+              name: "custom-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3"],
+          },
+          whip: {
+            provider: {
+              name: "legacy-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3"],
+          },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+      expect(() => loadConfig()).toThrow(/cannot specify both pi and whip/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

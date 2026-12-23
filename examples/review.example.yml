@@ -11,20 +11,22 @@ permissions:
   checks: write # optional: "Loupe Review" check run with line annotations
 
 jobs:
-  # --- Variant A: internal (whip + inference.net) ---------------------------
-  # whip self-authenticates from its own login; nothing to wire but the login.
-  review-whip:
+  # --- Variant A: built-in pi harness (default) -----------------------------
+  # pi runs in-process with zero external CLI install. Pass your provider API key.
+  review-pi:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: context-labs/loupe@v0
         with:
-          harness: whip
-          model: moonshotai/kimi-k3.1-pro
+          model: anthropic/claude-sonnet-4-6
           reasoning: medium
-          verify-model: gpt-5.6-luna # optional: cross-model verification (unset = reuse model, or prefer non-author surviving leg on ensembles with default fallback)
-          verify-reasoning: high     # optional: reasoning effort for verification (unset = medium, escalating to high on blockers/disputes)
+          verify-model: openai/gpt-5.4 # optional: cross-model verification (unset = reuse model, or prefer non-author surviving leg on ensembles with default fallback)
+          verify-reasoning: high       # optional: reasoning effort for verification (unset = medium, escalating to high on blockers/disputes)
           dir: inference # scope a monorepo to one folder (optional)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
   # --- Variant B: external (claude + API key secret) ------------------------
   review-claude:
@@ -49,16 +51,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: context-labs/loupe@v0
         with:
-          harness: whip
+          harness: pi
           prompt-file: .github/loupe-prompt.md
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 
   # --- Variant D: config-driven (recommended for multiple repos) ------------
   # Put ALL review policy in .loupe.json (harness, model, timezone, dir, the
-  # whip provider + model panel, and the reviewers). The workflow then only
+  # pi provider + model panel, and the reviewers). The workflow then only
   # provisions: checkout, the secret, and (for claude/codex only) the CLI
-  # binary. For whip, CI automatically downloads and SHA-256-verifies the
-  # pinned release; pi runs in-process. Nothing to repeat across repos or
-  # between the review and chat workflows.
+  # binary. pi (the default) runs in-process; for whip, CI automatically
+  # downloads and SHA-256-verifies the pinned release. Nothing to repeat across
+  # repos or between the review and chat workflows.
   review-config:
     runs-on: ubuntu-latest
     permissions:
@@ -68,11 +72,11 @@ jobs:
       checks: write # optional: "Loupe Review" check run with line annotations
     steps:
       - uses: actions/checkout@v4
-      # If using claude or codex, install that CLI here (whip is downloaded and
-      # SHA-256-verified automatically in CI; pi runs in-process). Then:
+      # If using claude or codex, install that CLI here (pi is the default and
+      # runs in-process; whip is downloaded and SHA-256-verified automatically in CI). Then:
       - uses: context-labs/loupe@v0
         with:
-          config: .loupe.json # harness/model/timezone/dir/whip all live here
+          config: .loupe.json # harness/model/timezone/dir/pi all live here
           # comment-scope: api # optional: isolate summary comment, baselines, check run, and review dismissal per workflow in multi-subrepo PRs
           # streaming-publication: true # optional: publish each reviewer as it finishes and update the combined summary progressively
           # patch-id-skip: shadow # optional: off | shadow (default) | on (LOUPE_PATCH_ID_SKIP=off kill switch)
@@ -86,8 +90,8 @@ jobs:
         env:
           # only the secret value stays in the workflow; its NAME is in .loupe.json
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
-          # Required when .loupe.json ships a whip provider block: loupe fails
-          # closed on an unlisted provider host. Set it to your provider's host.
+          # Required when .loupe.json ships a pi (or legacy whip) provider block:
+          # loupe fails closed on an unlisted provider host. Set it to your provider's host.
           LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net
 
   # --- Variant E: Mode B serialized per-PR lock (graceful supersession) -----

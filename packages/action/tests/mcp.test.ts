@@ -2199,4 +2199,98 @@ describe("runLoupeMcpStdio", () => {
       sideReq?.runCache?.prewarmCoordinator,
     );
   });
+
+  it("defaults loupe_review_local harness to pi when omitted, supports canonical pi provider block, and preserves explicit whip opt-in", async () => {
+    const workdir = makeTempDir("loupe-mcp-default-pi-");
+    writeFileSync(
+      join(workdir, ".loupe.json"),
+      JSON.stringify({
+        pi: {
+          provider: {
+            name: "custom-gw",
+            baseUrl: "https://gw.example.com/v1",
+            apiKeyEnv: "CUSTOM_API_KEY",
+          },
+          models: ["zai/glm-5.3"],
+          defaultModel: "zai/glm-5.3",
+        },
+        reviewers: [{ name: "code", prompt: "Check bugs." }],
+      }),
+      "utf8",
+    );
+
+    const fakeDiff: LocalDiffContext = {
+      baseRef: "main",
+      headSha: "abcdef1234567890",
+      title: "Change",
+      description: "",
+      files: [{ path: "src/index.ts", patch: "@@ -1 +1 @@\n-a\n+b" }],
+      headPaths: new Set(["src/index.ts"]),
+    };
+    const seenHarnesses: string[] = [];
+    const seenModels: string[] = [];
+    const seenBaseUrls: Array<string | undefined> = [];
+
+    const client = await connectClient({
+      rootDir: workdir,
+      allowedProviderHosts: ["gw.example.com"],
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+      resolveHarness: vi
+        .fn()
+        .mockImplementation(
+          async ({
+            harnessName,
+            whipConfig,
+          }: {
+            harnessName: string;
+            whipConfig?: { provider: { baseUrl: string } };
+          }) => {
+            seenHarnesses.push(harnessName);
+            seenBaseUrls.push(whipConfig?.provider.baseUrl);
+            return {
+              harness: { ...makeFakeHarness(), name: harnessName },
+              harnessEnv: {},
+            };
+          },
+        ),
+      runLocalReview: vi.fn().mockImplementation(async (req) => {
+        seenModels.push(req.model);
+        return makeCleanReviewResult();
+      }),
+    });
+
+    const defaultRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(defaultRes.isError).toBe(false);
+    expect(seenHarnesses).toEqual(["pi"]);
+    expect(seenModels).toEqual(["zai/glm-5.3"]);
+    expect(seenBaseUrls).toEqual(["https://gw.example.com/v1"]);
+
+    // Explicit harness: "whip" opt-in still works.
+    const whipRes = await client.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir, harness: "whip" },
+    });
+    expect(whipRes.isError).toBe(false);
+    expect(seenHarnesses).toEqual(["pi", "whip"]);
+
+    // Guard fails closed on canonical pi block when allowedProviderHosts is empty.
+    const unallowedClient = await connectClient({
+      rootDir: workdir,
+      allowedProviderHosts: [],
+      collectLocalDiff: vi.fn().mockReturnValue(fakeDiff),
+    });
+    const blockedRes = await unallowedClient.callTool({
+      name: "loupe_review_local",
+      arguments: { workdir },
+    });
+    expect(blockedRes.isError).toBe(true);
+    expect(
+      (blockedRes.content as Array<{ text?: string }>)
+        .map((c) => c.text ?? "")
+        .join("\n"),
+    ).toMatch(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+  });
 });
