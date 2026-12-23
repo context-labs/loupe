@@ -2053,21 +2053,28 @@ async function runReviewsInner(
     throw abortReasonAsError(signal.reason);
   }
 
-  const changedFileSet = new Set(
-    (prefetchedPull?.files ?? []).map((f) => f.path),
-  );
+  const changedFileSet = new Set<string>();
+  for (const file of prefetchedPull?.files ?? []) {
+    changedFileSet.add(file.path);
+    if (file.previousPath) changedFileSet.add(file.previousPath);
+  }
   // Check exact path matches plus every ancestor directory component so
   // replacing a parent directory (for example `.loupe`) with a symlink in the
   // PR is detected as modifying the policy path.
-  const isPathModifiedByPr = (paths: readonly string[]): boolean =>
+  const isPathInChangedSet = (
+    paths: readonly string[],
+    fileSet: ReadonlySet<string>,
+  ): boolean =>
     paths.some((candidate) => {
-      if (changedFileSet.has(candidate)) return true;
+      if (fileSet.has(candidate)) return true;
       const parts = candidate.split("/").filter(Boolean);
       for (let i = 1; i < parts.length; i++) {
-        if (changedFileSet.has(parts.slice(0, i).join("/"))) return true;
+        if (fileSet.has(parts.slice(0, i).join("/"))) return true;
       }
       return false;
     });
+  const isPathModifiedByPr = (paths: readonly string[]): boolean =>
+    isPathInChangedSet(paths, changedFileSet);
   // Walk every segment from `workdir` to `targetPath` so intermediate symlinks
   // (e.g. `a/b -> c/d` where `c` is a symlink) cannot hide a PR-controlled
   // config target from `changedFileSet`.
@@ -2091,61 +2098,104 @@ async function runReviewsInner(
     return false;
   };
   // Verify that when `config.workdir` is a git checkout, its HEAD (or GitHub
-  // Actions synthetic pull_request merge commit second parent `HEAD^2`) aligns
-  // with `prefetchedPull.headSha`. If the PR moved after checkout, the live
-  // `changedFileSet` describes a different revision than the config loaded from
-  // disk, so fail closed.
-  const isGitCheckoutMismatched = (
+  // Actions synthetic pull_request merge commit second parent) aligns with
+  // `prefetchedPull.headSha`. Read parent SHAs from the raw commit object so
+  // shallow `fetch-depth: 1` merge clones (which graft away `HEAD^2`) still
+  // verify cleanly.
+  const inspectGitCheckout = (
     workdir: string,
     headSha: string | undefined,
-  ): boolean => {
-    if (!headSha || !existsSync(join(workdir, ".git"))) return false;
-    const rev = (spec: string): string | undefined => {
-      const res = spawnSync(
-        "git",
-        ["-C", workdir, "rev-parse", "--verify", spec],
-        {
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "ignore"],
-        },
-      );
-      return res.status === 0 ? res.stdout.trim() : undefined;
-    };
-    const localHead = rev("HEAD");
-    if (!localHead) return true;
-    if (localHead === headSha) return false;
-    const mergeParent = rev("HEAD^2");
-    return mergeParent !== headSha;
+  ): {
+    readonly mismatched: boolean;
+    readonly mergeBaseSha?: string;
+  } => {
+    if (!headSha || !existsSync(join(workdir, ".git"))) {
+      return { mismatched: false };
+    }
+    const headRes = spawnSync(
+      "git",
+      ["-C", workdir, "rev-parse", "--verify", "HEAD"],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    const localHead = headRes.status === 0 ? headRes.stdout.trim() : undefined;
+    if (!localHead) return { mismatched: true };
+    if (localHead === headSha) return { mismatched: false };
+    // Shallow clones graft away HEAD's parents, so `HEAD^2` cannot resolve at
+    // fetch-depth 1. The raw commit object still records them.
+    const raw = spawnSync(
+      "git",
+      ["-C", workdir, "cat-file", "commit", "HEAD"],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    if (raw.status !== 0) return { mismatched: true };
+    const header = raw.stdout.split("\n\n", 1)[0] ?? "";
+    const parents = header
+      .split("\n")
+      .filter((line) => line.startsWith("parent "))
+      .map((line) => line.slice("parent ".length).trim());
+    if (parents[1] !== headSha) return { mismatched: true };
+    return { mismatched: false, mergeBaseSha: parents[0] };
   };
   const prModifiesConfig = isPathModifiedByPr(configFilePaths);
   const configPathHasSymlink = Boolean(
     config.configPath && hasSymlinkAlongPath(config.workdir, config.configPath),
   );
+  const gitCheckout = inspectGitCheckout(
+    config.workdir,
+    prefetchedPull?.headSha,
+  );
   const checkoutRevisionUnverified =
     opts.checkoutValid === false ||
     (opts.checkedOutSha !== undefined &&
       prefetchedPull?.headSha !== opts.checkedOutSha) ||
-    isGitCheckoutMismatched(config.workdir, prefetchedPull?.headSha);
-  const prConfigUntrusted =
-    !opts.trustedConfig &&
-    Boolean(config.configPath) &&
-    (prefetchedPull === undefined ||
-      prefetchedPull.filesTruncated === true ||
-      prModifiesConfig ||
-      configPathHasSymlink ||
-      checkoutRevisionUnverified);
+    gitCheckout.mismatched;
 
   // Fail closed when a PR-head Loupe config (modified by the PR, symlinked,
   // loaded from a revision that does not match the live PR head, or whose
-  // changed-file list is unavailable/truncated) attempts to select a
-  // shell-capable or arbitrary harness without an explicit trusted workflow
-  // override. Only the in-process shell-free `pi` harness is permitted from an
-  // untrusted PR-head config.
-  if (prConfigUntrusted) {
-    const exp = config.explicitInputs;
-    const isSafePrHarness = (name: string): boolean =>
-      name.trim().toLowerCase() === "pi";
-    const untrustedReason =
+  // changed-file list is unavailable/truncated/unverifiable via an immutable
+  // base/head comparison) attempts to select a shell-capable or arbitrary
+  // harness without an explicit trusted workflow override. Only the in-process
+  // shell-free `pi` harness is permitted from an untrusted PR-head config.
+  const exp = config.explicitInputs;
+  const isSafePrHarness = (name: string): boolean =>
+    name.trim().toLowerCase() === "pi";
+  const hasUnpinnedNonPiHarness = inputs.some((entry) => {
+    if (!exp?.harnessName && !isSafePrHarness(entry.input.harnessName)) {
+      return true;
+    }
+    if (
+      !exp?.verifyHarnessName &&
+      entry.input.verifyHarnessName !== undefined &&
+      !isSafePrHarness(entry.input.verifyHarnessName)
+    ) {
+      return true;
+    }
+    if (!exp?.harnessName && entry.input.ensembleModels) {
+      for (const leg of entry.input.ensembleModels) {
+        if (
+          typeof leg !== "string" &&
+          leg.harness !== undefined &&
+          !isSafePrHarness(leg.harness)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+
+  if (
+    !opts.trustedConfig &&
+    Boolean(config.configPath) &&
+    hasUnpinnedNonPiHarness
+  ) {
+    let untrustedReason: string | undefined =
       prefetchedPull === undefined
         ? "shared pull context prefetch was unavailable"
         : prefetchedPull.filesTruncated === true
@@ -2154,32 +2204,80 @@ async function runReviewsInner(
             ? "the Loupe config path traverses a symlink"
             : checkoutRevisionUnverified
               ? "checkout revision does not match the live PR head"
-              : "the PR modifies the Loupe config file";
-    for (const entry of inputs) {
-      if (!exp?.harnessName && !isSafePrHarness(entry.input.harnessName)) {
-        throw new Error(
-          `Refusing untrusted PR config harness "${entry.input.harnessName}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
-        );
-      }
+              : prModifiesConfig
+                ? "the PR modifies the Loupe config file"
+                : undefined;
+
+    // `fetchPullContext` reads PR metadata before paginating `pulls.listFiles`,
+    // so a push mid-fetch could leave `prefetchedPull.files` describing a newer
+    // revision than `prefetchedPull.headSha`. Confirm config immutability via
+    // an immutable `baseSha...headSha` comparison before allowing any unpinned
+    // non-`pi` harness.
+    if (!untrustedReason && prefetchedPull) {
+      const compareBaseSha = gitCheckout.mergeBaseSha ?? prefetchedPull.baseSha;
+      const compareHeadSha = prefetchedPull.headSha;
+      const compareApi = sharedOctokit.repos?.compareCommitsWithBasehead;
       if (
-        !exp?.verifyHarnessName &&
-        entry.input.verifyHarnessName !== undefined &&
-        !isSafePrHarness(entry.input.verifyHarnessName)
+        !compareBaseSha ||
+        !compareHeadSha ||
+        typeof compareApi !== "function"
       ) {
-        throw new Error(
-          `Refusing untrusted PR config verifyHarness "${entry.input.verifyHarnessName}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
-        );
+        untrustedReason = "immutable base/head comparison was unavailable";
+      } else {
+        try {
+          const { data: cmp } = await compareApi({
+            owner: ref.owner,
+            repo: ref.repo,
+            basehead: `${compareBaseSha}...${compareHeadSha}`,
+          });
+          // GitHub's compare API caps `files` at 300 entries without file
+          // pagination; treat a capped or missing file list as incomplete.
+          if (!Array.isArray(cmp.files) || cmp.files.length >= 300) {
+            untrustedReason = "immutable base/head comparison was incomplete";
+          } else {
+            const immutableChanged = new Set<string>();
+            for (const f of cmp.files) {
+              immutableChanged.add(f.filename);
+              if (f.previous_filename)
+                immutableChanged.add(f.previous_filename);
+            }
+            if (isPathInChangedSet(configFilePaths, immutableChanged)) {
+              untrustedReason = "the PR modifies the Loupe config file";
+            }
+          }
+        } catch {
+          untrustedReason = "immutable base/head comparison failed";
+        }
       }
-      if (!exp?.harnessName && entry.input.ensembleModels) {
-        for (const leg of entry.input.ensembleModels) {
-          if (
-            typeof leg !== "string" &&
-            leg.harness !== undefined &&
-            !isSafePrHarness(leg.harness)
-          ) {
-            throw new Error(
-              `Refusing untrusted PR config ensemble leg harness "${leg.harness}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
-            );
+    }
+
+    if (untrustedReason) {
+      for (const entry of inputs) {
+        if (!exp?.harnessName && !isSafePrHarness(entry.input.harnessName)) {
+          throw new Error(
+            `Refusing untrusted PR config harness "${entry.input.harnessName}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
+          );
+        }
+        if (
+          !exp?.verifyHarnessName &&
+          entry.input.verifyHarnessName !== undefined &&
+          !isSafePrHarness(entry.input.verifyHarnessName)
+        ) {
+          throw new Error(
+            `Refusing untrusted PR config verifyHarness "${entry.input.verifyHarnessName}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
+          );
+        }
+        if (!exp?.harnessName && entry.input.ensembleModels) {
+          for (const leg of entry.input.ensembleModels) {
+            if (
+              typeof leg !== "string" &&
+              leg.harness !== undefined &&
+              !isSafePrHarness(leg.harness)
+            ) {
+              throw new Error(
+                `Refusing untrusted PR config ensemble leg harness "${leg.harness}" for reviewer "${entry.label}" (${untrustedReason}): only shell-free "pi" is allowed unless pinned via workflow input.`,
+              );
+            }
           }
         }
       }

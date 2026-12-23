@@ -376,6 +376,8 @@ export type Config = {
   /** PR title regex patterns that fast-skip non-full runs. */
   readonly skipTitlePatterns?: readonly string[];
   readonly eventName?: string;
+  /** Real runner `GITHUB_EVENT_NAME` before any `workflow_dispatch` `LOUPE_EVENT_NAME` override. */
+  readonly rawEventName?: string;
   readonly eventPath?: string;
 };
 
@@ -648,6 +650,7 @@ export function loadConfig(
     skipTitlePatterns: file.skipTitlePatterns,
     whipConfig: file.whip,
     eventName,
+    rawEventName: env.GITHUB_EVENT_NAME,
     eventPath,
   };
 }

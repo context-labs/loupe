@@ -787,4 +787,30 @@ describe("loadConfig default model with whip provider", () => {
     vi.stubEnv("LOUPE_HARNESS", "/bin/sh");
     expect(() => loadConfig()).toThrow(/Invalid harness "\/bin\/sh"/);
   });
+
+  it("preserves rawEventName when workflow_dispatch overrides LOUPE_EVENT_NAME", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-raw-event-"));
+    try {
+      const eventPath = join(dir, "event.json");
+      writeFileSync(eventPath, JSON.stringify({ pull_request: { number: 7 } }));
+      vi.stubEnv("GITHUB_TOKEN", "tok");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_EVENT_NAME", "workflow_dispatch");
+      vi.stubEnv("LOUPE_EVENT_NAME", "pull_request_review_comment");
+      vi.stubEnv("LOUPE_EVENT_PATH", eventPath);
+      const dispatched = loadConfig();
+      expect(dispatched.eventName).toBe("pull_request_review_comment");
+      expect(dispatched.rawEventName).toBe("workflow_dispatch");
+
+      vi.stubEnv("GITHUB_EVENT_NAME", "pull_request_review_comment");
+      vi.stubEnv("GITHUB_EVENT_PATH", eventPath);
+      vi.stubEnv("LOUPE_EVENT_NAME", "");
+      vi.stubEnv("LOUPE_EVENT_PATH", "");
+      const direct = loadConfig();
+      expect(direct.eventName).toBe("pull_request_review_comment");
+      expect(direct.rawEventName).toBe("pull_request_review_comment");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

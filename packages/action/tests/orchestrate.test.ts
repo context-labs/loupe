@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   mkdirSync,
@@ -195,6 +196,12 @@ const core = await vi.importActual<typeof LoupeCore>("@loupe/core");
 let mockPullTitle: string | undefined;
 let mockPullFiles: string[] = ["svc/billing.ts"];
 let mockPullFilesTruncated = false;
+let mockPullBaseSha = "a".repeat(40);
+let mockPullHeadSha = "b".repeat(40);
+let mockCompareFiles:
+  | readonly { filename: string; previous_filename?: string }[]
+  | undefined;
+let mockCompareError: Error | undefined;
 const mockPostIssueComment = vi.fn(async () => {});
 const mockUpdateReviewComment = vi.fn(async () => {});
 const mockSubmitRequestChangesReview = vi.fn(async () => true);
@@ -251,13 +258,22 @@ vi.mock("@loupe/core", () => ({
       updateReviewComment: vi.fn(async () => ({})),
       createReview: vi.fn(async () => ({})),
     },
+    repos: {
+      compareCommitsWithBasehead: vi.fn(async () => {
+        if (mockCompareError) throw mockCompareError;
+        const files =
+          mockCompareFiles ?? mockPullFiles.map((filename) => ({ filename }));
+        return { data: { status: "ahead", files } };
+      }),
+    },
   }),
   fetchPullContext: vi.fn(async () => {
     if (mockPullTitle === undefined) throw new Error("no mock pull");
     return {
       title: mockPullTitle,
       description: "",
-      headSha: "b".repeat(40),
+      baseSha: mockPullBaseSha,
+      headSha: mockPullHeadSha,
       headPaths: new Set(mockPullFiles),
       files: mockPullFiles.map((path) => ({ path, patch: "@@ -1 +1 @@\n+x" })),
       ...(mockPullFilesTruncated ? { filesTruncated: true } : {}),
@@ -378,6 +394,10 @@ function reset() {
   mockPullTitle = undefined;
   mockPullFiles = ["svc/billing.ts"];
   mockPullFilesTruncated = false;
+  mockPullBaseSha = "a".repeat(40);
+  mockPullHeadSha = "b".repeat(40);
+  mockCompareFiles = undefined;
+  mockCompareError = undefined;
   mockProduce.mockClear();
   mockPublish.mockClear();
   mockCheckPublishable.mockClear();
@@ -6042,5 +6062,133 @@ describe("runReviews untrusted PR-head harness guard", () => {
     );
     expect(trustedOutcomes.every((o) => o.ok)).toBe(true);
     expect(producedCalls).toHaveLength(1);
+  });
+
+  it("verifies shallow depth-1 merge checkouts via raw commit parents and rejects revision-raced or incomplete immutable comparisons", async () => {
+    reset();
+    // Create a git repo with a merge commit (base + PR head), then make a
+    // depth-1 shallow clone of the merge commit (matching actions/checkout on
+    // `pull_request` where `git rev-parse HEAD^2` fails).
+    const originDir = mkdtempSync(join(tmpdir(), "loupe-shallow-origin-"));
+    const cloneDir = mkdtempSync(join(tmpdir(), "loupe-shallow-clone-"));
+    const git = (cwd: string, args: string[]) => {
+      const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+      expect(r.status, `git ${args.join(" ")}: ${r.stderr}`).toBe(0);
+      return r.stdout.trim();
+    };
+    try {
+      git(originDir, ["init", "-b", "main"]);
+      git(originDir, ["config", "user.email", "test@example.com"]);
+      git(originDir, ["config", "user.name", "Test"]);
+      mkdirSync(join(originDir, ".loupe"), { recursive: true });
+      writeFileSync(
+        join(originDir, ".loupe", "config.json"),
+        JSON.stringify({ harness: "whip", reviewers: [{ name: "code" }] }),
+      );
+      writeFileSync(join(originDir, "app.ts"), "export const v = 1;\n");
+      git(originDir, ["add", "."]);
+      git(originDir, ["commit", "-m", "base"]);
+      const baseSha = git(originDir, ["rev-parse", "HEAD"]);
+
+      git(originDir, ["checkout", "-b", "pr-branch"]);
+      writeFileSync(join(originDir, "app.ts"), "export const v = 2;\n");
+      git(originDir, ["add", "app.ts"]);
+      git(originDir, ["commit", "-m", "pr change"]);
+      const prHeadSha = git(originDir, ["rev-parse", "HEAD"]);
+
+      git(originDir, ["checkout", "main"]);
+      writeFileSync(join(originDir, "readme.txt"), "main update\n");
+      git(originDir, ["add", "readme.txt"]);
+      git(originDir, ["commit", "-m", "main advance"]);
+      git(originDir, [
+        "merge",
+        "--no-ff",
+        "pr-branch",
+        "-m",
+        "synthetic merge",
+      ]);
+
+      // Depth-1 clone of the synthetic merge commit so `HEAD^2` fails.
+      const cloneRes = spawnSync(
+        "git",
+        ["clone", "--depth", "1", "--no-local", originDir, cloneDir],
+        { encoding: "utf8" },
+      );
+      expect(cloneRes.status, cloneRes.stderr).toBe(0);
+      expect(
+        spawnSync("git", ["-C", cloneDir, "rev-parse", "--verify", "HEAD^2"], {
+          encoding: "utf8",
+        }).status,
+      ).not.toBe(0);
+
+      const cfgPath = join(cloneDir, ".loupe", "config.json");
+
+      // 1) Clean shallow merge checkout + clean immutable compare -> allowed.
+      mockPullTitle = "feat: shallow merge allowed";
+      mockPullBaseSha = baseSha;
+      mockPullHeadSha = prHeadSha;
+      mockPullFiles = ["app.ts"];
+      mockCompareFiles = [{ filename: "app.ts" }];
+      const okOutcomes = await runReviews(
+        {
+          ...baseConfig(cfgPath, true),
+          workdir: cloneDir,
+          harnessName: "whip",
+          explicitInputs: {},
+        },
+        logger as any,
+      );
+      expect(okOutcomes.every((o) => o.ok)).toBe(true);
+      expect(producedCalls).toHaveLength(1);
+
+      // 2) Revision race: `fetchPullContext.files` says only `app.ts` changed,
+      //    but immutable `baseSha...headSha` comparison shows `.loupe/config.json` changed -> fail closed.
+      reset();
+      mockPullTitle = "feat: raced listFiles";
+      mockPullBaseSha = baseSha;
+      mockPullHeadSha = prHeadSha;
+      mockPullFiles = ["app.ts"];
+      mockCompareFiles = [
+        { filename: "app.ts" },
+        { filename: ".loupe/config.json" },
+      ];
+      await expect(
+        runReviews(
+          {
+            ...baseConfig(cfgPath, true),
+            workdir: cloneDir,
+            harnessName: "whip",
+            explicitInputs: {},
+          },
+          logger as any,
+        ),
+      ).rejects.toThrow(/PR modifies the Loupe config file/i);
+      expect(mockProduce).not.toHaveBeenCalled();
+
+      // 3) Capped immutable compare (>=300 files) -> fail closed as incomplete.
+      reset();
+      mockPullTitle = "feat: capped compare";
+      mockPullBaseSha = baseSha;
+      mockPullHeadSha = prHeadSha;
+      mockPullFiles = ["app.ts"];
+      mockCompareFiles = Array.from({ length: 300 }, (_, i) => ({
+        filename: `src/f${i}.ts`,
+      }));
+      await expect(
+        runReviews(
+          {
+            ...baseConfig(cfgPath, true),
+            workdir: cloneDir,
+            harnessName: "whip",
+            explicitInputs: {},
+          },
+          logger as any,
+        ),
+      ).rejects.toThrow(/immutable base\/head comparison was incomplete/i);
+      expect(mockProduce).not.toHaveBeenCalled();
+    } finally {
+      rmSync(originDir, { recursive: true, force: true });
+      rmSync(cloneDir, { recursive: true, force: true });
+    }
   });
 });

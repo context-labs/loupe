@@ -31,11 +31,13 @@ const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
 const PEM_BEGIN_PREFIX = "-----BEGIN ";
 const PEM_END_PREFIX = "-----END ";
 const PEM_KEY_SUFFIX = "PRIVATE KEY-----";
+const MAX_PEM_LABEL_LEN = 64;
 
 /**
- * Single-pass linear O(N) scanner for PEM private key blocks so unmatched
- * `-----BEGIN ... PRIVATE KEY-----` markers never trigger quadratic regex
- * rescanning.
+ * Single-pass linear O(N) scanner for PEM private key blocks. Each opening
+ * `-----BEGIN ` marker is validated strictly within its own line (bounded by
+ * `MAX_PEM_LABEL_LEN`), so repeated non-key headers preceding a private key
+ * never trigger quadratic forward rescanning.
  */
 function scrubPemPrivateKeys(value: string): string {
   if (!value.includes(PEM_KEY_SUFFIX)) return value;
@@ -47,21 +49,27 @@ function scrubPemPrivateKeys(value: string): string {
       out += value.slice(cursor);
       break;
     }
-    const headerEnd = value.indexOf(
-      PEM_KEY_SUFFIX,
-      start + PEM_BEGIN_PREFIX.length,
+    const labelStart = start + PEM_BEGIN_PREFIX.length;
+    const rawLineEnd = value.indexOf("\n", labelStart);
+    const lineEnd = rawLineEnd === -1 ? value.length : rawLineEnd;
+    const windowEnd = Math.min(
+      lineEnd,
+      labelStart + MAX_PEM_LABEL_LEN + PEM_KEY_SUFFIX.length,
     );
-    if (headerEnd === -1) {
-      out += value.slice(cursor);
-      break;
-    }
-    const label = value.slice(start + PEM_BEGIN_PREFIX.length, headerEnd);
-    if (!/^[A-Z0-9 ]*$/.test(label)) {
-      out += value.slice(cursor, start + PEM_BEGIN_PREFIX.length);
-      cursor = start + PEM_BEGIN_PREFIX.length;
+    const headerWindow = value.slice(labelStart, windowEnd);
+    const relSuffixIdx = headerWindow.indexOf(PEM_KEY_SUFFIX);
+    if (relSuffixIdx === -1) {
+      out += value.slice(cursor, labelStart);
+      cursor = labelStart;
       continue;
     }
-    const bodyStart = headerEnd + PEM_KEY_SUFFIX.length;
+    const label = headerWindow.slice(0, relSuffixIdx);
+    if (!/^[A-Z0-9 ]*$/.test(label)) {
+      out += value.slice(cursor, labelStart);
+      cursor = labelStart;
+      continue;
+    }
+    const bodyStart = labelStart + relSuffixIdx + PEM_KEY_SUFFIX.length;
     const footer = `${PEM_END_PREFIX}${label}${PEM_KEY_SUFFIX}`;
     const footerStart = value.indexOf(footer, bodyStart);
     if (footerStart === -1) {

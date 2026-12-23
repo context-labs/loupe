@@ -775,8 +775,18 @@ describe("safe GITHUB_STEP_SUMMARY trace output", () => {
       "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY----- after";
     expect(redactTraceText(pem)).toBe("before [REDACTED] after");
 
-    // Repeated unmatched BEGIN headers must finish linearly without regex backtracking.
+    // Repeated unmatched BEGIN headers and many non-key BEGIN headers before a
+    // real private key must both finish linearly without quadratic rescanning.
     const adversarial = "-----BEGIN RSA PRIVATE KEY-----\n".repeat(1000);
     expect(redactTraceText(adversarial)).toBe("[REDACTED]");
+
+    const nonKeyPrefix = "-----BEGIN CERTIFICATE-----\n".repeat(10_000);
+    const t0 = Date.now();
+    const scrubbedMany = redactTraceText(`${nonKeyPrefix}${pem}`);
+    const elapsedMs = Date.now() - t0;
+    expect(scrubbedMany).toContain("-----BEGIN CERTIFICATE-----");
+    expect(scrubbedMany).toContain("before [REDACTED] after");
+    expect(scrubbedMany).not.toContain("MIIEowIBAAKCAQEAsecret");
+    expect(elapsedMs).toBeLessThan(500);
   });
 });

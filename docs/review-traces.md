@@ -71,13 +71,17 @@ escaped so they cannot close an unrelated fence.
 
 ### Harnesses without detailed traces
 
-The reasoning/tool transcript comes from **whip's** structured NDJSON event log
-or **pi's** in-process agent event stream. If a reviewer runs a different
-harness (`claude`, `codex`), that stream doesn't exist, so its section carries
-no per-step detail; instead it states **explicitly that detailed reasoning and
-per-tool traces are available only for Whip and Pi** and names the harness that
-ran, so the note is never mistaken for a run that silently produced nothing. The
-final `done`/`error` result still renders.
+When detailed trace rendering is enabled programmatically via
+`{ includeDetails: true }`, the reasoning/tool transcript comes from **whip's**
+structured NDJSON event log or **pi's** in-process agent event stream. If a
+reviewer runs a different harness (`claude`, `codex`), that stream doesn't
+exist, so its section carries no per-step detail; instead it states
+**explicitly that detailed reasoning and per-tool traces are available only for
+Whip and Pi** and names the harness that ran, so the note is never mistaken for
+a run that silently produced nothing, and the final `done`/`error` result still
+renders. Under the default summary-only `GITHUB_STEP_SUMMARY` output
+(`includeDetails: false`), both this callout and the terminal payload are
+omitted.
 
 ## When it runs
 

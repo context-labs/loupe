@@ -54,6 +54,16 @@ vi.mock("@loupe/core", async () => {
   const actual = await vi.importActual<Record<string, unknown>>("@loupe/core");
   return {
     ...actual,
+    makeOctokit: () => ({
+      repos: {
+        compareCommitsWithBasehead: vi.fn(async () => ({
+          data: {
+            status: "ahead",
+            files: mockPull.files.map((f) => ({ filename: f.path })),
+          },
+        })),
+      },
+    }),
     fetchPullContext: vi.fn(async () => mockPull),
     fetchConventions: vi.fn(async () => ({ text: "", found: [] })),
     listResolvedLoupeFindings: vi.fn(async () => []),

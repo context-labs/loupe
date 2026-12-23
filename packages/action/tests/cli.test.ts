@@ -1545,5 +1545,41 @@ describe("promptLayout and prewarmPrefix CLI wiring", () => {
       { model: "litellm:gpt-6.2-sol", harness: "pi" },
       { model: "litellm:claude-opus-5-6", harness: "pi" },
     ]);
+
+    // When neither reviewer nor settings configures verifyHarness, explicit
+    // --harness leaves verifyHarnessName unset so automatic ensemble verifier
+    // selection stays intact.
+    const unconfiguredVerify = resolveCliReviewerOptions({
+      reviewer: {
+        name: "code",
+        harness: "whip",
+        ensemble: [
+          { model: "litellm:gpt-6.2-sol", harness: "whip" },
+          { model: "litellm:claude-opus-5-6", harness: "codex" },
+        ],
+      },
+      settings: { harness: "whip" },
+      cli: {
+        harness: "pi",
+        agentic: true,
+        agenticExplicit: false,
+        verify: true,
+        verifyExplicit: false,
+        promptCache: true,
+        promptCacheExplicit: false,
+        prewarmPrefixExplicit: false,
+      },
+      base: {
+        harnessName: "pi",
+        model: "litellm:claude-opus-5-6",
+        profile: "chill",
+      },
+    });
+    expect(unconfiguredVerify.harnessName).toBe("pi");
+    expect(unconfiguredVerify.verifyHarnessName).toBeUndefined();
+    expect(unconfiguredVerify.ensembleModels).toEqual([
+      { model: "litellm:gpt-6.2-sol", harness: "pi" },
+      { model: "litellm:claude-opus-5-6", harness: "pi" },
+    ]);
   });
 });

@@ -3094,7 +3094,12 @@ export async function handleComment(
             checkoutValid: hasPrHead,
             checkedOutSha: hasPrHead ? initialPr.head.sha : undefined,
             prefetchedReviewers,
-            trustedConfig: true,
+            // Direct `pull_request_review_comment` workflows check out
+            // `refs/pull/N/merge` by default (PR head merged), whereas
+            // `issue_comment` and `workflow_dispatch` start on the base branch.
+            trustedConfig:
+              (config.rawEventName ?? config.eventName) !==
+              "pull_request_review_comment",
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },
@@ -3275,7 +3280,9 @@ export async function handleComment(
             checkoutValid: true,
             checkedOutSha: fixResult.headSha,
             prefetchedReviewers: trustedReviewers,
-            trustedConfig: true,
+            trustedConfig:
+              (config.rawEventName ?? config.eventName) !==
+              "pull_request_review_comment",
             onSummarySkipped: (reason) => {
               summarySkippedReason = reason;
             },

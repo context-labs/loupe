@@ -517,9 +517,10 @@ export function resolveCliReviewerOptions({
     verify: cli.verifyExplicit
       ? cli.verify
       : (r.verify ?? settings.verify ?? true),
-    verifyHarnessName: cli.harness
-      ? (cli.harness as HarnessName)
-      : (r.verifyHarness ?? settings.verifyHarness),
+    verifyHarnessName:
+      cli.harness && (r.verifyHarness ?? settings.verifyHarness) !== undefined
+        ? (cli.harness as HarnessName)
+        : (r.verifyHarness ?? settings.verifyHarness),
     verifyModel: r.verifyModel ?? settings.verifyModel,
     verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
     verifyMaxTurns: r.verifyMaxTurns ?? settings.verifyMaxTurns,
@@ -1032,9 +1033,11 @@ export function buildLocalReviewerSpecs(params: {
             const resolved = await resolveEnsembleAndVerifyHarnesses({
               defaultHarnessName: reviewerHarnessName,
               verify,
-              verifyHarnessName: params.explicitHarness
-                ? (params.explicitHarness as HarnessName)
-                : (r.verifyHarness ?? params.settings.verifyHarness),
+              verifyHarnessName:
+                params.explicitHarness &&
+                (r.verifyHarness ?? params.settings.verifyHarness) !== undefined
+                  ? (params.explicitHarness as HarnessName)
+                  : (r.verifyHarness ?? params.settings.verifyHarness),
               ensembleModels:
                 params.explicitModel === undefined
                   ? overrideEnsembleHarness(
@@ -1434,9 +1437,10 @@ program
           dirs,
           dryRun: opts.dryRun,
           verify,
-          verifyHarnessName: opts.harness
-            ? (opts.harness as HarnessName)
-            : settings.verifyHarness,
+          verifyHarnessName:
+            opts.harness && settings.verifyHarness !== undefined
+              ? (opts.harness as HarnessName)
+              : settings.verifyHarness,
           verifyModel: settings.verifyModel,
           verifyReasoning: settings.verifyReasoning,
           verifyMaxTurns: settings.verifyMaxTurns,
