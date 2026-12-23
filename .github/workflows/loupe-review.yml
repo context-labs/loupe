@@ -15,36 +15,105 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
-  id-token: write # OIDC for Infisical
   contents: read
-  pull-requests: write
-  checks: write
-
-concurrency:
-  group: loupe-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 env:
   INFISICAL_IDENTITY_ID: "6882701b-2a16-4d00-ac3a-9a9e0a279c0a" # github-ci-loupe
 
 jobs:
-  loupe:
-    name: "loupe self-review"
+  gate:
+    name: "loupe self-review gate"
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     continue-on-error: true
+    concurrency:
+      group: loupe-gate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     if: >-
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]' &&
       github.event.pull_request.user.login != 'renovate[bot]'
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
     steps:
       - name: Debounce rapid pushes (90s)
         if: github.event.action == 'synchronize'
         run: sleep 90
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check live PR state
+        id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: context.payload.pull_request.number,
+            });
+            const sameRepo =
+              pr.head.repo?.full_name?.toLowerCase() ===
+              `${owner}/${repo}`.toLowerCase();
+            core.setOutput(
+              "allowed",
+              pr.state === "open" && !pr.merged && !pr.draft && sameRepo
+                ? "true"
+                : "false",
+            );
+
+  loupe:
+    name: "loupe self-review"
+    needs: gate
+    if: needs.gate.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    concurrency:
+      group: loupe-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write # OIDC for Infisical
+      contents: read
+      pull-requests: write
+      checks: write
+    steps:
+      - name: Resolve live PR head
+        id: head
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: context.payload.pull_request.number,
+            });
+            const sameRepo =
+              pr.head.repo?.full_name?.toLowerCase() ===
+              `${owner}/${repo}`.toLowerCase();
+            const headSha = pr.head?.sha ?? "";
+            if (
+              pr.state !== "open" ||
+              pr.merged ||
+              pr.draft ||
+              !sameRepo ||
+              !/^[0-9a-f]{40}$/i.test(headSha)
+            ) {
+              core.setOutput("proceed", "false");
+              return;
+            }
+            core.setOutput("proceed", "true");
+            core.setOutput("sha", headSha);
+      - if: steps.head.outputs.proceed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.head.outputs.sha }}
           persist-credentials: false
       - name: Install everystate (v0.4.6)
+        if: steps.head.outputs.proceed == 'true'
         continue-on-error: true
         run: |
           tag="v0.4.6"
@@ -60,6 +129,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/everystate" --version || true
       - name: Load loupe secrets from Infisical
+        if: steps.head.outputs.proceed == 'true'
         uses: Infisical/secrets-action@8802effbe453d0576cd923567dcc2c97a1f54058 # v1.0.15
         with:
           method: "oidc"
@@ -69,16 +139,21 @@ jobs:
           secret-path: "/loupe"
           include-imports: false
       - name: Revoke passwordless sudo
+        if: steps.head.outputs.proceed == 'true'
         run: |
           sudo sh -c "sed -i '/NOPASSWD/d' /etc/sudoers && rm -rf /etc/sudoers.d/*"
           sudo -k
       - name: Review
+        if: steps.head.outputs.proceed == 'true'
+        timeout-minutes: 20
         continue-on-error: true
-        uses: context-labs/loupe@8281ebb5e8d1d03f6b8418d98a1a09d93e615c31 # v0.45.0
+        uses: context-labs/loupe@d212479dc98057bffffaa9c34269eed4110d715a # v0.48.0
         with:
           config: .loupe/config.json
           harness: pi
           verify-harness: pi
+          serialized-pr-lock: "true"
+          poll-interval-seconds: "15"
         env:
           INFERENCE_API_KEY: ${{ env.INFERENCE_NET_API_KEY }}
           LITELLM_API_KEY: ${{ env.LITELLM_API_KEY }}
