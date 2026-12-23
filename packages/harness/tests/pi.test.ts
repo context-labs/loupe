@@ -4277,6 +4277,145 @@ process.exit(2);
       expect(seen5).toEqual(["primary-gw/primary-a", "primary-gw/sibling-b"]);
     });
 
+    it("never fails over into harness-level options.fallbackModels that match ctx.excludedFallbackModels", async () => {
+      const workdir = makeTempDir("loupe-pi-excluded-fallback-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+
+      const seen: string[] = [];
+      const streamFn: StreamFn = (model) => {
+        seen.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.id === "claude-opus-4-6") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 429 quota exceeded",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [{ type: "text", text: `verified by ${model.id}` }],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const resolvedModels: string[] = [];
+      const out = await piHarness({
+        streamFn,
+        maxTurnRetries: 0,
+        retryBaseDelayMs: 1,
+        fallbackModels: ["openai/gpt-5.4", "google/gemini-2.5-pro"],
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          excludedFallbackModels: ["openai/gpt-5.4"],
+          onResolvedModel: (m) => resolvedModels.push(m),
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test-key",
+            OPENAI_API_KEY: "sk-openai-test-key",
+            GEMINI_API_KEY: "sk-gemini-test-key",
+          },
+        }),
+      );
+
+      expect(out).toBe("verified by gemini-2.5-pro");
+      expect(seen).toEqual([
+        "anthropic/claude-opus-4-6",
+        "google/gemini-2.5-pro",
+      ]);
+      expect(resolvedModels).not.toContain("openai/gpt-5.4");
+    });
+
+    it("keeps distinct custom provider namespaces when filtering excludedFallbackModels while still unwrapping gateway prefixes", async () => {
+      const workdir = makeTempDir("loupe-pi-custom-provider-exclusion-");
+      writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
+
+      const seen: string[] = [];
+      const streamFn: StreamFn = (model) => {
+        seen.push(`${model.provider}/${model.id}`);
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(
+              model,
+              [],
+              "error",
+              "HTTP 429 quota exceeded",
+            );
+            stream.push({ type: "error", reason: "error", error: err });
+            return;
+          }
+          const ok = makeAssistantMessage(
+            model,
+            [
+              {
+                type: "text",
+                text: `verified by ${model.provider}/${model.id}`,
+              },
+            ],
+            "stop",
+          );
+          stream.push({ type: "start", partial: ok });
+          stream.push({ type: "done", reason: "stop", message: ok });
+        });
+        return stream;
+      };
+
+      const out = await piHarness({
+        streamFn,
+        maxTurnRetries: 0,
+        retryBaseDelayMs: 1,
+        fallbackModels: [
+          "whip/author-provider/review",
+          "author-provider/review",
+          "backup-provider/review",
+        ],
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: false,
+          model: "anthropic/claude-opus-4-6",
+          excludedFallbackModels: ["author-provider/review"],
+          whipConfig: {
+            provider: {
+              name: "author-provider",
+              baseUrl: "https://author.example.test/v1",
+              apiKeyEnv: "AUTHOR_PROVIDER_KEY",
+              models: ["review"],
+            },
+            providers: [
+              {
+                name: "backup-provider",
+                baseUrl: "https://backup.example.test/v1",
+                apiKeyEnv: "BACKUP_PROVIDER_KEY",
+                models: ["review"],
+              },
+            ],
+            models: ["review"],
+          },
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test-key",
+            AUTHOR_PROVIDER_KEY: "sk-author-test-key",
+            BACKUP_PROVIDER_KEY: "sk-backup-test-key",
+          },
+        }),
+      );
+
+      expect(out).toBe("verified by backup-provider/review");
+      expect(seen).toEqual([
+        "anthropic/claude-opus-4-6",
+        "backup-provider/review",
+      ]);
+    });
+
     it("appends JSON-only output instruction to wrap-up and empty-text recovery prompts", async () => {
       const workdir = makeTempDir("loupe-pi-json-recovery-");
       writeFileSync(join(workdir, "a.ts"), "export const a = 1;\n");
@@ -6320,10 +6459,10 @@ describe("Pi Harness v0.27 turn budget, wrap-up, cache-key, and compaction upgra
       expect(finalResults.get("t1")).not.toContain("[turn budget:");
       expect(finalResults.get("t2a")).not.toContain("[turn budget:");
       expect(finalResults.get("t2b")).toMatch(
-        /\n\n\[turn budget: turn 2\/5 \(2 tool turns left before final wrap-up\); batch remaining reads with read_files or parallel calls and conclude when ready\]$/,
+        /\n\n\[turn budget: turn 2\/5 \(1 clean tool turn left before final response\); batch remaining essential checks next with read_files or parallel calls, then finalize cleanly\]$/,
       );
       expect(finalResults.get("t3")).toMatch(
-        /\n\n\[turn budget: turn 3\/5 \(1 tool turn left before final wrap-up\); run any final check now or emit your final response next\]$/,
+        /\n\n\[turn budget: turn 3\/5; emit your final response next without calling tools \(another tool call forces wrap-up and marks coverage degraded; only run one more tool call if essential evidence is still missing\)\]$/,
       );
       expect(finalResults.get("t4")).toMatch(
         /\n\n\[turn budget: turn 4\/5 \(final tool batch completed\); emit your final response next without calling more tools\]$/,
@@ -9934,5 +10073,135 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
       model: "openai/gpt-5.4",
       phase: "prewarm:openai/gpt-5.4",
     });
+  });
+
+  it("supportsPrewarm returns false when promptCacheKeyMode is disabled or cacheRetention is none, and prewarm skips without calling streamFn", async () => {
+    const workdir = makeTempDir("loupe-pi-prewarm-skip-");
+    const streamFn = vi.fn();
+    const harness = piHarness({ streamFn });
+    const whipConfig: WhipConfig = {
+      ...sampleWhipConfig,
+      providers: [
+        {
+          name: "customgw",
+          baseUrl: "https://gateway.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["nocache-model"],
+          compat: { promptCacheKeyMode: "disabled" },
+        },
+        {
+          name: "anthropicgw",
+          baseUrl: "https://anthropic-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["claude-via-gw"],
+          compat: {
+            promptCacheKeyMode: "disabled",
+            cacheControlFormat: "anthropic",
+          },
+        },
+        {
+          name: "affinitygw",
+          baseUrl: "https://affinity-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["vllm-affinity"],
+          compat: {
+            promptCacheKeyMode: "disabled",
+            sendSessionAffinityHeaders: true,
+          },
+        },
+        {
+          name: "defaultgw",
+          baseUrl: "https://default-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["vllm-default"],
+        },
+      ],
+    };
+
+    expect(
+      harness.supportsPrewarm?.({
+        model: "customgw/nocache-model",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(false);
+    // Gateways using Anthropic cache_control breakpoints or session affinity headers still support prewarm even when promptCacheKeyMode is disabled.
+    expect(
+      harness.supportsPrewarm?.({
+        model: "anthropicgw/claude-via-gw",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "affinitygw/vllm-affinity",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "openai/gpt-5.4",
+        env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+        cacheRetention: "none",
+      }),
+    ).toBe(false);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "openai/gpt-5.4",
+        env: { OPENAI_API_KEY: "sk-test-key-1234567890" },
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+
+    const res = await harness.prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "customgw/nocache-model",
+      agentic: false,
+      workdir,
+      env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+      whipConfig,
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+    expect(res).toEqual({
+      skipped: true,
+      reason: "prompt-cache-key-disabled",
+    });
+    expect(streamFn).not.toHaveBeenCalled();
+
+    // Direct prewarm without cacheKey on a custom provider whose compat does
+    // not disable promptCacheKeyMode still warms instead of synthesizing disabled.
+    streamFn.mockImplementationOnce((model) => {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistantMessage(
+          model,
+          [{ type: "text", text: "ok" }],
+          "stop",
+        );
+        stream.push({ type: "done", reason: "stop", message: msg });
+        stream.end();
+      });
+      return stream;
+    });
+    const directRes = await harness.prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "defaultgw/vllm-default",
+      agentic: false,
+      workdir,
+      env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+      whipConfig,
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+    expect(directRes?.skipped).not.toBe(true);
+    expect(streamFn).toHaveBeenCalledTimes(1);
   });
 });

@@ -1304,24 +1304,26 @@ describe("delta-measured sharding & lockfile/generated exclusion", () => {
     );
     expect(patchlessZeroChangeMod.compareDeltaDiff).toBeUndefined();
 
-    // Diverged (rebased/force-pushed) comparison must not reuse three-dot patches as base..head.
-    const diverged = await changedFilesBetweenDetailed(
-      baseOctokit({
-        status: "diverged",
-        files: [
-          {
-            filename: "src/small.ts",
-            status: "modified",
-            changes: 1,
-            patch: "@@ -1 +1 @@\n-a\n+b",
-          },
-        ],
-      }),
-      { owner: "o", repo: "r", pull_number: 1 },
-      "a".repeat(40),
-      "b".repeat(40),
-    );
-    expect(diverged.compareDeltaDiff).toBeUndefined();
+    // Diverged (rebased/force-pushed) comparison must not trust three-dot file
+    // lists or patches without a local git checkout for exact two-tree diffing.
+    await expect(
+      changedFilesBetweenDetailed(
+        baseOctokit({
+          status: "diverged",
+          files: [
+            {
+              filename: "src/small.ts",
+              status: "modified",
+              changes: 1,
+              patch: "@@ -1 +1 @@\n-a\n+b",
+            },
+          ],
+        }),
+        { owner: "o", repo: "r", pull_number: 1 },
+        "a".repeat(40),
+        "b".repeat(40),
+      ),
+    ).rejects.toThrow(/non-linear|diverged/i);
   });
 
   it("fails safe to full diff sharding when a reviewable focus file delta contains NUL bytes", async () => {

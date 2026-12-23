@@ -1544,7 +1544,6 @@ type FixRunResult =
       readonly headRef: string;
       readonly verifyNote: string;
       readonly modelFooter: string;
-      readonly replyCommentId: number;
     }
   | {
       readonly pushed: false;
@@ -2209,18 +2208,13 @@ async function runFix(
     pushed = true;
     const shortSha =
       git(repoRoot, ["rev-parse", "--short", "HEAD"]) || newHead.slice(0, 7);
-    const modelFooter = formatModelFooter();
-    const replyCommentId = await reply.post(
-      `✅ Pushed a fix to \`${headRef}\` (\`${shortSha}\`)${verifyNote}. Re-review with \`@loupe review delta\`.${modelFooter}`,
-    );
     return {
       pushed: true,
       headSha: newHead,
       shortSha,
       headRef,
       verifyNote,
-      modelFooter,
-      replyCommentId,
+      modelFooter: formatModelFooter(),
     };
   } finally {
     const modelUsed = resolvedModel ?? config.model;
@@ -2258,19 +2252,23 @@ export type InlineThreadResolution = {
   readonly promptContext?: ThreadPromptContext;
 };
 
-/**
- * Cheap pre-filter before the authoritative permission check: these author
- * tiers *may* have push access, so they are worth an API round-trip. Everyone
- * else is denied without one. `author_association` is not itself an authz
- * signal (MEMBER is any org member and COLLABORATOR includes read/triage-only
- * users), so it never stands in for the real repository permission level.
- */
-const MAYBE_TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-
 /** Repository permission levels that grant push access (GitHub's `permission`). */
 const PUSH_PERMISSIONS = new Set(["admin", "maintain", "write"]);
 
+/**
+ * Maximum uncached `getCollaboratorPermissionLevel` lookups allowed while
+ * filtering thread context replies in a single chat invocation. Prevents an
+ * attacker from forcing unbounded permission API calls by spamming a review
+ * thread with many distinct accounts; already-cached logins remain free.
+ */
+const MAX_THREAD_PERMISSION_LOOKUPS = 25;
+
 const pushAccessCache = new WeakMap<Octokit, Map<string, Promise<boolean>>>();
+
+type PermissionLookupBudget = {
+  remaining: number;
+  exhausted: boolean;
+};
 
 /**
  * Authoritative authz for chat and thread context: checks that `username`
@@ -2332,8 +2330,14 @@ type ThreadAuthorCandidate = {
 
 /**
  * Server-side authorization gate for triggering commenters and inline review
- * thread participants. Fails closed on missing login, bot accounts, missing or
- * untrusted `authorAssociation`, or missing/failing push-access lookup.
+ * thread participants. Fails closed on missing login, bot accounts, or
+ * missing/failing push-access lookup.
+ *
+ * Does NOT pre-reject on `authorAssociation`: under a repo-scoped
+ * `GITHUB_TOKEN`, GitHub hides private organization membership in REST/GraphQL
+ * `author_association` fields and reports legitimate org admins/writers as
+ * `"CONTRIBUTOR"` or `"NONE"`. Repository collaborator permission
+ * (`admin`/`maintain`/`write`) is the sole authoritative signal.
  */
 async function isAuthorizedThreadAuthor(
   octokit: Octokit,
@@ -2341,17 +2345,21 @@ async function isAuthorizedThreadAuthor(
   author: ThreadAuthorCandidate,
   logger: Logger,
   pushAccessCache?: Map<string, boolean>,
+  lookupBudget?: PermissionLookupBudget,
 ): Promise<boolean> {
   const login = author.login?.trim();
   if (!login) return false;
   if (author.isBot || isBotLogin(login)) return false;
-  const association = author.authorAssociation?.trim().toUpperCase();
-  if (!association || !MAYBE_TRUSTED_ASSOCIATIONS.has(association)) {
-    return false;
-  }
   const cacheKey = login.toLowerCase();
   const cached = pushAccessCache?.get(cacheKey);
   if (cached !== undefined) return cached;
+  if (lookupBudget !== undefined) {
+    if (lookupBudget.remaining <= 0) {
+      lookupBudget.exhausted = true;
+      return false;
+    }
+    lookupBudget.remaining -= 1;
+  }
   const allowed = await hasPushAccess(
     octokit,
     ref.owner,
@@ -2396,7 +2404,7 @@ function readCommentEvent(eventPath: string): CommentEvent | undefined {
           diff_hunk: z.string().optional(),
           html_url: z.string().optional(),
           body: z.string(),
-          author_association: z.string(),
+          author_association: z.string().nullish(),
           user: z.object({
             login: z.string(),
             type: z.string().optional(),
@@ -2419,7 +2427,7 @@ function readCommentEvent(eventPath: string): CommentEvent | undefined {
     ...(c.diff_hunk ? { diffHunk: c.diff_hunk } : {}),
     ...(c.html_url ? { htmlUrl: c.html_url } : {}),
     body: c.body,
-    authorAssociation: c.author_association,
+    authorAssociation: c.author_association ?? "NONE",
     login: c.user.login,
     ...(authorIsBot ? { authorIsBot: true } : {}),
   };
@@ -2429,8 +2437,8 @@ function readCommentEvent(eventPath: string): CommentEvent | undefined {
  * Resolve full inline review thread context for a `pull_request_review_comment`
  * trigger: locates the matching Loupe thread (if Loupe-authored) and collects
  * bounded, authorized thread comment history + root comment ID for in-thread
- * replies. Unauthorized, bot, or missing-association replies and non-Loupe root
- * comments are excluded (fail closed) before prompt construction.
+ * replies. Unauthorized or bot replies and non-Loupe root comments are excluded
+ * (fail closed via repository push permission) before prompt construction.
  */
 export async function resolveInlineThreadContext(
   octokit: Octokit,
@@ -2442,15 +2450,20 @@ export async function resolveInlineThreadContext(
   let replyRootCommentId = comment.inReplyToId ?? comment.id;
   let loupeThread: LoupeThread | undefined;
   const pushAccessCache = new Map<string, boolean>();
+  const lookupBudget: PermissionLookupBudget = {
+    remaining: MAX_THREAD_PERMISSION_LOOKUPS,
+    exhausted: false,
+  };
 
   if (typeof octokit.graphql === "function") {
     try {
       const threads = await listLoupeThreads(octokit, ref, {
-        // `@loupe dismiss` inspects `loupeThread.replies` for Loupe's own bot
-        // confirmation marker to short-circuit already-dismissed threads; prompt
-        // replies below still pass through `isAuthorizedThreadAuthor` before
-        // applying `MAX_THREAD_REPLIES`, so disable the premature 50-reply cap.
-        trustedAssociationsOnly: !opts?.isDismiss,
+        // Never pre-filter by `authorAssociation`: under a repo-scoped
+        // GITHUB_TOKEN, private org members report CONTRIBUTOR/NONE. Every
+        // prompt reply below passes through `isAuthorizedThreadAuthor` with
+        // authoritative push-access checks; disable the 50-reply cap for
+        // chat/fix so all fetched replies are evaluated newest-first.
+        trustedAssociationsOnly: false,
         ...(opts?.isDismiss ? {} : { maxRepliesPerThread: null }),
       });
       loupeThread = threads.find(
@@ -2581,8 +2594,10 @@ export async function resolveInlineThreadContext(
           }
         }
       }
-      for (const c of all) {
-        if (c.id === rootId) continue;
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        if (restReplies.length >= MAX_THREAD_REPLIES) break;
+        const c = all[i];
+        if (!c || c.id === rootId) continue;
         if (
           (comment.id !== undefined && c.id === comment.id) ||
           (comment.htmlUrl !== undefined && c.html_url === comment.htmlUrl)
@@ -2604,6 +2619,7 @@ export async function resolveInlineThreadContext(
           },
           logger,
           pushAccessCache,
+          lookupBudget,
         );
         if (!authorized) {
           logger.debug("Omitting unauthorized REST reply from thread context", {
@@ -2618,6 +2634,7 @@ export async function resolveInlineThreadContext(
           body: truncateThreadReply(trimmed),
         });
       }
+      restReplies.reverse();
     } catch (err) {
       logger.debug("Could not fetch REST review comments for thread context", {
         error: err instanceof Error ? err.message : String(err),
@@ -2630,7 +2647,10 @@ export async function resolveInlineThreadContext(
     readonly body: string;
   }[] = [];
   if (loupeThread) {
-    for (const r of loupeThread.replies) {
+    for (let i = loupeThread.replies.length - 1; i >= 0; i -= 1) {
+      if (authorizedGraphqlReplies.length >= MAX_THREAD_REPLIES) break;
+      const r = loupeThread.replies[i];
+      if (!r) continue;
       if (
         (comment.id !== undefined && r.id === comment.id) ||
         (comment.htmlUrl !== undefined && r.url === comment.htmlUrl)
@@ -2649,6 +2669,7 @@ export async function resolveInlineThreadContext(
         },
         logger,
         pushAccessCache,
+        lookupBudget,
       );
       if (!authorized) {
         logger.debug(
@@ -2665,6 +2686,14 @@ export async function resolveInlineThreadContext(
         body: truncateThreadReply(trimmed),
       });
     }
+    authorizedGraphqlReplies.reverse();
+  }
+
+  if (lookupBudget.exhausted) {
+    logger.warn(
+      "Reached per-thread permission lookup cap; skipped remaining uncached thread reply authors",
+      { maxLookups: MAX_THREAD_PERMISSION_LOOKUPS },
+    );
   }
 
   const path = loupeThread?.path ?? comment.path;
@@ -2762,10 +2791,12 @@ export async function handleComment(
   if (!comment) return;
 
   // Default-deny before any dispatch, ack, or harness spawn: the author must
-  // hold real push access on the repo, since the command reaches agent
-  // execution, the job secrets, and a branch push. `author_association` is only
-  // a cheap pre-filter; the repository permission level is the authoritative
-  // gate. Ignore silently so unauthorized actors cannot trigger writes.
+  // be a non-bot human with real push access (`admin`/`maintain`/`write`) on
+  // the repo, since the command reaches agent execution, job secrets, and a
+  // branch push. Never pre-reject on `author_association`: under a repo-scoped
+  // `GITHUB_TOKEN`, GitHub hides private org membership and reports org
+  // admins/writers as `CONTRIBUTOR` or `NONE`. Ignore silently so unauthorized
+  // actors cannot trigger writes.
   const octokit = makeOctokit(config.token, logger);
   if (
     !(await isAuthorizedThreadAuthor(
@@ -2922,10 +2953,8 @@ export async function handleComment(
       )
       .map((r) => parseTrustedDismissalReply(r.body))
       .findLast((parsed) => parsed !== undefined);
-    // The idempotent retry ack must not bypass authorization: a prior
-    // confirmation only short-circuits when its recorded actor is positively
-    // authorized now. Otherwise post a fresh confirmation for the current
-    // (gate-authorized) commenter so the thread carries a valid record.
+    // Only the final reply counts. Repeat the original confirmation on retry
+    // only if the recorded actor is still authorized.
     let alreadyHasDismissalMarker = false;
     if (priorDismissal && typeof isAuthorizedDismissalActor === "function") {
       try {
@@ -2957,21 +2986,21 @@ export async function handleComment(
         });
       }
     };
-    if (threadCtx.loupeThread.isResolved && alreadyHasDismissalMarker) {
-      await reply.post("This Loupe review thread is already dismissed.");
-      await maybeDismissStaleRequestChanges();
-      return;
-    }
-    const rawReason = dismissMatch[1]?.trim() || undefined;
+    const retry =
+      loupeThread.isResolved && alreadyHasDismissalMarker
+        ? priorDismissal
+        : undefined;
+    const actor = retry?.actor ?? comment.login;
+    const rawReason = retry ? retry.reason : dismissMatch[1]?.trim();
     const cleanReason = rawReason
       ?.replace(/<!--|-->/g, "")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 200);
-    const marker = formatDismissalMarker(comment.login, cleanReason);
+    const marker = formatDismissalMarker(actor, cleanReason);
     const confirmation = cleanReason
-      ? `✅ Dismissed by @${comment.login} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
-      : `✅ Dismissed by @${comment.login}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
+      ? `✅ Dismissed by @${actor} (${cleanReason}). Loupe will not re-raise this finding on this PR.\n\n${marker}`
+      : `✅ Dismissed by @${actor}. Loupe will not re-raise this finding on this PR.\n\n${marker}`;
     let dismissedThread = false;
     try {
       // An unresolved thread always gets a FRESH confirmation (never a reused
@@ -3203,6 +3232,28 @@ export async function handleComment(
         fixResult: FixRunResult,
       ): Promise<void> => {
         if (!fixResult.pushed) return;
+        const { headRef, shortSha, verifyNote, modelFooter } = fixResult;
+        const pushed = `✅ Pushed a fix to \`${headRef}\` (\`${shortSha}\`)${verifyNote}.`;
+        const confirmation = `${pushed} Re-review with \`@loupe review delta\`.${modelFooter}`;
+        let replyCommentId = ackId;
+        try {
+          replyCommentId = await reply.post(confirmation);
+        } catch (err) {
+          logger.warn("Could not post fix confirmation after successful push", {
+            shortSha,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          try {
+            await reply.update(ackId, confirmation);
+          } catch (updateErr) {
+            logger.warn("Could not update fix acknowledgement after push", {
+              error:
+                updateErr instanceof Error
+                  ? updateErr.message
+                  : String(updateErr),
+            });
+          }
+        }
         if (config.configPath && !trustedReviewers) {
           logger.warn(
             "Skipping automatic post-fix incremental re-review: trusted reviewer config unavailable",
@@ -3240,8 +3291,8 @@ export async function handleComment(
           );
           try {
             await reply.update(
-              fixResult.replyCommentId,
-              `✅ Pushed a fix to \`${fixResult.headRef}\` (\`${fixResult.shortSha}\`)${fixResult.verifyNote}.\n\n${completion}${fixResult.modelFooter}`,
+              replyCommentId,
+              `${pushed}\n\n${completion}${modelFooter}`,
             );
           } catch (updateErr: unknown) {
             logger.warn(

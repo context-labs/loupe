@@ -3956,3 +3956,138 @@ describe("sensitive-path and gitignore hardening", () => {
     }
   });
 });
+
+describe("per-range toolCallId read-dedup retention", () => {
+  it("drops only folded toolCallIds while keeping unrelated cached ranges across same and different files", async () => {
+    const workdir = makeTempDir("loupe-pi-tools-provenance-");
+    writeFileSync(
+      join(workdir, "alpha.ts"),
+      Array.from(
+        { length: 20 },
+        (_, i) => `export const a${i + 1} = ${i + 1};`,
+      ).join("\n"),
+    );
+    writeFileSync(
+      join(workdir, "beta.ts"),
+      Array.from(
+        { length: 10 },
+        (_, i) => `export const b${i + 1} = ${i + 1};`,
+      ).join("\n"),
+    );
+    const pendingFolded: string[] = [];
+    const tools = toolsFor(workdir, {
+      drainFoldedToolCallIds: () => pendingFolded.splice(0),
+    });
+    const readFile = getTool(tools, "read_file");
+
+    // Read two non-overlapping ranges of alpha.ts and one range of beta.ts.
+    await readFile.execute("c1", {
+      path: "alpha.ts",
+      startLine: 1,
+      endLine: 5,
+    });
+    await readFile.execute("c2", {
+      path: "alpha.ts",
+      startLine: 6,
+      endLine: 10,
+    });
+    await readFile.execute("c3", { path: "beta.ts", startLine: 1, endLine: 5 });
+
+    // Before any fold, contiguous span 1-10 on alpha.ts is covered by c1 + c2.
+    const mergedHit = textOf(
+      await readFile.execute("c-merged", {
+        path: "alpha.ts",
+        startLine: 1,
+        endLine: 10,
+      }),
+    );
+    expect(mergedHit).toContain("[unchanged; already read earlier");
+
+    // Fold ONLY c1: alpha.ts:1-5 must be served fresh, while alpha.ts:6-10 and
+    // beta.ts:1-5 remain cached!
+    pendingFolded.push("c1");
+
+    const alpha1 = textOf(
+      await readFile.execute("c4", {
+        path: "alpha.ts",
+        startLine: 1,
+        endLine: 5,
+      }),
+    );
+    expect(alpha1).toContain("1: export const a1 = 1;");
+    expect(alpha1).not.toContain("[unchanged; already read earlier");
+
+    const alpha2 = textOf(
+      await readFile.execute("c5", {
+        path: "alpha.ts",
+        startLine: 6,
+        endLine: 10,
+      }),
+    );
+    expect(alpha2).toContain("[unchanged; already read earlier");
+
+    const beta1 = textOf(
+      await readFile.execute("c6", {
+        path: "beta.ts",
+        startLine: 1,
+        endLine: 5,
+      }),
+    );
+    expect(beta1).toContain("[unchanged; already read earlier");
+
+    // Reusing a drained toolCallId ("c1") after drain must stay cached on next read.
+    const reused = textOf(
+      await readFile.execute("c1", {
+        path: "alpha.ts",
+        startLine: 11,
+        endLine: 15,
+      }),
+    );
+    expect(reused).toContain("11: export const a11 = 11;");
+    const reusedHit = textOf(
+      await readFile.execute("c7", {
+        path: "alpha.ts",
+        startLine: 11,
+        endLine: 15,
+      }),
+    );
+    expect(reusedHit).toContain("[unchanged; already read earlier");
+  });
+
+  it("drops only the folded read_files batch ranges and preserves file-hash invalidation", async () => {
+    const workdir = makeTempDir("loupe-pi-tools-batch-prov-");
+    writeFileSync(join(workdir, "f1.ts"), "export const f1 = 1;\n");
+    writeFileSync(join(workdir, "f2.ts"), "export const f2 = 2;\n");
+    writeFileSync(join(workdir, "f3.ts"), "export const f3 = 3;\n");
+
+    const pendingFolded: string[] = [];
+    const tools = toolsFor(workdir, {
+      drainFoldedToolCallIds: () => pendingFolded.splice(0),
+    });
+    const readFile = getTool(tools, "read_file");
+    const readFiles = getTool(tools, "read_files");
+
+    await readFiles.execute("batch-1", {
+      files: [{ path: "f1.ts" }, { path: "f2.ts" }],
+    });
+    await readFile.execute("single-3", { path: "f3.ts" });
+
+    // Fold batch-1 only: f1 and f2 are evicted, f3 stays cached.
+    pendingFolded.push("batch-1");
+    expect(
+      textOf(await readFile.execute("r1", { path: "f1.ts" })),
+    ).not.toContain("[unchanged; already read earlier");
+    expect(
+      textOf(await readFile.execute("r2", { path: "f2.ts" })),
+    ).not.toContain("[unchanged; already read earlier");
+    expect(textOf(await readFile.execute("r3", { path: "f3.ts" }))).toContain(
+      "[unchanged; already read earlier",
+    );
+
+    // Modifying f3 on disk still invalidates its cached range even without folding.
+    writeFileSync(join(workdir, "f3.ts"), "export const f3 = 300;\n");
+    const afterEdit = textOf(await readFile.execute("r4", { path: "f3.ts" }));
+    expect(afterEdit).toContain("export const f3 = 300;");
+    expect(afterEdit).not.toContain("[unchanged; already read earlier");
+  });
+});

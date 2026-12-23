@@ -37,6 +37,7 @@ export {
   DEFAULT_PI_MAX_TURN_THINKING_CHARS,
   DEFAULT_PI_MAX_TURN_THINKING_MS,
   PI_CREDENTIAL_KEYS,
+  applyOpenRouterThinkingBudgetPayload,
   applySharedPrefixCacheControl,
   clearPiPromptCacheKeyMemo,
   compactPiContext,
@@ -90,10 +91,11 @@ export type WhipProviderCompat = {
   readonly supportsLongCacheRetention?: boolean;
 };
 
-/** Optional per-model context window, output token, and compat overrides for custom or newly released models. */
+/** Optional per-model context window, output token, compaction, and compat overrides for custom or newly released models. */
 export type WhipModelOverride = {
   readonly contextWindow?: number;
   readonly maxTokens?: number;
+  readonly compactionMaxTokens?: number;
   readonly compat?: WhipProviderCompat;
 };
 
@@ -345,6 +347,11 @@ export type HarnessContext = {
   readonly model?: string;
   /** Optional fallback model specs tried in order when the primary model fails. */
   readonly fallbackModels?: readonly string[];
+  /**
+   * Optional model ids that harness-level or config-level failover must not
+   * select (for example, finding author models during independent verification).
+   */
+  readonly excludedFallbackModels?: readonly string[];
   /** Allow the agent to use tools and explore the checkout (vs diff-only). */
   readonly agentic?: boolean;
   /**
@@ -378,6 +385,8 @@ export type HarnessContext = {
   readonly whipConfig?: WhipConfig;
   /** Cap on the agentic tool loop; harness default (10) when unset. */
   readonly maxTurns?: number;
+  /** Optional discretionary context compaction trigger ceiling in tokens (harness default 64000). */
+  readonly compactionMaxTokens?: number;
   /**
    * Native reasoning effort. Unset leaves the harness's own default in place
    * (whip picks a model-aware default; claude/codex use their config).
@@ -469,6 +478,19 @@ export type Harness = {
    * and pre-warm groups never conflate direct and gateway routes.
    */
   resolveCacheTarget?(ctx: HarnessCacheTargetContext): string;
+  /**
+   * Optional pure pre-flight check for whether shared-prefix pre-warming is
+   * supported for this `(model, env, whipConfig, reasoning, cacheRetention)`
+   * configuration. Returning `false` lets callers release sessions immediately
+   * without waiting on a pre-warm barrier (for example when
+   * `promptCacheKeyMode: "disabled"` or cache warming is non-replayable).
+   */
+  supportsPrewarm?(
+    ctx: HarnessCacheTargetContext & {
+      readonly reasoning?: ReasoningEffort;
+      readonly cacheRetention?: PromptCacheRetention;
+    },
+  ): boolean;
 };
 
 /**

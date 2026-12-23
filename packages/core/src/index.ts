@@ -35,9 +35,10 @@ import {
   clearScopeClearedStandaloneSummary,
   dismissalKey,
   dismissStaleLoupeRequestChanges,
-  ensureGitCommit,
+  ensureGitCommitAsync,
   fetchConventions,
   fetchPullContext,
+  fetchReviewThreadsSnapshot,
   getLastReviewedCheckpoint,
   isBotLogin,
   isBoundedRecoverableDegraded,
@@ -49,7 +50,7 @@ import {
   normalizeFindingBody,
   parseSummaryRow,
   postReview,
-  resolveGitFileModes,
+  resolveGitFileModesAsync,
   resolvePullMergeBaseSha,
   resolveTruncatedCheckpointDecision,
   type ChangedFilesBetweenResult,
@@ -62,6 +63,7 @@ import {
   type PullHistory,
   type PullRef,
   type ReviewDiagnostics,
+  type ReviewThreadsSnapshot,
   type SkipReason,
 } from "./github";
 import { computeFindingFingerprint } from "./fingerprint";
@@ -1080,12 +1082,96 @@ function stripNullSections(raw: string): string | undefined {
   return clean.trim() ? clean : undefined;
 }
 
+async function cachedEnsureGitCommit(
+  cwd: string,
+  sha: string,
+  opts?: {
+    readonly token?: string;
+    readonly fallbackRef?: string;
+    readonly runCache?: ReviewRunCache;
+  },
+): Promise<boolean> {
+  const cache = opts?.runCache?.gitCommits;
+  if (!cache) {
+    return ensureGitCommitAsync(cwd, sha, {
+      ...(opts?.token ? { token: opts.token } : {}),
+      ...(opts?.fallbackRef ? { fallbackRef: opts.fallbackRef } : {}),
+    });
+  }
+  const key = `${cwd}\0${sha.toLowerCase()}`;
+  const existing = cache.get(key);
+  if (existing) return existing;
+  const promise = ensureGitCommitAsync(cwd, sha, {
+    ...(opts?.token ? { token: opts.token } : {}),
+    ...(opts?.fallbackRef ? { fallbackRef: opts.fallbackRef } : {}),
+  })
+    .then((ok) => {
+      if (!ok && cache.get(key) === promise) {
+        cache.delete(key);
+      }
+      return ok;
+    })
+    .catch((err) => {
+      if (cache.get(key) === promise) {
+        cache.delete(key);
+      }
+      throw err;
+    });
+  cache.set(key, promise);
+  return promise;
+}
+
+async function cachedResolveGitFileModes(
+  cwd: string,
+  rev: string,
+  paths: readonly string[],
+  token: string | undefined,
+  runCache?: ReviewRunCache,
+  canonicalAllPaths?: readonly string[],
+): Promise<Map<string, string>> {
+  if (paths.length === 0) return new Map();
+  const cache = runCache?.gitFileModes;
+  if (!cache) {
+    return resolveGitFileModesAsync(cwd, rev, paths, token);
+  }
+  const hasCanonical =
+    canonicalAllPaths !== undefined && canonicalAllPaths.length > 0;
+  const queryPaths = hasCanonical ? canonicalAllPaths : paths;
+  const key = hasCanonical
+    ? `${cwd}\0${rev.toLowerCase()}`
+    : `${cwd}\0${rev.toLowerCase()}\0${createHash("sha256")
+        .update([...queryPaths].sort().join("\0"))
+        .digest("hex")}`;
+  let pending = cache.get(key);
+  if (!pending) {
+    pending = resolveGitFileModesAsync(cwd, rev, queryPaths, token)
+      .then((modes) => {
+        if (modes.size === 0 && cache.get(key) === pending) {
+          cache.delete(key);
+        }
+        return modes;
+      })
+      .catch((err) => {
+        if (cache.get(key) === pending) {
+          cache.delete(key);
+        }
+        throw err;
+      });
+    cache.set(key, pending);
+  }
+  return pending;
+}
+
 async function computeIncrementalDeltaDiff(
   workdir: string,
   priorSha: string,
   headSha: string,
   focusPaths: readonly string[],
-  opts?: { readonly token?: string; readonly pullNumber?: number },
+  opts?: {
+    readonly token?: string;
+    readonly pullNumber?: number;
+    readonly runCache?: ReviewRunCache;
+  },
 ): Promise<string | undefined> {
   if (
     !isSafeGitRev(priorSha) ||
@@ -1094,15 +1180,20 @@ async function computeIncrementalDeltaDiff(
   ) {
     return undefined;
   }
-  if (
-    !ensureGitCommit(workdir, priorSha, { token: opts?.token }) ||
-    !ensureGitCommit(workdir, headSha, {
+  const [hasPrior, hasHead] = await Promise.all([
+    cachedEnsureGitCommit(workdir, priorSha, {
+      token: opts?.token,
+      runCache: opts?.runCache,
+    }),
+    cachedEnsureGitCommit(workdir, headSha, {
       token: opts?.token,
       ...(opts?.pullNumber
         ? { fallbackRef: `refs/pull/${opts.pullNumber}/head` }
         : {}),
-    })
-  ) {
+      runCache: opts?.runCache,
+    }),
+  ]);
+  if (!hasPrior || !hasHead) {
     return undefined;
   }
   const runForPaths = (paths: readonly string[]) =>
@@ -1199,6 +1290,16 @@ export type ReviewRunCache = {
    */
   readonly mergeBaseShas?: Map<string, Promise<string | undefined>>;
   /**
+   * Memoized local git commit availability (`cwd\0sha`) shared across
+   * concurrent reviewers so identical `cat-file`/`fetch` subprocesses run once.
+   */
+  readonly gitCommits?: Map<string, Promise<boolean>>;
+  /**
+   * Memoized `git ls-tree` file mode maps (`cwd\0rev`) shared across
+   * concurrent reviewers so identical tree scans run once per PR head.
+   */
+  readonly gitFileModes?: Map<string, Promise<Map<string, string>>>;
+  /**
    * Shared per-(harness, model) concurrency limiters for sharded reviews so
    * concurrent reviewers do not stampede a single model provider.
    */
@@ -1239,6 +1340,8 @@ export function createReviewRunCache(): ReviewRunCache {
     resolvedThreads: new Map(),
     openThreads: new Map(),
     mergeBaseShas: new Map(),
+    gitCommits: new Map(),
+    gitFileModes: new Map(),
     shardLimiters: new Map(),
     // Removes only idle shared files: a sibling still holding a lease (for
     // example after an early Promise.all rejection) keeps its `pr.diff`, and
@@ -1498,6 +1601,8 @@ export type CommonReviewRequest = {
   readonly verifyModel?: string;
   /** Optional reasoning override for the verification pass. */
   readonly verifyReasoning?: ReasoningEffort;
+  /** Optional turn cap for the verification pass (defaults to 6 when unset; explicit values are honored directly). */
+  readonly verifyMaxTurns?: number;
   /** Optional pre-fetched repo conventions shared across concurrent reviewers. */
   readonly prefetchedConventions?: {
     readonly text: string;
@@ -1523,6 +1628,10 @@ export type CommonReviewRequest = {
   readonly timezone?: string;
   /** Cap on the agentic tool loop passed to the harness (default 10). */
   readonly maxTurns?: number;
+  /** Optional discretionary context compaction trigger ceiling in tokens (harness default 64000). */
+  readonly compactionMaxTokens?: number;
+  /** Explicit invocation-level compactionMaxTokens override (wins over per-leg config). */
+  readonly compactionMaxTokensOverride?: number;
   /**
    * Max inline comments per review (default 10). When there are more findings,
    * they are ranked by severity (blocker > warning > nit), the top ones go
@@ -1887,6 +1996,7 @@ export function reviewResultFromProduced(
 
 /** Options for {@link publishReview} that let a caller adjust what gets posted. */
 export type PublishOptions = {
+  readonly signal?: AbortSignal;
   /** Override inline findings (e.g. after cross-reviewer dedupe). */
   readonly inline?: readonly Finding[];
   /** Override diagnostics (e.g. with crossReviewerDropped filled in). */
@@ -1907,6 +2017,8 @@ export type PublishOptions = {
   readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
+  /** Optional point-in-time `REVIEW_THREADS_QUERY` snapshot shared across dismissal filtering and prior-comment reconciliation inside one serialized publish step. */
+  readonly prefetchedReviewThreads?: ReviewThreadsSnapshot;
 };
 
 const DISMISSAL_LINE_WINDOW = 15;
@@ -2120,6 +2232,7 @@ async function resolveDismissedThreads(
   logger: Logger,
   commentScope?: string,
   prefetchedResolved?: readonly OpenLoupeFinding[],
+  prefetchedThreads?: ReviewThreadsSnapshot,
 ): Promise<readonly OpenLoupeFinding[] | undefined> {
   if (prefetchedResolved !== undefined) {
     return filterResolvedByCommentScope(prefetchedResolved, commentScope);
@@ -2129,6 +2242,7 @@ async function resolveDismissedThreads(
     return await listResolvedLoupeFindings(octokit, ref, undefined, {
       ...(normalizedScope ? { scope: normalizedScope } : {}),
       matchScopeExactly: true,
+      ...(prefetchedThreads ? { prefetchedThreads } : {}),
     });
   } catch (err) {
     logger.warn("Could not load resolved findings; skipping dismissal filter", {
@@ -2156,6 +2270,7 @@ async function publishReviewDetailed(
   logger: Logger,
   opts?: PublishOptions,
 ): Promise<PublishReviewDetailedResult> {
+  opts?.signal?.throwIfAborted();
   // Apply the comment cap here, on the deduped set, so what posts inline,
   // what renders as the summary's overflow section, and what the caller's
   // ReviewResult reports are consistent, and unique findings are only demoted
@@ -2169,6 +2284,19 @@ async function publishReviewDetailed(
     rawInline.length > 0 ||
     produced.dropped.length > 0 ||
     produced.uncertain.length > 0;
+  let sharedReviewThreads = opts?.prefetchedReviewThreads;
+  if (
+    !sharedReviewThreads &&
+    opts?.prefetchedResolved === undefined &&
+    needsLookup &&
+    (opts?.priorComments ?? "resolve") === "resolve" &&
+    produced.refreshPaths?.size !== 0 &&
+    typeof octokit.graphql === "function"
+  ) {
+    sharedReviewThreads = await fetchReviewThreadsSnapshot(octokit, ref).catch(
+      () => undefined,
+    );
+  }
   const rawResolved =
     opts?.prefetchedResolved !== undefined
       ? opts.prefetchedResolved
@@ -2178,6 +2306,8 @@ async function publishReviewDetailed(
             ref,
             logger,
             produced.commentScope,
+            undefined,
+            sharedReviewThreads,
           )) ?? produced.resolvedThreads)
         : produced.resolvedThreads;
   const resolved = rawResolved
@@ -2263,6 +2393,7 @@ async function publishReviewDetailed(
     logger,
     {
       reviewerName: produced.reviewerName,
+      signal: opts?.signal,
       ...(produced.commentScope ? { commentScope: produced.commentScope } : {}),
       headSha: produced.headSha,
       priorSha: produced.priorSha,
@@ -2305,6 +2436,9 @@ async function publishReviewDetailed(
         : {}),
       ...(produced.preserveScopedCheckpoint
         ? { preserveScopedCheckpoint: true }
+        : {}),
+      ...(sharedReviewThreads
+        ? { prefetchedReviewThreads: sharedReviewThreads }
         : {}),
       onPublishMeta: (meta) => {
         publishMeta = meta;
@@ -2624,6 +2758,7 @@ async function sweepStrandedThreadsIfFresh(
     return empty;
   }
   return cleanupStrandedThreads(req.octokit, req.ref, headPaths, logger, {
+    signal: req.signal,
     reviewerName: req.reviewerName,
     priorComments: req.priorComments,
     ...(opts.clearedReason ? { clearedReason: opts.clearedReason } : {}),
@@ -3677,6 +3812,7 @@ async function produceReviewCore(input: {
         collectChurnHotspots({
           workdir: req.workdir,
           files: sharedContextPaths,
+          minRisk: "elevated",
         }).catch(() => [] as readonly FileHotspot[]),
       );
     })();
@@ -3723,6 +3859,7 @@ async function produceReviewCore(input: {
             {
               token: gitToken,
               pullNumber,
+              runCache: req.runCache,
             },
           );
           const resolved = patch ?? compareFallback();
@@ -3782,29 +3919,107 @@ async function produceReviewCore(input: {
     const isTypeCheckCleanForSkip = (tc: TypeCheckResult): boolean =>
       !verifyCommandExpected ||
       (tc.status === "ran" && tc.exit === 0 && !tc.hasDiagnostics);
-    const currentMergeBaseSha =
+    const forceFull = "full" in req && Boolean(req.full);
+    const effectivePriorPatches = forceFull
+      ? undefined
+      : incremental === "delta"
+        ? (priorPatches ?? priorPartialPatches)
+        : priorPartialPatches;
+    const usedPartialPatches = Boolean(
+      effectivePriorPatches &&
+      effectivePriorPatches === priorPartialPatches &&
+      priorPartialPatches !== priorPatches,
+    );
+    const patchSkipHeadBaseSha = usedPartialPatches
+      ? (priorDegradedAttemptSha ?? priorSha)
+      : priorSha;
+    const needsPatchIdSkipEvaluation =
+      patchIdSkipMode !== "off" &&
+      (incremental === "delta" ||
+        (incremental === "full" &&
+          usedPartialPatches &&
+          Boolean(patchSkipHeadBaseSha))) &&
+      !pull.filesTruncated &&
+      Boolean(effectivePriorPatches);
+
+    const preLlmGitStartMs = Date.now();
+    let mergeBaseDurationMs: number | undefined;
+    let fileModesDurationMs: number | undefined;
+    const mergeBaseShaPromise: Promise<string | undefined> =
       patchIdSkipMode !== "off" &&
       !pull.filesTruncated &&
       input.resolveMergeBaseSha
-        ? await input.resolveMergeBaseSha()
+        ? input
+            .resolveMergeBaseSha()
+            .then((sha) => {
+              mergeBaseDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return sha;
+            })
+            .catch(() => {
+              mergeBaseDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return undefined;
+            })
+        : Promise.resolve(undefined);
+    const canonicalPullPaths =
+      req.runCache?.gitFileModes && !pull.filesTruncated
+        ? pull.files.map((f) => f.path)
         : undefined;
-    const headFileModes =
+    const headFileModesPromise: Promise<Map<string, string>> =
       patchIdSkipMode !== "off" && !pull.filesTruncated && hasCheckout
-        ? resolveGitFileModes(
+        ? cachedResolveGitFileModes(
             req.workdir,
             pull.headSha,
             scopedFiles.map((f) => f.path),
             input.gitToken,
+            req.runCache,
+            canonicalPullPaths,
           )
-        : new Map<string, string>();
-    const withFileMode = (file: DiffFile): DiffFile => {
-      const mode = file.mode ?? headFileModes.get(file.path);
-      return mode ? { ...file, mode } : file;
+            .then((modes) => {
+              fileModesDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return modes;
+            })
+            .catch(() => {
+              fileModesDurationMs = Math.max(0, Date.now() - preLlmGitStartMs);
+              return new Map<string, string>();
+            })
+        : Promise.resolve(new Map<string, string>());
+
+    let currentMergeBaseSha: string | undefined;
+    let headFileModes = new Map<string, string>();
+    let resolvedPreLlmGitMeta = false;
+    const ensurePreLlmGitMeta = async (): Promise<void> => {
+      if (resolvedPreLlmGitMeta) return;
+      const [mb, fm] = await Promise.all([
+        mergeBaseShaPromise,
+        headFileModesPromise,
+      ]);
+      currentMergeBaseSha = mb;
+      headFileModes = fm;
+      resolvedPreLlmGitMeta = true;
     };
-    const scopedFilesWithModes =
-      patchIdSkipMode !== "off" ? scopedFiles.map(withFileMode) : scopedFiles;
-    const candidateFilesWithModes =
-      patchIdSkipMode !== "off" ? files.map(withFileMode) : files;
+    const attachFileModes = (list: readonly DiffFile[]): readonly DiffFile[] =>
+      patchIdSkipMode !== "off"
+        ? list.map((file) => {
+            const mode = file.mode ?? headFileModes.get(file.path);
+            return mode ? { ...file, mode } : file;
+          })
+        : list;
+
+    if (needsPatchIdSkipEvaluation) {
+      await ensurePreLlmGitMeta();
+      logger.debug("Pre-LLM git metadata resolved", {
+        deferred: false,
+        mergeBaseDurationMs,
+        fileModesDurationMs,
+        totalMs: Math.max(0, Date.now() - preLlmGitStartMs),
+      });
+    } else if (patchIdSkipMode !== "off" && !pull.filesTruncated) {
+      logger.debug(
+        "Deferred pre-LLM git metadata until checkpoint persistence",
+        { deferred: true },
+      );
+    }
+
     let mergeBaseDelta: MergeBaseDeltaResult | undefined;
     let headDelta: MergeBaseDeltaResult | undefined;
     let patchIdSkippedCount = 0;
@@ -3820,29 +4035,9 @@ async function produceReviewCore(input: {
     let activeFocusPaths: readonly string[] | undefined = focusPaths;
     let activeHotspotsText = hotspotsText;
 
-    const forceFull = "full" in req && Boolean(req.full);
-    const effectivePriorPatches = forceFull
-      ? undefined
-      : incremental === "delta"
-        ? (priorPatches ?? priorPartialPatches)
-        : priorPartialPatches;
-    const usedPartialPatches = Boolean(
-      effectivePriorPatches &&
-      effectivePriorPatches === priorPartialPatches &&
-      priorPartialPatches !== priorPatches,
-    );
-    const patchSkipHeadBaseSha = usedPartialPatches
-      ? (priorDegradedAttemptSha ?? priorSha)
-      : priorSha;
-    if (
-      patchIdSkipMode !== "off" &&
-      (incremental === "delta" ||
-        (incremental === "full" &&
-          usedPartialPatches &&
-          Boolean(patchSkipHeadBaseSha))) &&
-      !pull.filesTruncated &&
-      effectivePriorPatches
-    ) {
+    if (needsPatchIdSkipEvaluation && effectivePriorPatches) {
+      const scopedFilesWithModes = attachFileModes(scopedFiles);
+      const candidateFilesWithModes = attachFileModes(files);
       const oldBaseSha = effectivePriorPatches.baseSha?.toLowerCase();
       const currentBaseSha = currentMergeBaseSha?.toLowerCase();
       const hasAnyScopedPatchMatch = scopedFilesWithModes.some(
@@ -4178,26 +4373,6 @@ async function produceReviewCore(input: {
         typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
       });
     const headlessUserPromptParts = buildHeadlessUserPromptParts(req.reasoning);
-    const agenticUserPromptParts = diffPath
-      ? buildUserPromptParts({
-          ...commonPrompt,
-          files: scopedFiles,
-          diffPath,
-          inlineDiffMaxChars: req.inlineDiffMaxChars,
-          shell: hasShell,
-          cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
-          callSites,
-          callSitesSupplement: deltaCallSitesSupplement || undefined,
-          formalSpecs,
-          everystateReport,
-          typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
-          focusPaths: activeFocusPaths,
-          priorSha,
-          headSha: pull.headSha,
-          deltaDiff: activeDeltaDiff,
-        })
-      : headlessUserPromptParts;
-    const agenticUserPrompt = agenticUserPromptParts.prompt;
 
     const enclosingSymbol = hasCheckout
       ? createEnclosingSymbolResolver(
@@ -4242,6 +4417,36 @@ async function produceReviewCore(input: {
         measuredSource: shardDecision.measuredSource,
       });
     }
+    const shareIncrementalFocusInPrefix = Boolean(
+      isSharedPrefix &&
+      activeFocusPaths?.length &&
+      !isSharded &&
+      req.ensembleModels &&
+      req.ensembleModels.length >= 2,
+    );
+    const agenticUserPromptParts = diffPath
+      ? buildUserPromptParts({
+          ...commonPrompt,
+          files: scopedFiles,
+          diffPath,
+          inlineDiffMaxChars: req.inlineDiffMaxChars,
+          shell: hasShell,
+          cwdSubdir: subdir && harnessCwd === scoped ? subdir : undefined,
+          callSites,
+          callSitesSupplement: deltaCallSitesSupplement || undefined,
+          formalSpecs,
+          everystateReport,
+          typeCheckReport: (earlyTypeCheck ?? primaryTypeCheck).report,
+          focusPaths: activeFocusPaths,
+          priorSha,
+          headSha: pull.headSha,
+          deltaDiff: activeDeltaDiff,
+          ...(shareIncrementalFocusInPrefix
+            ? { shareIncrementalFocusInPrefix: true }
+            : {}),
+        })
+      : headlessUserPromptParts;
+    const agenticUserPrompt = agenticUserPromptParts.prompt;
     const unshardedDiffInlined =
       Boolean(diffPath) &&
       willInlineAgenticDiff({
@@ -4480,6 +4685,7 @@ async function produceReviewCore(input: {
       readonly harnessEnv: Record<string, string>;
       readonly reasoning: ReasoningEffort | undefined;
       readonly maxTurns: number | undefined;
+      readonly compactionMaxTokens: number | undefined;
       readonly cacheRetention: PromptCacheRetention | undefined;
     };
 
@@ -4533,6 +4739,9 @@ async function produceReviewCore(input: {
               priorSha,
               headSha: pull.headSha,
               deltaDiff: activeDeltaDiff,
+              ...(shareIncrementalFocusInPrefix
+                ? { shareIncrementalFocusInPrefix: true }
+                : {}),
             })
         : legHeadlessParts;
       return {
@@ -4613,6 +4822,7 @@ async function produceReviewCore(input: {
       review: ReviewOutput;
       dropped: Note[];
       resolvedModel: string | undefined;
+      resolvedModels: readonly string[];
       ranFallback: boolean;
       wrapUpHit: boolean;
       diffInlined: boolean;
@@ -4705,6 +4915,9 @@ async function produceReviewCore(input: {
                 env: leg.harnessEnv,
                 whipConfig: req.whipConfig,
                 maxTurns: callOpts.maxTurns,
+                ...(leg.compactionMaxTokens !== undefined
+                  ? { compactionMaxTokens: leg.compactionMaxTokens }
+                  : {}),
                 reasoning: callOpts.reasoning,
                 cacheKey: callOpts.cacheKey,
                 cacheRetention: resolveEffectiveCacheRetention(
@@ -4743,6 +4956,7 @@ async function produceReviewCore(input: {
       let primaryWrapUpHit = false;
       let resolvedPrimaryModel: string | undefined;
       let resolvedFallbackModel: string | undefined;
+      let fallbackResolvedModels: readonly string[] | undefined;
       let fallbackCoveredPaths: ReadonlySet<string> | undefined;
       let fallbackPatchCoveredPaths: ReadonlySet<string> | undefined;
       let failedFallbackBatchCount = 0;
@@ -4948,6 +5162,7 @@ async function produceReviewCore(input: {
             batch: readonly DiffFile[],
             idx: number,
           ) => {
+            let batchResolvedModel: string | undefined;
             const batchParts = runOpts?.getHeadlessUserPromptParts
               ? runOpts.getHeadlessUserPromptParts(fallbackReasoning, batch)
               : buildHeadlessUserPromptParts(fallbackReasoning, batch);
@@ -4969,10 +5184,14 @@ async function produceReviewCore(input: {
                 : `fallback${phaseSuffix}/b${idx + 1}`,
               onResolvedModel: (resolved) => {
                 const clean = resolved.trim();
-                if (clean) resolvedFallbackModel = clean;
+                if (clean) batchResolvedModel = clean;
               },
             });
-            return { batch, parsed: parseReviewOutput(batchRaw) };
+            return {
+              batch,
+              parsed: parseReviewOutput(batchRaw),
+              resolvedModel: batchResolvedModel,
+            };
           };
 
           // Sharded runs already hold a shard limiter slot; run batches
@@ -4981,7 +5200,8 @@ async function produceReviewCore(input: {
           // returning or throwing so no sibling call outlives the fallback.
           type BatchOutcome = PromiseSettledResult<{
             readonly batch: readonly DiffFile[];
-            readonly parsed: ReturnType<typeof parseReviewOutput>;
+            readonly parsed: ParsedReview;
+            readonly resolvedModel: string | undefined;
           }>;
           let batchOutcomes: BatchOutcome[];
           if (runOpts?.getHeadlessUserPromptParts) {
@@ -5007,7 +5227,8 @@ async function produceReviewCore(input: {
 
           const survivingBatches: {
             readonly batch: readonly DiffFile[];
-            readonly parsed: ReturnType<typeof parseReviewOutput>;
+            readonly parsed: ParsedReview;
+            readonly resolvedModel: string | undefined;
           }[] = [];
           const failedBatchErrors: unknown[] = [];
           for (let idx = 0; idx < batchOutcomes.length; idx += 1) {
@@ -5038,7 +5259,76 @@ async function produceReviewCore(input: {
                 );
           }
 
-          const batchParsed = survivingBatches.map((b) => b.parsed);
+          // Attribute every batch's findings, salvaged notes, and concerns to
+          // that batch's own resolved model and scope findings to the batch's
+          // assigned files so one batch cannot leak out-of-batch findings under
+          // a different failover model and manufacture extra votes within one leg.
+          const fallbackKnownPaths = new Set<string>(
+            pull.files.map((f) => f.path),
+          );
+          for (const f of scopedFiles) fallbackKnownPaths.add(f.path);
+          for (const p of passFocus) fallbackKnownPaths.add(p);
+          const fallbackSanitizedToReal = new Map<string, string | null>();
+          for (const p of fallbackKnownPaths) {
+            const sanitized = sanitizePromptPath(p);
+            if (sanitized !== p) {
+              fallbackSanitizedToReal.set(
+                sanitized,
+                fallbackSanitizedToReal.has(sanitized) ? null : p,
+              );
+            }
+          }
+          const resolveFallbackPath = (rawPath: string): string => {
+            if (fallbackKnownPaths.has(rawPath)) return rawPath;
+            return fallbackSanitizedToReal.get(rawPath) ?? rawPath;
+          };
+          const batchResolvedModels: string[] = [];
+          const batchParsed = survivingBatches.map((b) => {
+            const batchModel = b.resolvedModel ?? model;
+            if (batchModel && !batchResolvedModels.includes(batchModel)) {
+              batchResolvedModels.push(batchModel);
+            }
+            const batchPaths = new Set(b.batch.map((f) => f.path));
+            const scopedBatchFindings = b.parsed.review.findings.filter((f) =>
+              batchPaths.has(resolveFallbackPath(f.path)),
+            );
+            const scopedBatchSalvaged = b.parsed.salvagedFindings.filter((n) =>
+              batchPaths.has(resolveFallbackPath(n.path)),
+            );
+            counts.outOfScope +=
+              b.parsed.review.findings.length -
+              scopedBatchFindings.length +
+              (b.parsed.salvagedFindings.length - scopedBatchSalvaged.length);
+            return {
+              ...b.parsed,
+              review: {
+                ...b.parsed.review,
+                findings: batchModel
+                  ? scopedBatchFindings.map((f) => ({
+                      ...f,
+                      model: batchModel,
+                    }))
+                  : scopedBatchFindings,
+                concerns: batchModel
+                  ? b.parsed.review.concerns.map((c) => ({
+                      ...c,
+                      model: batchModel,
+                    }))
+                  : b.parsed.review.concerns,
+              },
+              salvagedFindings: batchModel
+                ? scopedBatchSalvaged.map((n) => ({
+                    ...n,
+                    model: batchModel,
+                  }))
+                : scopedBatchSalvaged,
+            };
+          });
+          fallbackResolvedModels = batchResolvedModels;
+          resolvedFallbackModel = pickPrimaryResolvedModel(
+            model,
+            batchResolvedModels,
+          );
           const mergedHighlights = mergeHighlights(
             batchParsed.map((b) => b.review.highlights),
           );
@@ -5187,15 +5477,15 @@ async function produceReviewCore(input: {
         keep.has(f.severity),
       );
       counts.profileDropped += sanitizedInline.length - filteredInline.length;
-      const stampedInline = actualModel
-        ? filteredInline.map((f) => ({ ...f, model: actualModel }))
-        : filteredInline;
+      const stampedInline = filteredInline.map((f) =>
+        f.model ? f : actualModel ? { ...f, model: actualModel } : f,
+      );
       const rawDropped: Note[] = [...validated.dropped, ...salvaged];
       const filteredDropped = rawDropped.filter((n) => keep.has(n.severity));
       counts.profileDropped += rawDropped.length - filteredDropped.length;
-      const stampedDropped = actualModel
-        ? filteredDropped.map((n) => ({ ...n, model: actualModel }))
-        : filteredDropped;
+      const stampedDropped = filteredDropped.map((n) =>
+        n.model ? n : actualModel ? { ...n, model: actualModel } : n,
+      );
       const filteredConcerns = parsed.review.concerns.filter((c) =>
         keep.has(c.severity),
       );
@@ -5203,18 +5493,24 @@ async function produceReviewCore(input: {
         parsed.review.concerns.length - filteredConcerns.length;
       const stampedReview: ReviewOutput = {
         ...parsed.review,
-        concerns: actualModel
-          ? filteredConcerns.map((c) => ({
-              ...c,
-              model: actualModel,
-            }))
-          : filteredConcerns,
+        concerns: filteredConcerns.map((c) =>
+          c.model ? c : actualModel ? { ...c, model: actualModel } : c,
+        ),
       };
+      const resolvedModels =
+        ranFallback &&
+        fallbackResolvedModels &&
+        fallbackResolvedModels.length > 0
+          ? fallbackResolvedModels
+          : actualModel
+            ? [actualModel]
+            : [];
       return {
         inline: stampedInline,
         review: stampedReview,
         dropped: stampedDropped,
         resolvedModel: actualModel,
+        resolvedModels,
         ranFallback,
         wrapUpHit: ranAgentic && primaryWrapUpHit,
         diffInlined: Boolean(runOpts?.diffInlined),
@@ -5232,6 +5528,7 @@ async function produceReviewCore(input: {
       review: ReviewOutput;
       dropped: Note[];
       resolvedModel: string | undefined;
+      resolvedModels: readonly string[];
       ranFallback: boolean;
       truncated: boolean;
       failedShardCount: number;
@@ -5248,11 +5545,19 @@ async function produceReviewCore(input: {
           ? (res.fallbackPatchCoveredPaths ??
             diffFilesIncludedInBudget(activeFiles, HEADLESS_DIFF_MAX_CHARS))
           : new Set(activeFocus);
+        const singleModel = res.resolvedModel ?? leg.model;
+        const singleModels =
+          res.resolvedModels.length > 0
+            ? res.resolvedModels
+            : singleModel
+              ? [singleModel]
+              : [];
         return {
           inline: res.inline,
           review: res.review,
           dropped: res.dropped,
           resolvedModel: res.resolvedModel,
+          resolvedModels: singleModels,
           ranFallback: res.ranFallback,
           truncated,
           failedShardCount: res.failedFallbackBatchCount ?? 0,
@@ -5385,9 +5690,23 @@ async function produceReviewCore(input: {
           concernCount: s.res.review.concerns.length,
         })),
       );
-      const resolvedModel =
-        surviving.find((s) => s.res.resolvedModel)?.res.resolvedModel ??
-        leg.model;
+      const resolvedModels: string[] = [];
+      for (const s of surviving) {
+        const shardModels =
+          s.res.resolvedModels.length > 0
+            ? s.res.resolvedModels
+            : s.res.resolvedModel
+              ? [s.res.resolvedModel]
+              : leg.model
+                ? [leg.model]
+                : [];
+        for (const shardModel of shardModels) {
+          if (shardModel && !resolvedModels.includes(shardModel)) {
+            resolvedModels.push(shardModel);
+          }
+        }
+      }
+      const resolvedModel = pickPrimaryResolvedModel(leg.model, resolvedModels);
       return {
         inline: dedupedInline,
         review: {
@@ -5400,6 +5719,7 @@ async function produceReviewCore(input: {
         },
         dropped: mergedDropped,
         resolvedModel,
+        resolvedModels,
         ranFallback: surviving.some((s) => s.res.ranFallback),
         truncated: surviving.some((s) => s.res.wrapUpHit && !s.res.diffInlined),
         failedShardCount:
@@ -5425,6 +5745,8 @@ async function produceReviewCore(input: {
                   harnessEnv: req.harnessEnv,
                   reasoning: req.reasoning,
                   maxTurns: req.maxTurns,
+                  compactionMaxTokens:
+                    req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
                   cacheRetention: req.cacheRetention,
                 }
               : {
@@ -5433,6 +5755,10 @@ async function produceReviewCore(input: {
                   harnessEnv: entry.harnessEnv ?? req.harnessEnv,
                   reasoning: entry.reasoning ?? req.reasoning,
                   maxTurns: entry.maxTurns ?? req.maxTurns,
+                  compactionMaxTokens:
+                    req.compactionMaxTokensOverride ??
+                    entry.compactionMaxTokens ??
+                    req.compactionMaxTokens,
                   cacheRetention: entry.cacheRetention ?? req.cacheRetention,
                 },
           )
@@ -5447,6 +5773,13 @@ async function produceReviewCore(input: {
     let preVerifyDismissed = 0;
     let singleResolvedModel: string | undefined;
     let ensemblePanelVoterIds: readonly string[] | undefined;
+    let ensemblePanelMembers:
+      | readonly {
+          readonly model: string;
+          readonly harness: string;
+          readonly reasoning: ReasoningEffort | undefined;
+        }[]
+      | undefined;
     const actualVerifyModels: string[] = [];
     const actualVerifyHarnesses: string[] = [];
     const recordVerifyAttribution = (
@@ -5478,6 +5811,7 @@ async function produceReviewCore(input: {
     type SurvivingLeg = ResolvedLeg & {
       readonly model: string;
       readonly effectiveModel: string;
+      readonly resolvedModels: readonly string[];
     };
     let survivingLegs: SurvivingLeg[] = [];
     let ensembleSummaryCandidates: EnsembleSummaryCandidate[] = [];
@@ -5492,6 +5826,8 @@ async function produceReviewCore(input: {
       harnessEnv: req.harnessEnv,
       reasoning: req.reasoning,
       maxTurns: req.maxTurns,
+      compactionMaxTokens:
+        req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
       cacheRetention: req.cacheRetention,
     };
 
@@ -5510,6 +5846,17 @@ async function produceReviewCore(input: {
             leg.cacheRetention,
           );
           if (legRetention === "none") continue;
+          if (
+            leg.harness.supportsPrewarm?.({
+              model: leg.model,
+              env: leg.harnessEnv,
+              whipConfig: req.whipConfig,
+              reasoning: leg.reasoning,
+              cacheRetention: legRetention,
+            }) === false
+          ) {
+            continue;
+          }
           const legPrompts = promptsForLeg(leg);
           const legSystemPrompt = agentic
             ? legPrompts.system
@@ -5628,6 +5975,10 @@ async function produceReviewCore(input: {
           const surviving: SurvivingLeg = {
             ...leg,
             effectiveModel: result.value.resolvedModel ?? leg.model,
+            resolvedModels:
+              result.value.resolvedModels.length > 0
+                ? result.value.resolvedModels
+                : [result.value.resolvedModel ?? leg.model],
           };
           survivingLegByConfig.set(leg, surviving);
           for (const p of result.value.coveredPaths) coveredByAnyLeg.add(p);
@@ -5661,12 +6012,46 @@ async function produceReviewCore(input: {
       });
       // Keep the majority threshold and voter disambiguation relative to the
       // full configured panel so both failed and fallback legs keep their
-      // @harness/@reasoning qualifiers on repeated-model panels.
-      const resolvedPanelMembers = ensembleLegs.map((l) => ({
-        model: survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
-        harness: l.harness.name,
-        reasoning: l.reasoning,
-      }));
+      // @harness/@reasoning qualifiers on repeated-model panels. Never let a
+      // leg's failover onto another leg's model slot collapse panelModels and
+      // shrink the quorum denominator; per-finding model stamps still
+      // deduplicate votes from the same originating model inside mergeEnsemble.
+      const panelSlotKey = (
+        modelName: string,
+        harnessName: string,
+        reasoning: ReasoningEffort | undefined,
+      ): string =>
+        `${normalizeModelId(modelName)}\0${harnessName}\0${reasoning ?? ""}`;
+      const configuredSlots = ensembleLegs.map((l) =>
+        panelSlotKey(l.model, l.harness.name, l.reasoning),
+      );
+      const effectiveSlots = ensembleLegs.map((l) =>
+        panelSlotKey(
+          survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
+          l.harness.name,
+          l.reasoning,
+        ),
+      );
+      const resolvedPanelMembers = ensembleLegs.map((l, idx) => {
+        const effectiveModel =
+          survivingLegByConfig.get(l)?.effectiveModel ?? l.model;
+        const configuredSlot = configuredSlots[idx];
+        const effectiveSlot = effectiveSlots[idx];
+        const collidesWithPeer =
+          effectiveSlot !== configuredSlot &&
+          ensembleLegs.some(
+            (_, j) =>
+              j !== idx &&
+              (configuredSlots[j] === effectiveSlot ||
+                effectiveSlots[j] === effectiveSlot),
+          );
+        return {
+          model: collidesWithPeer ? l.model : effectiveModel,
+          harness: l.harness.name,
+          reasoning: l.reasoning,
+        };
+      });
+      ensemblePanelMembers = resolvedPanelMembers;
       ensemblePanelVoterIds = resolveEnsembleVoterIds(resolvedPanelMembers);
       for (const idx of failedLegIndices) {
         const leg = ensembleLegs[idx];
@@ -5729,7 +6114,8 @@ async function produceReviewCore(input: {
           : "agentic";
       const merged = mergeEnsemble(
         runs.map((r) => ({
-          model: r.leg.effectiveModel,
+          model:
+            resolvedPanelMembers[r.legIndex]?.model ?? r.leg.effectiveModel,
           harness: r.leg.harness.name,
           reasoning: r.leg.reasoning,
           findings: r.inline,
@@ -5830,6 +6216,8 @@ async function produceReviewCore(input: {
         harnessEnv: req.harnessEnv,
         reasoning: req.reasoning,
         maxTurns: req.maxTurns,
+        compactionMaxTokens:
+          req.compactionMaxTokensOverride ?? req.compactionMaxTokens,
         cacheRetention: req.cacheRetention,
       };
       const anchorHasShell = anchorLeg.harness.capabilities?.shell !== false;
@@ -6104,21 +6492,50 @@ async function produceReviewCore(input: {
 
     const legVoterIdMap = new Map<SurvivingLeg, string>();
     if (ensembleLegs && survivingLegs.length > 0) {
-      const panelVoterIds =
-        ensemblePanelVoterIds ??
-        resolveEnsembleVoterIds(
-          ensembleLegs.map((l) => ({
-            model: survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
-            harness: l.harness.name,
-            reasoning: l.reasoning,
-          })),
-        );
+      // Map each surviving leg using its actual runtime effectiveModel while
+      // preserving the full panel's qualifier disambiguation (@harness/@reasoning),
+      // including any per-finding shard-fallback models that mergeEnsemble used
+      // when building `findingVariants`, so (a) a leg that failed over onto an
+      // author's model is never selected as a distinct voter, and (b) a
+      // surviving author leg keeps its @reasoning/@harness qualifier whenever
+      // a peer leg produced a shard-fallback finding with the same model.
+      const runtimeMembers = ensembleLegs.map((l) => ({
+        model: survivingLegByConfig.get(l)?.effectiveModel ?? l.model,
+        harness: l.harness.name,
+        reasoning: l.reasoning,
+      }));
+      const findingFallbackMembers: {
+        readonly model: string;
+        readonly harness: string;
+        readonly reasoning: ReasoningEffort | undefined;
+      }[] = [];
+      for (const leg of survivingLegs) {
+        const legCanon = normalizeModelId(leg.effectiveModel);
+        for (const resolvedModel of leg.resolvedModels) {
+          const resolvedCanon = normalizeModelId(resolvedModel);
+          if (!resolvedCanon || resolvedCanon === legCanon) continue;
+          findingFallbackMembers.push({
+            model: resolvedModel,
+            harness: leg.harness.name,
+            reasoning: leg.reasoning,
+          });
+        }
+      }
+      const basePanelMembers = ensemblePanelMembers ?? runtimeMembers;
+      const runtimeVoterIds = resolveEnsembleVoterIds([
+        ...basePanelMembers,
+        ...runtimeMembers,
+        ...findingFallbackMembers,
+      ]).slice(
+        basePanelMembers.length,
+        basePanelMembers.length + runtimeMembers.length,
+      );
       ensembleLegs.forEach((leg, i) => {
         const surviving = survivingLegByConfig.get(leg);
         if (!surviving) return;
         legVoterIdMap.set(
           surviving,
-          panelVoterIds[i] ?? normalizeModelId(surviving.effectiveModel),
+          runtimeVoterIds[i] ?? normalizeModelId(surviving.effectiveModel),
         );
       });
     }
@@ -6153,6 +6570,23 @@ async function produceReviewCore(input: {
       return false;
     };
 
+    const warnedSelfVerifyModels = new Set<string>();
+    const warnNoIndependentVerifier = (
+      verifierModel: string | undefined,
+      authorModels: ReadonlySet<string>,
+    ): void => {
+      const key = `${verifierModel ?? "default"}:${[...authorModels].sort().join(",")}`;
+      if (warnedSelfVerifyModels.has(key)) return;
+      warnedSelfVerifyModels.add(key);
+      logger.warn(
+        "No independent verifier model available; falling back to author model",
+        {
+          verifierModel,
+          authorModels: [...authorModels],
+        },
+      );
+    };
+
     const pickNonAuthorVerifier = (
       authorVotersInput: readonly string[],
       allowAnchorFallback: boolean,
@@ -6162,45 +6596,154 @@ async function produceReviewCore(input: {
       },
     ): EnsembleVerifierTarget | undefined => {
       const excluded = pickOpts?.excludeTarget;
-      if (hasExplicitVerifier && !pickOpts?.bypassExplicitVerifier) {
-        return isExcludedTarget(defaultVerifier, excluded)
-          ? undefined
-          : defaultVerifier;
-      }
-      if (!ensembleLegs || survivingLegs.length === 0) {
-        if (!allowAnchorFallback) return undefined;
-        return isExcludedTarget(defaultVerifier, excluded)
-          ? undefined
-          : defaultVerifier;
-      }
-      const candidateLegs = excluded
-        ? survivingLegs.filter(
-            (leg) => !isExcludedTarget(toLegVerifierTarget(leg), excluded),
-          )
-        : survivingLegs;
       const authorVoters = new Set(authorVotersInput);
       const authorModels = new Set(
-        [...authorVoters].map((m) =>
-          normalizeModelId(splitModelVoterSuffix(m).base),
-        ),
+        [...authorVoters]
+          .map((m) => normalizeModelId(splitModelVoterSuffix(m).base))
+          .filter((m) => m.length > 0),
       );
       const authorFamilies = new Set([...authorModels].map(modelFamily));
-      const diffFamilyLeg = candidateLegs.find(
-        (leg) => !authorFamilies.has(modelFamily(leg.effectiveModel)),
-      );
-      const diffModelLeg =
-        diffFamilyLeg ??
-        candidateLegs.find(
-          (leg) => !authorModels.has(normalizeModelId(leg.effectiveModel)),
+      const defaultVerifierModelNorm = defaultVerifier.model
+        ? normalizeModelId(defaultVerifier.model)
+        : undefined;
+      const defaultMatchesAuthor =
+        defaultVerifierModelNorm !== undefined &&
+        authorModels.has(defaultVerifierModelNorm);
+
+      const pickIndependentFallbackTarget = ():
+        | EnsembleVerifierTarget
+        | undefined => {
+        const fallbackPool = req.whipConfig?.fallbackModels ?? [];
+        if (fallbackPool.length === 0) return undefined;
+        const candidates: EnsembleVerifierTarget[] = [];
+        for (const spec of fallbackPool) {
+          const trimmed = spec.trim();
+          const norm = normalizeModelId(trimmed);
+          if (!norm || authorModels.has(norm)) continue;
+          const target: EnsembleVerifierTarget = {
+            key: `fallback:${defaultVerifier.harness.name}:${norm}`,
+            harness: defaultVerifier.harness,
+            harnessEnv: defaultVerifier.harnessEnv,
+            model: trimmed,
+            reasoning: defaultVerifier.reasoning,
+            maxTurns: defaultVerifier.maxTurns,
+            cacheRetention: defaultVerifier.cacheRetention,
+          };
+          if (!isExcludedTarget(target, excluded)) {
+            candidates.push(target);
+          }
+        }
+        return (
+          candidates.find(
+            (t) =>
+              t.model !== undefined &&
+              !authorFamilies.has(modelFamily(t.model)),
+          ) ?? candidates[0]
         );
-      const diffVoterLeg =
-        diffModelLeg ??
-        candidateLegs.find((leg) => {
+      };
+
+      const candidateLegs =
+        ensembleLegs && survivingLegs.length > 0
+          ? excluded
+            ? survivingLegs.filter(
+                (leg) => !isExcludedTarget(toLegVerifierTarget(leg), excluded),
+              )
+            : survivingLegs
+          : [];
+
+      const pickDistinctModelSurvivingLeg = ():
+        | EnsembleVerifierTarget
+        | undefined => {
+        if (candidateLegs.length === 0) return undefined;
+        const diffFamilyLeg = candidateLegs.find(
+          (leg) => !authorFamilies.has(modelFamily(leg.effectiveModel)),
+        );
+        const diffModelLeg =
+          diffFamilyLeg ??
+          candidateLegs.find(
+            (leg) => !authorModels.has(normalizeModelId(leg.effectiveModel)),
+          );
+        return diffModelLeg ? toLegVerifierTarget(diffModelLeg) : undefined;
+      };
+
+      const legMatchesAuthorVoter = (
+        leg: SurvivingLeg,
+        authorVoter: string,
+      ): boolean => {
+        const { base, suffix } = splitModelVoterSuffix(authorVoter);
+        if (normalizeModelId(leg.effectiveModel) !== normalizeModelId(base)) {
+          return false;
+        }
+        if (!suffix) return true;
+        const qual = suffix.slice(1).toLowerCase();
+        const legHarness = leg.harness.name.trim().toLowerCase() || "default";
+        const legReasoning = leg.reasoning?.trim().toLowerCase() || "default";
+        return (
+          qual === `${legHarness}:${legReasoning}` ||
+          qual === legHarness ||
+          qual === legReasoning
+        );
+      };
+
+      const pickDistinctVoterSurvivingLeg = ():
+        | EnsembleVerifierTarget
+        | undefined => {
+        if (candidateLegs.length === 0) return undefined;
+        const diffVoterLeg = candidateLegs.find((leg) => {
           const voterId = legVoterIdMap.get(leg);
-          return voterId !== undefined && !authorVoters.has(voterId);
+          if (voterId === undefined || authorVoters.has(voterId)) {
+            return false;
+          }
+          for (const authorVoter of authorVoters) {
+            if (legMatchesAuthorVoter(leg, authorVoter)) return false;
+          }
+          return true;
         });
-      if (diffVoterLeg) {
-        return toLegVerifierTarget(diffVoterLeg);
+        return diffVoterLeg ? toLegVerifierTarget(diffVoterLeg) : undefined;
+      };
+
+      // Enforce author exclusion even when an explicit verifyModel is configured:
+      // if the configured verifier matches a finding's originating model (including
+      // after producer failover), prefer a distinct-model peer leg or independent
+      // fallback model before considering a same-model different-reasoning peer,
+      // and only fall back to the author model when no other model exists.
+      if (hasExplicitVerifier && !pickOpts?.bypassExplicitVerifier) {
+        if (!defaultMatchesAuthor) {
+          return isExcludedTarget(defaultVerifier, excluded)
+            ? undefined
+            : defaultVerifier;
+        }
+        const independentPeer =
+          pickDistinctModelSurvivingLeg() ??
+          pickIndependentFallbackTarget() ??
+          pickDistinctVoterSurvivingLeg();
+        if (independentPeer) {
+          return independentPeer;
+        }
+        if (isExcludedTarget(defaultVerifier, excluded)) {
+          return undefined;
+        }
+        warnNoIndependentVerifier(defaultVerifier.model, authorModels);
+        return defaultVerifier;
+      }
+
+      if (!ensembleLegs || survivingLegs.length === 0) {
+        if (!allowAnchorFallback) return undefined;
+        if (defaultMatchesAuthor) {
+          const independentFallback = pickIndependentFallbackTarget();
+          if (independentFallback) return independentFallback;
+        }
+        return isExcludedTarget(defaultVerifier, excluded)
+          ? undefined
+          : defaultVerifier;
+      }
+
+      const independentPeer =
+        pickDistinctModelSurvivingLeg() ??
+        pickIndependentFallbackTarget() ??
+        pickDistinctVoterSurvivingLeg();
+      if (independentPeer) {
+        return independentPeer;
       }
       if (!allowAnchorFallback) {
         return undefined;
@@ -6229,6 +6772,9 @@ async function produceReviewCore(input: {
         !pickOpts?.bypassExplicitVerifier &&
         !isExcludedTarget(defaultVerifier, excluded)
       ) {
+        if (defaultMatchesAuthor) {
+          warnNoIndependentVerifier(defaultVerifier.model, authorModels);
+        }
         return defaultVerifier;
       }
       const fallbackLeg = candidateLegs[0];
@@ -6246,10 +6792,29 @@ async function produceReviewCore(input: {
     };
 
     const findingAuthorVoters = (f: Finding): readonly string[] => {
-      if (f.consensus?.agreedModels && f.consensus.agreedModels.length > 0) {
-        return f.consensus.agreedModels;
+      const voters: string[] = [];
+      const seen = new Set<string>();
+      if (f.consensus?.agreedModels) {
+        for (const m of f.consensus.agreedModels) {
+          if (m && !seen.has(m)) {
+            seen.add(m);
+            voters.push(m);
+          }
+        }
       }
-      return f.model ? [normalizeModelId(f.model)] : [];
+      if (f.model) {
+        const norm = normalizeModelId(f.model);
+        if (norm && !seen.has(norm)) {
+          const coveredByQualified = voters.some(
+            (v) => normalizeModelId(splitModelVoterSuffix(v).base) === norm,
+          );
+          if (!coveredByQualified) {
+            seen.add(norm);
+            voters.push(norm);
+          }
+        }
+      }
+      return voters;
     };
 
     // Verification pass: a second opinion that drops false positives and
@@ -6415,6 +6980,43 @@ async function produceReviewCore(input: {
                         ? `majority/${target.harness.name}`
                         : undefined;
 
+                const collectExcludedFallbackModels = (
+                  items: readonly Finding[],
+                  concerns: readonly Concern[],
+                  verifierModel: string | undefined,
+                ): ReadonlySet<string> | undefined => {
+                  const verifierNorm = verifierModel
+                    ? normalizeModelId(verifierModel)
+                    : undefined;
+                  const authors = new Set<string>();
+                  for (const item of items) {
+                    for (const v of findingAuthorVoters(item)) {
+                      const norm = normalizeModelId(
+                        splitModelVoterSuffix(v).base,
+                      );
+                      if (norm && norm !== verifierNorm) {
+                        authors.add(norm);
+                      }
+                    }
+                  }
+                  for (const concern of concerns) {
+                    if (concern.model) {
+                      const norm = normalizeModelId(
+                        splitModelVoterSuffix(concern.model).base,
+                      );
+                      if (norm && norm !== verifierNorm) {
+                        authors.add(norm);
+                      }
+                    }
+                  }
+                  return authors.size > 0 ? authors : undefined;
+                };
+                const primaryExcludedFallbacks = collectExcludedFallbackModels(
+                  batchFindings,
+                  batchConcerns,
+                  target.model,
+                );
+
                 const v = await verifyInline(
                   req,
                   cacheKeyPrefix,
@@ -6435,6 +7037,14 @@ async function produceReviewCore(input: {
                           maxTurns: target.maxTurns,
                           cacheRetention: target.cacheRetention,
                         }
+                      : {}),
+                    ...(primaryExcludedFallbacks
+                      ? { excludedFallbackModels: primaryExcludedFallbacks }
+                      : {}),
+                    ...(target.model === undefined &&
+                    target.harness === req.harness &&
+                    !ensembleLegs
+                      ? { allowImplicitSameDefaultVerifier: true }
                       : {}),
                     ...(primaryCacheSuffix
                       ? { cacheSuffix: primaryCacheSuffix }
@@ -6728,6 +7338,11 @@ async function produceReviewCore(input: {
                           : fbHasMaj && fbHasMin
                             ? "combined-fallback"
                             : "majority-fallback";
+                      const fbExcludedFallbacks = collectExcludedFallbackModels(
+                        fbFindings,
+                        fbConcerns,
+                        fbTarget.model,
+                      );
                       const fbV = await verifyInline(
                         req,
                         cacheKeyPrefix,
@@ -6744,6 +7359,9 @@ async function produceReviewCore(input: {
                           reasoning: fbTarget.reasoning,
                           maxTurns: fbTarget.maxTurns,
                           cacheRetention: fbTarget.cacheRetention,
+                          ...(fbExcludedFallbacks
+                            ? { excludedFallbackModels: fbExcludedFallbacks }
+                            : {}),
                           cacheSuffix: `${fbPrefix}/${fbTarget.harness.name}/${target.key}`,
                           ...(fbHasMin
                             ? fbMajCount > 0
@@ -7414,55 +8032,70 @@ async function produceReviewCore(input: {
 
     const patchStateIncremental =
       usedPartialPatches && patchIdSkippedCount > 0 ? "delta" : incremental;
-    const nextPatchState = input.scopeFiltered
-      ? undefined
-      : patchIdSkipMode !== "off" &&
-          !isDegraded(diagnostics) &&
-          truncatedLegs.length === 0 &&
-          uncoveredPaths.length === 0 &&
-          !pull.filesTruncated
-        ? buildNextPersistedPatchState({
-            incremental: patchStateIncremental,
-            currentBaseSha: currentMergeBaseSha,
-            scopedFiles: scopedFilesWithModes,
-            coveredPaths: patchCoveredByAnyLeg,
-            omittedPaths: new Set(
-              [...activeFocus].filter((p) => !patchCoveredByAnyLeg.has(p)),
-            ),
-            priorPatches: effectivePriorPatches,
-            mergeBaseDelta,
-            headDelta,
-            workdir: hasCheckout ? req.workdir : undefined,
-            changedExports: guardChangedExports,
-            callSites: repoCallSites,
-            requireFileMode: true,
-          })
-        : undefined;
+    const shouldBuildNextPatchState =
+      !input.scopeFiltered &&
+      patchIdSkipMode !== "off" &&
+      !isDegraded(diagnostics) &&
+      truncatedLegs.length === 0 &&
+      uncoveredPaths.length === 0 &&
+      !pull.filesTruncated;
+    const shouldBuildNextPartialPatchState =
+      !input.scopeFiltered &&
+      patchIdSkipMode !== "off" &&
+      isBoundedRecoverableDegraded(diagnostics) &&
+      !truncatedCheckpointDecision.advanceCheckpoint &&
+      patchCoveredByAllLegs.size > 0 &&
+      !pull.filesTruncated;
+    if (shouldBuildNextPatchState || shouldBuildNextPartialPatchState) {
+      await ensurePreLlmGitMeta();
+      if (!needsPatchIdSkipEvaluation) {
+        logger.debug("Deferred pre-LLM git metadata awaited for checkpoint", {
+          mergeBaseDurationMs,
+          fileModesDurationMs,
+        });
+      }
+    }
+    const checkpointScopedFilesWithModes =
+      shouldBuildNextPatchState || shouldBuildNextPartialPatchState
+        ? attachFileModes(scopedFiles)
+        : scopedFiles;
+    const nextPatchState = shouldBuildNextPatchState
+      ? buildNextPersistedPatchState({
+          incremental: patchStateIncremental,
+          currentBaseSha: currentMergeBaseSha,
+          scopedFiles: checkpointScopedFilesWithModes,
+          coveredPaths: patchCoveredByAnyLeg,
+          omittedPaths: new Set(
+            [...activeFocus].filter((p) => !patchCoveredByAnyLeg.has(p)),
+          ),
+          priorPatches: effectivePriorPatches,
+          mergeBaseDelta,
+          headDelta,
+          workdir: hasCheckout ? req.workdir : undefined,
+          changedExports: guardChangedExports,
+          callSites: repoCallSites,
+          requireFileMode: true,
+        })
+      : undefined;
 
-    const nextPartialPatchState = input.scopeFiltered
-      ? undefined
-      : patchIdSkipMode !== "off" &&
-          isBoundedRecoverableDegraded(diagnostics) &&
-          !truncatedCheckpointDecision.advanceCheckpoint &&
-          patchCoveredByAllLegs.size > 0 &&
-          !pull.filesTruncated
-        ? buildNextPersistedPatchState({
-            incremental: patchStateIncremental,
-            currentBaseSha: currentMergeBaseSha,
-            scopedFiles: scopedFilesWithModes,
-            coveredPaths: patchCoveredByAllLegs,
-            omittedPaths: new Set(
-              [...activeFocus].filter((p) => !patchCoveredByAllLegs.has(p)),
-            ),
-            priorPatches: effectivePriorPatches,
-            mergeBaseDelta,
-            headDelta,
-            workdir: hasCheckout ? req.workdir : undefined,
-            changedExports: guardChangedExports,
-            callSites: repoCallSites,
-            requireFileMode: true,
-          })
-        : undefined;
+    const nextPartialPatchState = shouldBuildNextPartialPatchState
+      ? buildNextPersistedPatchState({
+          incremental: patchStateIncremental,
+          currentBaseSha: currentMergeBaseSha,
+          scopedFiles: checkpointScopedFilesWithModes,
+          coveredPaths: patchCoveredByAllLegs,
+          omittedPaths: new Set(
+            [...activeFocus].filter((p) => !patchCoveredByAllLegs.has(p)),
+          ),
+          priorPatches: effectivePriorPatches,
+          mergeBaseDelta,
+          headDelta,
+          workdir: hasCheckout ? req.workdir : undefined,
+          changedExports: guardChangedExports,
+          callSites: repoCallSites,
+          requireFileMode: true,
+        })
+      : undefined;
 
     const produced: ProducedReview = {
       reviewerName: req.reviewerName,
@@ -7572,6 +8205,7 @@ async function finalizeScopeClearedStandalone(
       req.octokit,
       req.ref,
       {
+        signal: req.signal,
         reviewerName: req.reviewerName,
         headSha: produced.headSha,
         ...(req.commentScope ? { commentScope: req.commentScope } : {}),
@@ -7594,6 +8228,7 @@ async function finalizeScopeClearedStandalone(
     return;
   }
   await dismissStaleLoupeRequestChanges(req.octokit, req.ref, logger, {
+    signal: req.signal,
     runHeadSha: produced.headSha,
     hasActiveBlockers: false,
     degraded: false,
@@ -7612,6 +8247,7 @@ async function finalizeScopeClearedStandalone(
 export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
   const { logger } = req;
   const produced = await produceReview(req);
+  req.signal?.throwIfAborted();
 
   if (produced.empty) {
     const result = reviewResultFromProduced(produced);
@@ -7629,6 +8265,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
         produced.empty.sweptStranded)
     ) {
       await dismissStaleLoupeRequestChanges(req.octokit, req.ref, logger, {
+        signal: req.signal,
         runHeadSha: produced.headSha,
         hasActiveBlockers: false,
         degraded: false,
@@ -7685,6 +8322,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     produced,
     req.logger,
     {
+      signal: req.signal,
       priorComments: req.priorComments,
       deferSummary: req.deferSummary,
       prefetchedResolved: req.prefetchedResolved,
@@ -7716,6 +8354,7 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
     !isDegraded(published.diagnostics)
   ) {
     await dismissStaleLoupeRequestChanges(req.octokit, req.ref, req.logger, {
+      signal: req.signal,
       runHeadSha: produced.headSha,
       hasActiveBlockers: false,
       degraded: false,
@@ -8090,11 +8729,20 @@ async function verifyInline(
     readonly model?: string;
     readonly reasoning?: ReasoningEffort;
     readonly maxTurns?: number;
+    readonly verifyMaxTurns?: number;
+    readonly compactionMaxTokens?: number;
+    readonly excludedFallbackModels?: ReadonlySet<string>;
     readonly cacheRetention?: PromptCacheRetention;
     readonly immutableSnapshot?: boolean;
     /** Optional shared read-only scan cache (immutable snapshots only). */
     readonly scanCache?: PiScanCache;
     /** Optional cancellation signal forwarded to active harness runs. */
+    /**
+     * True when single-model verification runs on the same harness with both
+     * `model` and `verifyModel` unset, so resolving to the harness's built-in
+     * default primary model without failover is intentional rather than failover.
+     */
+    readonly allowImplicitSameDefaultVerifier?: boolean;
     readonly signal?: AbortSignal;
     readonly cacheSuffix?: string;
     readonly confirmedFindings?: readonly Finding[];
@@ -8138,10 +8786,35 @@ async function verifyInline(
     opts.everystateAvailable ?? (hasCheckout && hasShell && hasEverystate());
   const verifyModel = opts.model ?? req.verifyModel ?? req.model;
   const fallbackVerifyReasoning = opts.reasoning ?? req.reasoning;
-  const verifyMaxTurns = Math.min(
-    opts.maxTurns ?? req.maxTurns ?? DEFAULT_VERIFY_MAX_TURNS,
-    DEFAULT_VERIFY_MAX_TURNS,
-  );
+  const explicitVerifyMaxTurns = opts.verifyMaxTurns ?? req.verifyMaxTurns;
+  const verifyMaxTurns =
+    explicitVerifyMaxTurns !== undefined
+      ? explicitVerifyMaxTurns
+      : Math.min(
+          opts.maxTurns ?? req.maxTurns ?? DEFAULT_VERIFY_MAX_TURNS,
+          DEFAULT_VERIFY_MAX_TURNS,
+        );
+  const verifyCompactionMaxTokens =
+    req.compactionMaxTokensOverride ??
+    opts.compactionMaxTokens ??
+    req.compactionMaxTokens;
+  const excludedFallbackList =
+    opts.excludedFallbackModels && opts.excludedFallbackModels.size > 0
+      ? [...opts.excludedFallbackModels]
+      : undefined;
+  const verifyWhipConfig =
+    req.whipConfig &&
+    req.whipConfig.fallbackModels &&
+    req.whipConfig.fallbackModels.length > 0 &&
+    opts.excludedFallbackModels &&
+    opts.excludedFallbackModels.size > 0
+      ? {
+          ...req.whipConfig,
+          fallbackModels: req.whipConfig.fallbackModels.filter(
+            (spec) => !opts.excludedFallbackModels?.has(normalizeModelId(spec)),
+          ),
+        }
+      : req.whipConfig;
   const verifyTrace = opts.trace ?? req.trace;
   const totalCount = findings.length + concerns.length;
   const verifyScope = opts.cacheSuffix
@@ -8270,6 +8943,8 @@ async function verifyInline(
             ? `${shardCacheKey}/retry`
             : shardCacheKey;
       let shardResolvedModel: string | undefined;
+      const shardResolvedHistory: string[] = [];
+      let usedRepairResolvedModel: string | undefined;
       try {
         const stdout = await withRateLimitRetry(
           () =>
@@ -8298,6 +8973,9 @@ async function verifyInline(
                 concernIndices: concernGlobalIds,
               }),
               model: verifyModel,
+              ...(excludedFallbackList
+                ? { excludedFallbackModels: excludedFallbackList }
+                : {}),
               agentic: verifyAgentic,
               immutableSnapshot: opts.immutableSnapshot,
               ...(opts.immutableSnapshot && opts.scanCache
@@ -8307,8 +8985,11 @@ async function verifyInline(
                 verifyAgentic && opts.diffPath ? [opts.diffPath] : undefined,
               workdir: harnessCwd,
               env: verifyHarnessEnv,
-              whipConfig: req.whipConfig,
+              whipConfig: verifyWhipConfig,
               maxTurns: verifyMaxTurns,
+              ...(verifyCompactionMaxTokens !== undefined
+                ? { compactionMaxTokens: verifyCompactionMaxTokens }
+                : {}),
               reasoning: attemptReasoning,
               cacheKey: attemptCacheKey,
               cacheRetention: verifyCacheRetention,
@@ -8319,7 +9000,10 @@ async function verifyInline(
               expectJson: true,
               logger: req.logger,
               onResolvedModel: (m) => {
-                shardResolvedModel = m;
+                const clean = m.trim();
+                if (!clean) return;
+                shardResolvedModel = clean;
+                shardResolvedHistory.push(clean);
               },
             }),
           {
@@ -8367,11 +9051,17 @@ async function verifyInline(
                     expectedGlobalIds,
                   ),
                   model: verifyModel,
+                  ...(excludedFallbackList
+                    ? { excludedFallbackModels: excludedFallbackList }
+                    : {}),
                   agentic: false,
                   workdir: harnessCwd,
                   env: verifyHarnessEnv,
-                  whipConfig: req.whipConfig,
+                  whipConfig: verifyWhipConfig,
                   maxTurns: 1,
+                  ...(verifyCompactionMaxTokens !== undefined
+                    ? { compactionMaxTokens: verifyCompactionMaxTokens }
+                    : {}),
                   reasoning: "low",
                   cacheKey: attemptCacheKey
                     ? `${attemptCacheKey}/repair`
@@ -8409,8 +9099,10 @@ async function verifyInline(
             );
             if (repaired.valid) {
               result = repaired;
-              if (!shardResolvedModel && repairResolvedModel) {
-                shardResolvedModel = repairResolvedModel;
+              usedRepairResolvedModel =
+                repairResolvedModel?.trim() || undefined;
+              if (!shardResolvedModel && usedRepairResolvedModel) {
+                shardResolvedModel = usedRepairResolvedModel;
               }
               req.logger.info("Verification JSON repair succeeded", {
                 ...(sharded ? { shardIdx: shard.shardIdx } : {}),
@@ -8451,6 +9143,63 @@ async function verifyInline(
         }
 
         const effectiveShardModel = shardResolvedModel ?? verifyModel;
+        const effectiveShardNorm = effectiveShardModel
+          ? normalizeModelId(effectiveShardModel)
+          : undefined;
+        const primaryFailoverDetected =
+          (shardResolvedModel !== undefined &&
+            verifyModel !== undefined &&
+            normalizeModelId(shardResolvedModel) !==
+              normalizeModelId(verifyModel)) ||
+          new Set(shardResolvedHistory.map(normalizeModelId).filter(Boolean))
+            .size > 1;
+        const enforceExcludedAuthors =
+          !opts.allowImplicitSameDefaultVerifier || primaryFailoverDetected;
+        const repairNorm = usedRepairResolvedModel
+          ? normalizeModelId(usedRepairResolvedModel)
+          : undefined;
+        const repairFailoverDetected =
+          repairNorm !== undefined &&
+          ((verifyModel !== undefined &&
+            repairNorm !== normalizeModelId(verifyModel)) ||
+            (effectiveShardNorm !== undefined &&
+              repairNorm !== effectiveShardNorm));
+        const matchingDisallowedAuthorModel = (
+          authors: ReadonlySet<string>,
+        ): string | undefined => {
+          if (
+            effectiveShardNorm !== undefined &&
+            authors.has(effectiveShardNorm) &&
+            ((enforceExcludedAuthors &&
+              opts.excludedFallbackModels?.has(effectiveShardNorm) === true) ||
+              primaryFailoverDetected)
+          ) {
+            return effectiveShardModel;
+          }
+          if (
+            repairNorm !== undefined &&
+            authors.has(repairNorm) &&
+            ((enforceExcludedAuthors &&
+              opts.excludedFallbackModels?.has(repairNorm) === true) ||
+              primaryFailoverDetected ||
+              repairFailoverDetected)
+          ) {
+            return usedRepairResolvedModel;
+          }
+          return undefined;
+        };
+        const findingNormalizedAuthors = (f: Finding): ReadonlySet<string> => {
+          const authors = new Set<string>();
+          for (const agreed of f.consensus?.agreedModels ?? []) {
+            const norm = normalizeModelId(splitModelVoterSuffix(agreed).base);
+            if (norm) authors.add(norm);
+          }
+          if (f.model) {
+            const norm = normalizeModelId(splitModelVoterSuffix(f.model).base);
+            if (norm) authors.add(norm);
+          }
+          return authors;
+        };
         const keptFindings = new Map<number, Finding>();
         const confirmedIds = new Set<number>();
         const rejectedIds = new Set<number>();
@@ -8458,11 +9207,29 @@ async function verifyInline(
         let calibrated = 0;
         let synthesizedSuggestions = 0;
         let attachedProofs = 0;
+        let selfVerifiedCount = 0;
 
         const shardFindingIdxSet = new Set(shard.findingIndices);
         shard.findings.forEach((f, localIdx) => {
           const globalIdx = shard.findingIndices[localIdx];
           if (globalIdx === undefined) return;
+          const disallowedAuthorVerifier = matchingDisallowedAuthorModel(
+            findingNormalizedAuthors(f),
+          );
+          if (disallowedAuthorVerifier !== undefined) {
+            selfVerifiedCount += 1;
+            req.logger.warn(
+              "Verification failover resolved to a finding author model; ignoring self-verdict",
+              {
+                path: f.path,
+                line: f.line,
+                verifierModel: disallowedAuthorVerifier,
+                ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+              },
+            );
+            keptFindings.set(globalIdx, f);
+            return;
+          }
           const v = result.verdicts.get(globalIdx);
           const isConfirmedDup =
             v?.duplicateOf !== undefined &&
@@ -8550,6 +9317,25 @@ async function verifyInline(
           const globalIdx = shard.concernIndices[localIdx];
           const globalVerdictId = concernGlobalIds[localIdx];
           if (globalIdx === undefined || globalVerdictId === undefined) return;
+          const concernAuthorNorm = c.model
+            ? normalizeModelId(splitModelVoterSuffix(c.model).base)
+            : undefined;
+          const disallowedConcernAuthorVerifier = concernAuthorNorm
+            ? matchingDisallowedAuthorModel(new Set([concernAuthorNorm]))
+            : undefined;
+          if (disallowedConcernAuthorVerifier !== undefined) {
+            selfVerifiedCount += 1;
+            req.logger.warn(
+              "Verification failover resolved to a concern author model; ignoring self-verdict",
+              {
+                title: c.title,
+                verifierModel: disallowedConcernAuthorVerifier,
+                ...(sharded ? { shardIdx: shard.shardIdx } : {}),
+              },
+            );
+            keptConcerns.set(globalIdx, c);
+            return;
+          }
           const v = result.verdicts.get(globalVerdictId);
           if (v?.real === false) {
             rejectedConcernIds.add(globalIdx);
@@ -8578,9 +9364,14 @@ async function verifyInline(
           }
         });
 
+        const acceptedIndependentVerdicts =
+          confirmedIds.size +
+          rejectedIds.size +
+          confirmedConcernIds.size +
+          rejectedConcernIds.size;
         return {
           outcome: {
-            status: "passed",
+            status: selfVerifiedCount > 0 ? "invalid" : "passed",
             keptFindings,
             confirmedIds,
             rejectedIds,
@@ -8592,7 +9383,8 @@ async function verifyInline(
             calibratedConcerns,
             synthesizedSuggestions,
             attachedProofs,
-            ...(effectiveShardModel !== undefined
+            ...(effectiveShardModel !== undefined &&
+            (selfVerifiedCount === 0 || acceptedIndependentVerdicts > 0)
               ? { resolvedModel: effectiveShardModel }
               : {}),
           },
@@ -8819,4 +9611,26 @@ export function loadSkills(
     }
   }
   return out;
+}
+
+/**
+ * Pick one representative resolved model for a multi-shard or multi-batch leg.
+ * Prefer a resolved model matching the configured leg model so an isolated
+ * fallback on shard/batch 1 does not relabel the entire leg as the fallback
+ * model. When every shard/batch resolved to one model, return that model.
+ */
+function pickPrimaryResolvedModel(
+  configuredModel: string | undefined,
+  resolvedModels: readonly string[],
+): string | undefined {
+  if (resolvedModels.length === 0) return configuredModel;
+  if (configuredModel) {
+    const configuredNorm = normalizeModelId(configuredModel);
+    const matchingConfigured = resolvedModels.find(
+      (m) => normalizeModelId(m) === configuredNorm,
+    );
+    if (matchingConfigured) return matchingConfigured;
+  }
+  if (resolvedModels.length === 1) return resolvedModels[0];
+  return configuredModel ?? resolvedModels[0];
 }

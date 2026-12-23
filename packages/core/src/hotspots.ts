@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 
-import { minimalGitEnv } from "./github";
+import { isShallowGitRepo, minimalGitEnv } from "./github";
 import { resolveWithin } from "./paths";
 import {
   DEFAULT_PRECEDENTS_MAX_CHARS,
@@ -46,6 +46,13 @@ export type CollectHotspotsOptions = {
   readonly sinceDays?: number;
   readonly maxFiles?: number;
   readonly concurrency?: number;
+  /**
+   * When `"elevated"`, callers only consume `elevated`/`high` risk hotspots
+   * (requiring >= 2 defect commits or >= 6 commits). Lets shallow depth-1
+   * checkouts return `[]` after a single `rev-list` probe instead of spawning
+   * up to `maxFiles` `git log` subprocesses.
+   */
+  readonly minRisk?: "normal" | "elevated";
 };
 
 function sanitizeRepoRelativePath(
@@ -215,6 +222,29 @@ export async function collectChurnHotspots(
   }
 
   if (uniqueFiles.length === 0) return [];
+
+  if (isShallowGitRepo(opts.workdir)) {
+    try {
+      const revList = await execFileAsync(
+        "git",
+        ["rev-list", "--count", "--max-count=2", "HEAD"],
+        {
+          cwd: opts.workdir,
+          env: minimalGitEnv(),
+          encoding: "utf8",
+          timeout: GIT_LOG_TIMEOUT_MS,
+          maxBuffer: 64 * 1024,
+        },
+      );
+      const count = Number.parseInt(revList.stdout.trim(), 10);
+      if (Number.isFinite(count)) {
+        if (count <= 0) return [];
+        if (count <= 1 && opts.minRisk === "elevated") return [];
+      }
+    } catch {
+      // Fall through to standard per-file inspection if rev-list fails.
+    }
+  }
 
   const results: FileHotspot[] = [];
   let cursor = 0;

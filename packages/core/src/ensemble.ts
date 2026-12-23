@@ -434,14 +434,67 @@ export function mergeEnsemble(
   const effectiveThreshold =
     threshold ?? majority(Math.max(2, panelModels.length));
 
-  // Flatten into one stream tagged with voter id, then sort by (path, line).
-  type Member = { voterId: string; finding: Finding };
+  // Build variant map including any per-finding shard-fallback models so
+  // sharded fallback provenance preserves the actual originating model while
+  // keeping `panelModels` fixed at the configured panel denominator.
+  const memberListWithFindings: NormalizedPanelMember[] = [];
+  for (const m of allMembers) {
+    const norm = normalizePanelMember(m);
+    if (norm) memberListWithFindings.push(norm);
+  }
+  for (const leg of legs) {
+    const legCanon = normalizeModelId(leg.model);
+    for (const finding of leg.findings) {
+      if (!finding.model) continue;
+      const findingCanon = normalizeModelId(finding.model);
+      if (!findingCanon || findingCanon === legCanon) continue;
+      const norm = normalizePanelMember({
+        model: finding.model,
+        harness: leg.harness,
+        reasoning: leg.reasoning,
+      });
+      if (norm) memberListWithFindings.push(norm);
+    }
+  }
+  const findingVariants = buildModelVariantMap(memberListWithFindings);
+
+  // Flatten into one stream tagged with resolved model voter id and originating
+  // panel leg voter id, then sort by (path, line).
+  type Member = {
+    voterId: string;
+    legVoterId: string;
+    legIndex: number;
+    finding: Finding;
+  };
   const flat: Member[] = [];
   legs.forEach((leg, i) => {
-    const voterId = legVoterIds[i];
-    if (!voterId) return;
+    const legVoterId = legVoterIds[i];
+    if (!legVoterId) return;
+    const normLegMember = normalizePanelMember({
+      model: leg.model,
+      harness: leg.harness,
+      reasoning: leg.reasoning,
+    });
+    const resolvedLegVoterId = normLegMember
+      ? formatVoterId(normLegMember, findingVariants)
+      : legVoterId;
+    const legCanon = normalizeModelId(leg.model);
     for (const finding of leg.findings) {
-      flat.push({ voterId, finding });
+      let voterId = resolvedLegVoterId;
+      if (finding.model) {
+        const findingCanon = normalizeModelId(finding.model);
+        if (findingCanon && findingCanon !== legCanon) {
+          const normFindingMember = normalizePanelMember({
+            model: finding.model,
+            harness: leg.harness,
+            reasoning: leg.reasoning,
+          });
+          if (normFindingMember) {
+            voterId = formatVoterId(normFindingMember, findingVariants);
+          }
+        }
+      }
+      flat.push({ voterId, legVoterId, legIndex: i, finding });
     }
   });
   flat.sort((a, b) =>
@@ -458,6 +511,9 @@ export function mergeEnsemble(
     rep: Member;
     members: Member[];
     models: Set<string>;
+    legs: Set<string>;
+    legIndices: Set<number>;
+    legVoterEdges: Map<number, Set<string>>;
   };
   const clusters: Cluster[] = [];
   const enclosingSymbol = options?.enclosingSymbol;
@@ -503,6 +559,14 @@ export function mergeEnsemble(
     }
     if (target) {
       target.models.add(member.voterId);
+      target.legs.add(member.legVoterId);
+      target.legIndices.add(member.legIndex);
+      let legVoters = target.legVoterEdges.get(member.legIndex);
+      if (!legVoters) {
+        legVoters = new Set();
+        target.legVoterEdges.set(member.legIndex, legVoters);
+      }
+      legVoters.add(member.voterId);
       target.members.push(member);
       if (isStronger(member.finding, target.rep.finding)) target.rep = member;
     } else {
@@ -511,6 +575,9 @@ export function mergeEnsemble(
         rep: member,
         members: [member],
         models: new Set([member.voterId]),
+        legs: new Set([member.legVoterId]),
+        legIndices: new Set([member.legIndex]),
+        legVoterEdges: new Map([[member.legIndex, new Set([member.voterId])]]),
       });
     }
   }
@@ -529,11 +596,22 @@ export function mergeEnsemble(
       ...panelModels.filter((m) => c.models.has(m)),
       ...[...c.models].filter((m) => !panelModels.includes(m)),
     ];
+    const agreedLegs = [
+      ...panelModels.filter((m) => c.legs.has(m)),
+      ...[...c.legs].filter((m) => !panelModels.includes(m)),
+    ];
+    const includeAgreedLegs =
+      agreedLegs.length !== agreedModels.length ||
+      agreedLegs.some((leg, idx) => leg !== agreedModels[idx]);
+    const independentVotes = maxBipartiteMatching(c.legVoterEdges);
     const consensus: FindingConsensus = {
       agreedModels,
       panelModels,
       agreement:
-        panelModels.length > 0 ? agreedModels.length / panelModels.length : 0,
+        panelModels.length > 0
+          ? Math.min(1, independentVotes / panelModels.length)
+          : 0,
+      ...(includeAgreedLegs ? { agreedLegs } : {}),
     };
     const resolvedModel =
       chosen.model ??
@@ -546,11 +624,42 @@ export function mergeEnsemble(
       consensus,
       ...(resolvedModel ? { model: resolvedModel } : {}),
     };
-    (c.models.size >= effectiveThreshold ? confirmed : uncertain).push(
+    (independentVotes >= effectiveThreshold ? confirmed : uncertain).push(
       withConsensus,
     );
   }
   return { confirmed, uncertain };
+}
+
+/**
+ * Maximum cardinality bipartite matching over `(legIndex, voterId)` vote edges
+ * via augmenting-path DFS. Ensures overlapping shard/batch fallback votes
+ * across legs (e.g. leg 0 reporting X+Y while legs 1 and 2 both fall back to Z)
+ * count only pairwise-independent `(leg, model)` votes.
+ */
+function maxBipartiteMatching(
+  edges: ReadonlyMap<number, ReadonlySet<string>>,
+): number {
+  const matchedVoter = new Map<string, number>();
+  const augment = (legIndex: number, visited: Set<string>): boolean => {
+    const voters = edges.get(legIndex);
+    if (!voters) return false;
+    for (const voter of voters) {
+      if (visited.has(voter)) continue;
+      visited.add(voter);
+      const owner = matchedVoter.get(voter);
+      if (owner === undefined || augment(owner, visited)) {
+        matchedVoter.set(voter, legIndex);
+        return true;
+      }
+    }
+    return false;
+  };
+  let matches = 0;
+  for (const legIndex of edges.keys()) {
+    if (augment(legIndex, new Set())) matches++;
+  }
+  return matches;
 }
 
 function selectClusterRepresentative(
@@ -1216,11 +1325,32 @@ export function mergeConsensus(
     (agreedModels.length < 2 && anyVerifiedMinority) ||
     (allVerifiedMinority &&
       agreedModels.length < majority(Math.max(2, panelModels.length)));
+  const anyAgreedLegs = withConsensus.some(
+    (c) => c.agreedLegs !== undefined && c.agreedLegs.length > 0,
+  );
+  const mergedAgreedLegs = anyAgreedLegs
+    ? (() => {
+        const legSet = new Set(
+          dedupeCanonicalModels(
+            withConsensus.flatMap((c) => c.agreedLegs ?? c.agreedModels),
+          ),
+        );
+        return [
+          ...panelModels.filter((m) => legSet.has(m)),
+          ...[...legSet].filter((m) => !panelModels.includes(m)),
+        ];
+      })()
+    : undefined;
+  const includeAgreedLegs =
+    mergedAgreedLegs !== undefined &&
+    (mergedAgreedLegs.length !== agreedModels.length ||
+      mergedAgreedLegs.some((leg, idx) => leg !== agreedModels[idx]));
   return {
     agreedModels,
     panelModels,
     agreement,
     ...(keepVerifiedMinority ? { verifiedMinority: true } : {}),
+    ...(includeAgreedLegs ? { agreedLegs: mergedAgreedLegs } : {}),
   };
 }
 
@@ -1678,12 +1808,14 @@ export function selectEnsembleSummary(
 
   for (const finding of finalFindings) {
     const authors =
-      finding.consensus?.agreedModels &&
-      finding.consensus.agreedModels.length > 0
-        ? finding.consensus.agreedModels
-        : finding.model
-          ? [finding.model]
-          : [];
+      finding.consensus?.agreedLegs && finding.consensus.agreedLegs.length > 0
+        ? finding.consensus.agreedLegs
+        : finding.consensus?.agreedModels &&
+            finding.consensus.agreedModels.length > 0
+          ? finding.consensus.agreedModels
+          : finding.model
+            ? [finding.model]
+            : [];
     attribute(authors, finding.severity);
   }
   for (const concern of finalConcerns) {

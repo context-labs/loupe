@@ -118,6 +118,9 @@ const DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.65;
 export const DEFAULT_COMPACTION_KEEP_RECENT_TURNS = 2;
 const DEFAULT_COMPACTION_MIN_FOLD_CHARS = 240;
 const COMPACTION_PREVIEW_CHARS = 160;
+const DEFAULT_COMPACTION_SAFETY_MARGIN = 4_096;
+const DEFAULT_COMPACTION_CACHE_READ_COST_RATIO = 0.1;
+const DEFAULT_COMPACTION_CACHE_WRITE_COST_RATIO = 1.0;
 const COMPACTION_CHARS_PER_TOKEN = 3.5;
 const COMPACTION_IMAGE_TOKENS = 1000;
 /**
@@ -237,7 +240,7 @@ export type PiHarnessOptions = {
 };
 
 export type CompactPiContextOptions = {
-  /** Model context window in tokens. Compaction triggers when estimated tokens exceed `contextWindow * thresholdRatio`. */
+  /** Model context window in tokens. Compaction triggers when estimated tokens exceed the effective threshold. */
   readonly contextWindow: number;
   /** Trigger threshold as a fraction of `contextWindow`. Defaults to 0.65. */
   readonly thresholdRatio?: number;
@@ -248,20 +251,65 @@ export type CompactPiContextOptions = {
   /**
    * Monotonic watermark index from prior turns. Any `toolResult` at
    * `index < minCompactedUpToIndex` is always folded first so the compacted
-   * prefix remains byte-identical across turns until estimated tokens exceed
-   * `contextWindow * thresholdRatio` again.
+   * prefix remains byte-identical across turns until tokens exceed the
+   * effective trigger again.
    */
   readonly minCompactedUpToIndex?: number;
   /**
-   * Optional absolute trigger ceiling in tokens. When positive, compaction
-   * triggers at `min(floor(contextWindow * thresholdRatio), maxTokensThreshold)`.
+   * Optional absolute discretionary trigger ceiling in tokens. When positive,
+   * discretionary compaction triggers at
+   * `min(maxTokensThreshold, floor(contextWindow * thresholdRatio), safetyCeiling)`.
    */
   readonly maxTokensThreshold?: number;
+  /**
+   * Reserved output tokens for mandatory context-window safety calculation
+   * (`max(1, contextWindow - outputReserve - safetyMargin)`).
+   */
+  readonly outputReserve?: number;
+  /**
+   * Safety buffer below `contextWindow - outputReserve` where compaction is
+   * mandatory and bypasses discretionary break-even hysteresis.
+   */
+  readonly safetyMargin?: number;
+  /**
+   * Actual prompt tokens observed on the last successful turn
+   * (`input + cacheRead + cacheWrite`) plus estimated tokens of messages
+   * appended since that turn. Used instead of the whole-transcript char
+   * heuristic when finite and positive.
+   */
+  readonly observedPromptTokens?: number;
+  /**
+   * Remaining turns in the session, used for discretionary break-even
+   * hysteresis against invalidating surviving cached prefix tokens.
+   */
+  readonly remainingTurns?: number;
+  /**
+   * Cached prefix tokens observed on the last turn (`cacheRead + cacheWrite`).
+   * When positive alongside `remainingTurns`, discretionary folds that cost
+   * more in cache-bust overhead than they save over `remainingTurns` are skipped.
+   */
+  readonly cachedPrefixTokens?: number;
+  /**
+   * Message count present in the last cached turn so break-even hysteresis
+   * counts only surviving messages that were already cached (not freshly
+   * appended tool results).
+   */
+  readonly cachedMessageCount?: number;
+  /** Relative cost of cached read tokens vs fresh input tokens (default 0.1). */
+  readonly cacheReadCostRatio?: number;
+  /** Relative cost of cache-rewrite tokens vs fresh input tokens (default 1.0). */
+  readonly cacheWriteCostRatio?: number;
 };
 
 export type CompactPiContextResult = {
   readonly messages: AgentMessage[];
   readonly compactedUpToIndex: number;
+  /** Number of toolResult messages newly folded in this pass (beyond `minCompactedUpToIndex`). */
+  readonly foldedCount: number;
+  /** `toolCallId`s of the toolResult messages newly folded in this pass. */
+  readonly foldedToolCallIds: readonly string[];
+  /** Estimated tokens saved by the newly folded messages in this pass. */
+  readonly estimatedSavedTokens: number;
 };
 
 export type ResolvedPiModel = {
@@ -982,12 +1030,17 @@ export function compactPiContextWithWatermark(
       ? Math.min(messages.length, Math.floor(rawMin))
       : 0;
 
+  const noOpResult = (outMessages: AgentMessage[]): CompactPiContextResult => ({
+    messages: outMessages,
+    compactedUpToIndex: minCompactedUpToIndex,
+    foldedCount: 0,
+    foldedToolCallIds: [],
+    estimatedSavedTokens: 0,
+  });
+
   const contextWindow = opts.contextWindow;
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
-    return {
-      messages: [...messages],
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+    return noOpResult([...messages]);
   }
   const thresholdRatio =
     opts.thresholdRatio ?? DEFAULT_COMPACTION_THRESHOLD_RATIO;
@@ -1000,19 +1053,48 @@ export function compactPiContextWithWatermark(
     Math.floor(opts.minFoldChars ?? DEFAULT_COMPACTION_MIN_FOLD_CHARS),
   );
 
-  const ratioThreshold = Math.floor(contextWindow * thresholdRatio);
+  const ratioThreshold = Math.max(
+    1,
+    Math.floor(contextWindow * thresholdRatio),
+  );
+  const outputReserve =
+    typeof opts.outputReserve === "number" &&
+    Number.isFinite(opts.outputReserve) &&
+    opts.outputReserve > 0
+      ? Math.floor(opts.outputReserve)
+      : 0;
+  const safetyMargin =
+    typeof opts.safetyMargin === "number" &&
+    Number.isFinite(opts.safetyMargin) &&
+    opts.safetyMargin > 0
+      ? Math.floor(opts.safetyMargin)
+      : 0;
+  const safetyCeiling =
+    outputReserve > 0 || safetyMargin > 0
+      ? Math.max(1, Math.floor(contextWindow - outputReserve - safetyMargin))
+      : ratioThreshold;
   const maxTokensThreshold = opts.maxTokensThreshold;
-  const thresholdTokens =
+  const boundedRatio = Math.min(ratioThreshold, safetyCeiling);
+  const discretionaryThreshold =
     typeof maxTokensThreshold === "number" &&
     Number.isFinite(maxTokensThreshold) &&
     maxTokensThreshold > 0
-      ? Math.min(ratioThreshold, Math.floor(maxTokensThreshold))
-      : ratioThreshold;
-  if (
-    minCompactedUpToIndex === 0 &&
-    estimatePiContextTokens(messages) <= thresholdTokens
-  ) {
-    return { messages: [...messages], compactedUpToIndex: 0 };
+      ? Math.min(boundedRatio, Math.floor(maxTokensThreshold))
+      : boundedRatio;
+
+  const observedPromptTokens =
+    typeof opts.observedPromptTokens === "number" &&
+    Number.isFinite(opts.observedPromptTokens) &&
+    opts.observedPromptTokens > 0
+      ? opts.observedPromptTokens
+      : undefined;
+
+  if (minCompactedUpToIndex === 0) {
+    const currentTokens =
+      observedPromptTokens ?? estimatePiContextTokens(messages);
+    if (currentTokens <= discretionaryThreshold) {
+      return noOpResult([...messages]);
+    }
   }
 
   const assistantIndices: number[] = [];
@@ -1059,18 +1141,15 @@ export function compactPiContextWithWatermark(
       ? foldUpTo(messages, minCompactedUpToIndex)
       : [...messages];
 
-  if (estimatePiContextTokens(prefixCompacted) <= thresholdTokens) {
-    return {
-      messages: prefixCompacted,
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+  const currentTokens =
+    observedPromptTokens ?? estimatePiContextTokens(prefixCompacted);
+  const mandatory = currentTokens > safetyCeiling;
+  if (!mandatory && currentTokens <= discretionaryThreshold) {
+    return noOpResult(prefixCompacted);
   }
 
   if (assistantIndices.length <= keepRecentTurns) {
-    return {
-      messages: prefixCompacted,
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+    return noOpResult(prefixCompacted);
   }
 
   const keepFromIndex =
@@ -1080,27 +1159,127 @@ export function compactPiContextWithWatermark(
         messages.length);
   const nextWatermark = Math.max(minCompactedUpToIndex, keepFromIndex);
   if (nextWatermark <= minCompactedUpToIndex) {
-    return {
-      messages: prefixCompacted,
-      compactedUpToIndex: minCompactedUpToIndex,
-    };
+    return noOpResult(prefixCompacted);
+  }
+
+  const foldedToolCallIds: string[] = [];
+  let foldedCount = 0;
+  let firstFoldedIndex = -1;
+  const candidateMessages = prefixCompacted.map((msg, index) => {
+    if (
+      index < minCompactedUpToIndex ||
+      index >= nextWatermark ||
+      msg.role !== "toolResult"
+    ) {
+      return msg;
+    }
+    const folded = foldToolResultMessage(
+      msg,
+      toolCallForResultIndex.get(index),
+      minFoldChars,
+    );
+    if (folded !== msg) {
+      foldedCount += 1;
+      if (firstFoldedIndex === -1) {
+        firstFoldedIndex = index;
+      }
+      if (msg.toolCallId) {
+        foldedToolCallIds.push(msg.toolCallId);
+      }
+    }
+    return folded;
+  });
+
+  // Never advance watermark or claim a compaction when nothing was actually folded.
+  if (foldedCount === 0) {
+    return noOpResult(prefixCompacted);
+  }
+
+  const estimatedBefore = estimatePiContextTokens(prefixCompacted);
+  const estimatedAfter = estimatePiContextTokens(candidateMessages);
+  const estimatedSavedTokens = Math.max(0, estimatedBefore - estimatedAfter);
+
+  // Discretionary break-even hysteresis: when well below mandatory
+  // context-window protection and an active prefix cache is observed, skip
+  // folding tiny increments whose cache-bust rewrite cost exceeds the cached
+  // read savings over the remaining turns.
+  const cachedPrefixTokens =
+    typeof opts.cachedPrefixTokens === "number" &&
+    Number.isFinite(opts.cachedPrefixTokens) &&
+    opts.cachedPrefixTokens > 0
+      ? opts.cachedPrefixTokens
+      : 0;
+  const remainingTurns =
+    typeof opts.remainingTurns === "number" &&
+    Number.isFinite(opts.remainingTurns)
+      ? Math.max(1, Math.floor(opts.remainingTurns))
+      : undefined;
+  if (
+    !mandatory &&
+    cachedPrefixTokens > 0 &&
+    remainingTurns !== undefined &&
+    firstFoldedIndex >= 0
+  ) {
+    const cachedMessageCount =
+      typeof opts.cachedMessageCount === "number" &&
+      Number.isFinite(opts.cachedMessageCount) &&
+      opts.cachedMessageCount > 0
+        ? Math.min(
+            candidateMessages.length,
+            Math.floor(opts.cachedMessageCount),
+          )
+        : candidateMessages.length;
+    if (firstFoldedIndex < cachedMessageCount) {
+      const survivingAfterFold = estimatePiContextTokens(
+        candidateMessages.slice(firstFoldedIndex, cachedMessageCount),
+      );
+      const invalidatedCachedTokens = Math.min(
+        cachedPrefixTokens,
+        survivingAfterFold,
+      );
+      const cacheReadRatio =
+        typeof opts.cacheReadCostRatio === "number" &&
+        Number.isFinite(opts.cacheReadCostRatio) &&
+        opts.cacheReadCostRatio >= 0 &&
+        opts.cacheReadCostRatio <= 1
+          ? opts.cacheReadCostRatio
+          : DEFAULT_COMPACTION_CACHE_READ_COST_RATIO;
+      const cacheWriteRatio =
+        typeof opts.cacheWriteCostRatio === "number" &&
+        Number.isFinite(opts.cacheWriteCostRatio) &&
+        opts.cacheWriteCostRatio >= cacheReadRatio
+          ? opts.cacheWriteCostRatio
+          : DEFAULT_COMPACTION_CACHE_WRITE_COST_RATIO;
+      const expectedSavings =
+        remainingTurns * cacheReadRatio * estimatedSavedTokens;
+      const bustCost =
+        (cacheWriteRatio - cacheReadRatio) * invalidatedCachedTokens;
+      if (expectedSavings < bustCost) {
+        return noOpResult(prefixCompacted);
+      }
+    }
   }
 
   return {
-    messages: foldUpTo(prefixCompacted, nextWatermark),
+    messages: candidateMessages,
     compactedUpToIndex: nextWatermark,
+    foldedCount,
+    foldedToolCallIds,
+    estimatedSavedTokens,
   };
 }
 
 /**
  * Pure context compaction for Pi agent transcripts.
  *
- * When estimated context tokens exceed `contextWindow * thresholdRatio`
- * (default 0.65), folds stale `toolResult` messages older than the most recent
- * `keepRecentTurns` turns (default 3) into compact summaries while strictly
- * preserving all `system` messages, all `user` messages (including the initial
- * prompt / inline diff), all `assistant` messages, and everything in the last
- * `keepRecentTurns` turns verbatim.
+ * When estimated context tokens exceed the effective compaction threshold
+ * (`contextWindow * thresholdRatio`, default 0.65, bounded by
+ * `maxTokensThreshold` and the context-window safety ceiling), folds stale
+ * `toolResult` messages older than the most recent `keepRecentTurns` turns
+ * (default 2) into compact summaries while strictly preserving all `system`
+ * messages, all `user` messages (including the initial prompt / inline diff),
+ * all `assistant` messages, and everything in the last `keepRecentTurns` turns
+ * verbatim.
  */
 export function compactPiContext(
   messages: readonly AgentMessage[],
@@ -1342,6 +1521,95 @@ function supportsOffThinking(model: Model<Api>): boolean {
   return true;
 }
 
+function getGeminiMajorVersion(id: string): number | undefined {
+  const match = /\bgemini-(\d+)(?:\.\d+)?(?:-|$)/.exec(id);
+  if (!match?.[1]) return undefined;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) ? major : undefined;
+}
+
+/**
+ * Mirror `@earendil-works/pi-ai`'s Google wire-format split: Gemini 3+,
+ * Gemini 4+, Gemma 4, and the flash-latest aliases use discrete
+ * `thinkingLevel`; all other Google reasoning models (Gemini 2.5 and aliases
+ * like `gemini-pro-latest`) use token-based `thinkingBudget`.
+ */
+function usesGoogleThinkingLevel(model: Model<Api>): boolean {
+  const id = model.id.toLowerCase();
+  return (
+    /gemini-3(?:\.\d+)?-(?:pro|flash)/.test(id) ||
+    (getGeminiMajorVersion(id) ?? 0) >= 4 ||
+    id === "gemini-flash-latest" ||
+    id === "gemini-flash-lite-latest" ||
+    /gemma-?4/.test(id)
+  );
+}
+
+function isKnownGemini25BudgetModelId(id: string): boolean {
+  const lower = id.toLowerCase();
+  return (
+    lower.includes("2.5-pro") ||
+    lower.includes("2.5-flash-lite") ||
+    lower.includes("2.5-flash")
+  );
+}
+
+/**
+ * Google reasoning models that serialize `thinkingBudget` on the wire but have
+ * no built-in per-level table in `pi-ai`'s `getGoogleBudget`, which otherwise
+ * emits `thinkingBudget: -1` (unbounded dynamic thinking) whenever
+ * `customBudgets[level]` is omitted.
+ */
+function isDynamicGoogleBudgetModel(model: Model<Api> | undefined): boolean {
+  if (!model || !model.reasoning) return false;
+  if (model.api !== "google-generative-ai" && model.api !== "google-vertex") {
+    return false;
+  }
+  return (
+    !usesGoogleThinkingLevel(model) && !isKnownGemini25BudgetModelId(model.id)
+  );
+}
+
+/**
+ * Gemini 2.5 models routed through OpenRouter (`compat.thinkingFormat ===
+ * "openrouter"`), where `pi-ai` emits `reasoning: { effort }` and ignores
+ * `thinkingBudgets` even though OpenRouter accepts `reasoning: { max_tokens }`
+ * to cap Gemini 2.5's `thinkingBudget`.
+ */
+function isOpenRouterGemini25BudgetModel(
+  model: Model<Api> | undefined,
+): boolean {
+  if (!model || !model.reasoning || model.api !== "openai-completions") {
+    return false;
+  }
+  const compat = (model as Model<"openai-completions">).compat;
+  const isOpenRouter =
+    compat?.thinkingFormat === "openrouter" ||
+    model.provider === "openrouter" ||
+    (typeof model.baseUrl === "string" &&
+      model.baseUrl.toLowerCase().includes("openrouter.ai"));
+  return isOpenRouter && /(?:^|\/)gemini-2\.5-(?:pro|flash)/i.test(model.id);
+}
+
+function isBedrockAdaptiveThinkingModel(model: Model<Api>): boolean {
+  const values = model.name ? [model.id, model.name] : [model.id];
+  const candidates = values.flatMap((value) => {
+    const lower = value.toLowerCase();
+    return [lower, lower.replace(/[\s_.:]+/g, "-")];
+  });
+  return candidates.some(
+    (s) =>
+      s.includes("opus-4-6") ||
+      s.includes("opus-4-7") ||
+      s.includes("opus-4-8") ||
+      s.includes("opus-5") ||
+      s.includes("sonnet-4-6") ||
+      s.includes("sonnet-5") ||
+      s.includes("haiku-5") ||
+      s.includes("fable-5"),
+  );
+}
+
 function usesTokenBudgetThinking(model: Model<Api>): boolean {
   if (!model.reasoning) return false;
   if (model.api === "anthropic-messages") {
@@ -1350,12 +1618,18 @@ function usesTokenBudgetThinking(model: Model<Api>): boolean {
       true
     );
   }
+  if (model.api === "bedrock-converse-stream") {
+    return !isBedrockAdaptiveThinkingModel(model);
+  }
   if (model.api === "google-generative-ai" || model.api === "google-vertex") {
-    const id = model.id.toLowerCase();
-    return (
-      id.includes("2.5-pro") ||
-      id.includes("2.5-flash-lite") ||
-      id.includes("2.5-flash")
+    return !usesGoogleThinkingLevel(model);
+  }
+  if (isOpenRouterGemini25BudgetModel(model)) {
+    return true;
+  }
+  if (model.api === "openai-completions") {
+    return Boolean(
+      (model as Model<"openai-completions">).compat?.thinkingTokenBudgetField,
     );
   }
   return false;
@@ -1442,9 +1716,68 @@ type NativeThinkingBudgets = {
   readonly high: number;
 };
 
+const OPENROUTER_EFFORT_RATIOS: Readonly<
+  Record<keyof NativeThinkingBudgets, number>
+> = {
+  minimal: 0.1,
+  low: 0.2,
+  medium: 0.5,
+  high: 0.8,
+};
+
+function gemini25ThinkingBounds(model: Model<Api>): {
+  readonly min: number;
+  readonly max: number;
+} {
+  const id = model.id.toLowerCase();
+  if (id.includes("2.5-pro")) {
+    return { min: 128, max: 32768 };
+  }
+  if (id.includes("2.5-flash-lite")) {
+    return { min: 512, max: 24576 };
+  }
+  return { min: 128, max: 24576 };
+}
+
+function openRouterGemini25EffortBudgets(
+  model: Model<Api>,
+  maxTokensOverride?: number,
+): NativeThinkingBudgets {
+  const bounds = gemini25ThinkingBounds(model);
+  const rawMaxTokens =
+    maxTokensOverride !== undefined &&
+    Number.isFinite(maxTokensOverride) &&
+    maxTokensOverride > 0
+      ? maxTokensOverride
+      : Number.isFinite(model.maxTokens) && model.maxTokens > 0
+        ? model.maxTokens
+        : 65536;
+  const clamp = (ratio: number): number =>
+    Math.min(
+      bounds.max,
+      Math.max(bounds.min, Math.floor(rawMaxTokens * ratio)),
+    );
+  return {
+    minimal: clamp(OPENROUTER_EFFORT_RATIOS.minimal),
+    low: clamp(OPENROUTER_EFFORT_RATIOS.low),
+    medium: clamp(OPENROUTER_EFFORT_RATIOS.medium),
+    high: clamp(OPENROUTER_EFFORT_RATIOS.high),
+  };
+}
+
+function minThinkingBudgetForModel(model?: Model<Api>): number {
+  if (model && isOpenRouterGemini25BudgetModel(model)) {
+    return gemini25ThinkingBounds(model).min;
+  }
+  return nativeThinkingBudgetsForModel(model).minimal;
+}
+
 function nativeThinkingBudgetsForModel(
   model?: Model<Api>,
 ): NativeThinkingBudgets {
+  if (model && isOpenRouterGemini25BudgetModel(model)) {
+    return openRouterGemini25EffortBudgets(model);
+  }
   if (
     model &&
     (model.api === "google-generative-ai" || model.api === "google-vertex")
@@ -1459,6 +1792,9 @@ function nativeThinkingBudgetsForModel(
     if (id.includes("2.5-flash")) {
       return { minimal: 128, low: 2048, medium: 8192, high: 24576 };
     }
+    if (isDynamicGoogleBudgetModel(model)) {
+      return { minimal: 128, low: 2048, medium: 8192, high: 32768 };
+    }
   }
   return PI_AI_DEFAULT_THINKING_BUDGETS;
 }
@@ -1466,10 +1802,13 @@ function nativeThinkingBudgetsForModel(
 /**
  * Provider-native thinking budgets aligned with the client-side thinking char
  * guard, so token-budget providers (Anthropic budget thinking, Gemini 2.5,
+ * dynamic-budget Google models like `gemini-pro-latest`, OpenRouter Gemini 2.5,
  * Bedrock, budget-style OpenAI-compatible APIs) stop thinking on their own
  * before the guard has to abort a paid stream. Only levels whose native default
- * for `model` would exceed the guard are capped, so generous guards preserve
- * higher per-model defaults (such as Gemini 2.5 Pro's 32,768 high budget).
+ * for `model` would exceed the guard are capped (except dynamic-default Google
+ * models where omitting a level sends `thinkingBudget: -1` unbounded, so all
+ * levels are explicitly bounded), preserving higher per-model defaults (such as
+ * Gemini 2.5 Pro's 32,768 high budget) when the guard is generous.
  * Effort-based providers ignore budgets. Returns `undefined` when the guard is
  * disabled or already above every native level for `model`.
  */
@@ -1481,14 +1820,27 @@ export function thinkingBudgetsForCharLimit(
     return undefined;
   }
   const native = nativeThinkingBudgetsForModel(model);
+  const minFloor = minThinkingBudgetForModel(model);
   const cap = Math.max(
-    native.minimal,
+    minFloor,
     Math.floor(maxTurnThinkingChars / THINKING_CHARS_PER_TOKEN),
   );
+  if (isDynamicGoogleBudgetModel(model)) {
+    if (cap >= native.high) {
+      return undefined;
+    }
+    return {
+      minimal: Math.min(native.minimal, cap),
+      low: Math.min(native.low, cap),
+      medium: Math.min(native.medium, cap),
+      high: Math.min(native.high, cap),
+    };
+  }
   const budgets: ThinkingBudgets = {};
   if (native.high > cap) budgets.high = cap;
   if (native.medium > cap) budgets.medium = cap;
   if (native.low > cap) budgets.low = cap;
+  if (native.minimal > cap) budgets.minimal = cap;
   return Object.keys(budgets).length > 0 ? budgets : undefined;
 }
 
@@ -1536,10 +1888,10 @@ function turnBudgetNotice(
   remainingToolTurns: number,
 ): string | undefined {
   if (remainingToolTurns === 2) {
-    return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (2 tool turns left before final wrap-up); batch remaining reads with read_files or parallel calls and conclude when ready]`;
+    return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (1 clean tool turn left before final response); batch remaining essential checks next with read_files or parallel calls, then finalize cleanly]`;
   }
   if (remainingToolTurns === 1) {
-    return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (1 tool turn left before final wrap-up); run any final check now or emit your final response next]`;
+    return `\n\n[turn budget: turn ${turnCount}/${maxTurns}; emit your final response next without calling tools (another tool call forces wrap-up and marks coverage degraded; only run one more tool call if essential evidence is still missing)]`;
   }
   if (remainingToolTurns === 0) {
     return `\n\n[turn budget: turn ${turnCount}/${maxTurns} (final tool batch completed); emit your final response next without calling more tools]`;
@@ -1990,6 +2342,80 @@ export function applySharedPrefixCacheControl(
   };
 }
 
+/**
+ * Align OpenRouter Gemini 2.5 payloads with Loupe's active token thinking
+ * budget when `thinkingBudgets` caps the current level. OpenRouter accepts
+ * `reasoning.max_tokens` (mutually exclusive with `reasoning.effort`) and
+ * forwards it to Gemini's `thinkingBudget`, preventing `effort: "high"` from
+ * allocating 80% of `max_tokens` and tripping Loupe's client-side turn guard.
+ * No-op for non-OpenRouter models, Gemini 3+/4+, or when the guard does not
+ * cap the active level.
+ */
+export function applyOpenRouterThinkingBudgetPayload(
+  payload: unknown,
+  model: Model<Api>,
+  reasoningLevel: ThinkingLevel,
+  thinkingBudgets: ThinkingBudgets | undefined,
+): unknown {
+  if (
+    reasoningLevel === "off" ||
+    !thinkingBudgets ||
+    !isOpenRouterGemini25BudgetModel(model) ||
+    !payload ||
+    typeof payload !== "object"
+  ) {
+    return undefined;
+  }
+  const key =
+    reasoningLevel === "xhigh" || reasoningLevel === "max"
+      ? "high"
+      : reasoningLevel;
+  const cappedBudget = thinkingBudgets[key];
+  if (cappedBudget === undefined || !Number.isFinite(cappedBudget)) {
+    return undefined;
+  }
+  const record = payload as Record<string, unknown>;
+  const existingReasoning = record["reasoning"];
+  if (!existingReasoning || typeof existingReasoning !== "object") {
+    return undefined;
+  }
+  const existingRecord = existingReasoning as Record<string, unknown>;
+  if (typeof existingRecord["effort"] !== "string") {
+    return undefined;
+  }
+  const bounds = gemini25ThinkingBounds(model);
+  const maxTokensVal = record["max_tokens"] ?? record["max_completion_tokens"];
+  const effectiveMaxTokens =
+    typeof maxTokensVal === "number" &&
+    Number.isFinite(maxTokensVal) &&
+    maxTokensVal > 0
+      ? maxTokensVal
+      : undefined;
+  const effortBudgets = openRouterGemini25EffortBudgets(
+    model,
+    effectiveMaxTokens,
+  );
+  let budget = Math.max(bounds.min, Math.floor(cappedBudget));
+  if (effortBudgets[key] <= budget) {
+    return undefined;
+  }
+  if (effectiveMaxTokens !== undefined) {
+    const answerFloor = Math.floor(effectiveMaxTokens) - 1024;
+    if (answerFloor < bounds.min) {
+      return undefined;
+    }
+    budget = Math.min(budget, answerFloor);
+  }
+  const { effort: _effort, ...restReasoning } = existingRecord;
+  return {
+    ...record,
+    reasoning: {
+      ...restReasoning,
+      max_tokens: budget,
+    },
+  };
+}
+
 function applyPiCacheKeyCompat(
   resolved: ResolvedPiModel,
   hasCacheKey: boolean,
@@ -2015,6 +2441,21 @@ function applyPiCacheKeyCompat(
       },
     },
   };
+}
+
+function isPrewarmBlockedByCacheKeyMode(model: Model<Api>): boolean {
+  if (model.api !== "openai-completions") return false;
+  const openaiModel = model as Model<"openai-completions">;
+  if (openaiModel.compat?.promptCacheKeyMode !== "disabled") {
+    return false;
+  }
+  // Backends using Anthropic cache_control breakpoints or explicit session
+  // affinity routing headers still reuse warmed prefixes without
+  // `prompt_cache_key`.
+  return (
+    !supportsAnthropicCacheControl(model) &&
+    openaiModel.compat?.sendSessionAffinityHeaders !== true
+  );
 }
 
 /**
@@ -2056,6 +2497,43 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         return ctx.model?.trim().toLowerCase() || "(default)";
       }
     },
+    supportsPrewarm: (ctx): boolean => {
+      const cacheRetention: CacheRetention =
+        ctx.cacheRetention ?? options?.cacheRetention ?? "short";
+      if (cacheRetention === "none") return false;
+      try {
+        const resolved = applyPiCacheKeyCompat(
+          resolvePiModel(
+            ctx.model,
+            {
+              env: ctx.env,
+              whipConfig: ctx.whipConfig,
+            },
+            options?.modelOverrides,
+          ),
+          true,
+        );
+        if (isPrewarmBlockedByCacheKeyMode(resolved.model)) {
+          return false;
+        }
+        const prewarmThinking: ThinkingLevel = ctx.reasoning
+          ? clampThinkingLevel(resolved.model, ctx.reasoning)
+          : "off";
+        const prewarmReasoning =
+          prewarmThinking === "off" ? undefined : prewarmThinking;
+        if (
+          !isCacheWarmingReplayable(resolved.model, {
+            reasoning: prewarmReasoning,
+          })
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        // Fail open so review() surfaces model/auth errors cleanly.
+        return true;
+      }
+    },
     prewarm: async (
       ctx: HarnessPrewarmContext,
     ): Promise<HarnessPrewarmResult | void> => {
@@ -2075,15 +2553,27 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         ...forwardedSecretValues(ctx.env),
       ];
       try {
-        const resolved = applyPiCacheKeyCompat(
-          resolvePiModel(
-            ctx.model,
+        const rawResolved = resolvePiModel(
+          ctx.model,
+          {
+            env: ctx.env,
+            whipConfig: ctx.whipConfig,
+          },
+          options?.modelOverrides,
+        );
+        const capabilityResolved = applyPiCacheKeyCompat(rawResolved, true);
+        if (isPrewarmBlockedByCacheKeyMode(capabilityResolved.model)) {
+          ctx.logger.debug(
+            "Skipping shared-prefix pre-warm for promptCacheKeyMode=disabled model",
             {
-              env: ctx.env,
-              whipConfig: ctx.whipConfig,
+              provider: capabilityResolved.model.provider,
+              model: capabilityResolved.model.id,
             },
-            options?.modelOverrides,
-          ),
+          );
+          return { skipped: true, reason: "prompt-cache-key-disabled" };
+        }
+        const resolved = applyPiCacheKeyCompat(
+          rawResolved,
           ctx.cacheKey !== undefined,
         );
         if (
@@ -2313,6 +2803,45 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const seenCandidateKeys = new Set<string>([
         `${primary.model.provider}/${primary.model.id}`,
       ]);
+      const excludedFallbackKeys = new Set<string>();
+      for (const rawExcluded of ctx.excludedFallbackModels ?? []) {
+        const trimmed = rawExcluded.trim();
+        if (!trimmed) continue;
+        excludedFallbackKeys.add(trimmed.toLowerCase());
+        const norm = normalizeModelIdForExclusion(trimmed);
+        if (norm) excludedFallbackKeys.add(norm);
+        try {
+          const resolvedExcluded = resolvePiModel(
+            trimmed,
+            ctx,
+            options?.modelOverrides,
+          );
+          const resolvedKey = `${resolvedExcluded.model.provider}/${resolvedExcluded.model.id}`;
+          excludedFallbackKeys.add(resolvedKey.toLowerCase());
+          const resolvedNorm = normalizeModelIdForExclusion(resolvedKey);
+          if (resolvedNorm) excludedFallbackKeys.add(resolvedNorm);
+        } catch {
+          // Excluded model may not be configured in this harness; normalized string keys still match.
+        }
+      }
+      const isExcludedFallback = (
+        spec: string,
+        resolved?: ResolvedPiModel,
+      ): boolean => {
+        if (excludedFallbackKeys.size === 0) return false;
+        if (
+          excludedFallbackKeys.has(spec.toLowerCase()) ||
+          excludedFallbackKeys.has(normalizeModelIdForExclusion(spec))
+        ) {
+          return true;
+        }
+        if (!resolved) return false;
+        const resolvedKey = `${resolved.model.provider}/${resolved.model.id}`;
+        return (
+          excludedFallbackKeys.has(resolvedKey.toLowerCase()) ||
+          excludedFallbackKeys.has(normalizeModelIdForExclusion(resolvedKey))
+        );
+      };
       const rawFallbacks = [
         ...(ctx.fallbackModels ?? []),
         ...(options?.fallbackModels ?? []),
@@ -2321,12 +2850,14 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       for (const fallbackSpec of rawFallbacks) {
         const trimmed = fallbackSpec.trim();
         if (!trimmed) continue;
+        if (isExcludedFallback(trimmed)) continue;
         try {
           const fallbackCandidate = makeCandidate(
             trimmed,
             resolvePiModel(trimmed, ctx, options?.modelOverrides),
           );
           const resolvedFallback = fallbackCandidate.resolved;
+          if (isExcludedFallback(trimmed, resolvedFallback)) continue;
           const key = `${resolvedFallback.model.provider}/${resolvedFallback.model.id}`;
           if (seenCandidateKeys.has(key)) continue;
           seenCandidateKeys.add(key);
@@ -2459,12 +2990,45 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       const compactionKeepRecentTurns =
         options?.compactionKeepRecentTurns ??
         DEFAULT_COMPACTION_KEEP_RECENT_TURNS;
-      const compactionMaxTokens =
-        options?.compactionMaxTokens ?? DEFAULT_COMPACTION_MAX_TOKENS;
+      const getActiveCompactionMaxTokens = (): number => {
+        const active = candidates[activeCandidateIndex] ?? primaryCandidate;
+        const activeModel = active.resolved.model;
+        const perModelExtra = findModelOverride(
+          active.spec,
+          activeModel,
+          options?.modelOverrides,
+        );
+        const perModelWhip = findModelOverride(
+          active.spec,
+          activeModel,
+          ctx.whipConfig?.modelOverrides,
+        );
+        return (
+          positiveInt(ctx.compactionMaxTokens) ??
+          positiveInt(perModelExtra?.compactionMaxTokens) ??
+          positiveInt(perModelWhip?.compactionMaxTokens) ??
+          positiveInt(options?.compactionMaxTokens) ??
+          DEFAULT_COMPACTION_MAX_TOKENS
+        );
+      };
+      const computeModelSafetyBounds = (
+        model: Model<Api>,
+      ): { readonly outputReserve: number; readonly safetyMargin: number } => {
+        const outputReserve =
+          model.maxTokens > 0 && model.maxTokens < model.contextWindow
+            ? model.maxTokens
+            : Math.floor(model.contextWindow * 0.2);
+        const safetyMargin = Math.min(
+          DEFAULT_COMPACTION_SAFETY_MARGIN,
+          Math.floor(model.contextWindow * 0.05),
+        );
+        return { outputReserve, safetyMargin };
+      };
 
-      // Bumped whenever compaction folds more history so the tool-level
-      // read dedup cache resets and compacted reads can be refetched.
-      let readCacheEpoch = 0;
+      // Newly folded toolCallIds queued for the read-dedup cache so only
+      // ranges backed by compacted tool results are evicted (never wiping
+      // unaffected cached ranges or firing on no-op compaction checks).
+      const pendingFoldedToolCallIds: string[] = [];
       const toolMetrics: PiToolMetrics = {
         readFileCalls: 0,
         readFilesCalls: 0,
@@ -2482,7 +3046,7 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           : {}),
         secrets,
         allowedReadPaths: ctx.allowedReadPaths,
-        readCacheEpoch: () => readCacheEpoch,
+        drainFoldedToolCallIds: () => pendingFoldedToolCallIds.splice(0),
         metrics: toolMetrics,
       });
 
@@ -2505,6 +3069,28 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       let sessionCompactions = 0;
       let maxTurnDurationMs = 0;
       let compactedUpToIndex = 0;
+      let lastObservedPromptTokens: number | undefined;
+      let lastObservedMessageCount = 0;
+      let lastObservedCacheTokens = 0;
+      let pendingTransformMessageCount = 0;
+      let pendingTransformEstimatedTokens = 0;
+
+      const resetObservedPromptEstimate = (): void => {
+        lastObservedPromptTokens = undefined;
+        lastObservedMessageCount = 0;
+        lastObservedCacheTokens = 0;
+      };
+      const recordActualCompaction = (
+        compacted: CompactPiContextResult,
+      ): void => {
+        if (compacted.foldedCount <= 0) return;
+        compactedUpToIndex = compacted.compactedUpToIndex;
+        if (compacted.foldedToolCallIds.length > 0) {
+          pendingFoldedToolCallIds.push(...compacted.foldedToolCallIds);
+        }
+        sessionCompactions += 1;
+        resetObservedPromptEstimate();
+      };
 
       let turnCount = 0;
       let turnToolCalls = 0;
@@ -2576,7 +3162,6 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           let turnRetriesForModel = 0;
           turnThinkingOverride = undefined;
           let activeContext = context;
-          let activeContextWindow = getActiveResolved().model.contextWindow;
 
           const switchToFallbackModel = (
             failedMessage: AssistantMessage | undefined,
@@ -2625,35 +3210,37 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             turnThinkingOverride = undefined;
             reportResolvedModel();
             const nextModel = getActiveResolved().model;
-            if (nextModel.contextWindow < activeContextWindow) {
-              try {
-                const compacted = compactPiContextWithWatermark(
-                  activeContext.messages,
-                  {
-                    contextWindow: nextModel.contextWindow,
-                    thresholdRatio: compactionThresholdRatio,
-                    keepRecentTurns: compactionKeepRecentTurns,
-                    minCompactedUpToIndex: compactedUpToIndex,
-                    maxTokensThreshold: compactionMaxTokens,
-                  },
-                );
-                if (compacted.compactedUpToIndex > compactedUpToIndex) {
-                  readCacheEpoch += 1;
-                  sessionCompactions += 1;
-                }
-                compactedUpToIndex = compacted.compactedUpToIndex;
-                activeContext = normalizeContext({
-                  messages: compacted.messages as Message[],
-                });
-                activeContextWindow = nextModel.contextWindow;
-              } catch (err) {
-                log.warn(
-                  "fallback context compaction failed; keeping current messages",
-                  {
-                    error: err instanceof Error ? err.message : String(err),
-                  },
-                );
-              }
+            resetObservedPromptEstimate();
+            try {
+              const { outputReserve, safetyMargin } =
+                computeModelSafetyBounds(nextModel);
+              const compacted = compactPiContextWithWatermark(
+                activeContext.messages,
+                {
+                  contextWindow: nextModel.contextWindow,
+                  thresholdRatio: compactionThresholdRatio,
+                  keepRecentTurns: compactionKeepRecentTurns,
+                  minCompactedUpToIndex: compactedUpToIndex,
+                  maxTokensThreshold: getActiveCompactionMaxTokens(),
+                  outputReserve,
+                  safetyMargin,
+                },
+              );
+              recordActualCompaction(compacted);
+              pendingTransformMessageCount = compacted.messages.length;
+              pendingTransformEstimatedTokens = estimatePiContextTokens(
+                compacted.messages,
+              );
+              activeContext = normalizeContext({
+                messages: compacted.messages as Message[],
+              });
+            } catch (err) {
+              log.warn(
+                "fallback context compaction failed; keeping current messages",
+                {
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              );
             }
             log.warn("switching pi harness to fallback model", {
               from: previousModel,
@@ -2688,23 +3275,42 @@ export function piHarness(options?: PiHarnessOptions): Harness {
             ]);
             const baseOnPayload = streamOptions?.onPayload;
             const sharedPrefixLength = ctx.sharedUserPrefixLength ?? 0;
+            const needsSharedPrefixCacheControl =
+              sharedPrefixLength > 0 && cacheRetention !== "none";
+            const needsOpenRouterBudgetAlign =
+              currentThinking !== "off" &&
+              Boolean(effectiveThinkingBudgets) &&
+              isOpenRouterGemini25BudgetModel(currentResolved.model);
             const effectiveOptions: SimpleStreamOptions = {
               ...streamOptions,
               apiKey: currentResolved.apiKey,
               cacheRetention,
               ...(ctx.sharedCacheKey ? { disableContinuation: true } : {}),
-              ...(sharedPrefixLength > 0 && cacheRetention !== "none"
+              ...(needsSharedPrefixCacheControl || needsOpenRouterBudgetAlign
                 ? {
                     onPayload: async (payload, model) => {
-                      const afterBase = baseOnPayload
+                      let next = baseOnPayload
                         ? ((await baseOnPayload(payload, model)) ?? payload)
                         : payload;
-                      return applySharedPrefixCacheControl(
-                        afterBase,
-                        model,
-                        sharedPrefixLength,
-                        cacheRetention,
-                      );
+                      if (needsSharedPrefixCacheControl) {
+                        next =
+                          applySharedPrefixCacheControl(
+                            next,
+                            model,
+                            sharedPrefixLength,
+                            cacheRetention,
+                          ) ?? next;
+                      }
+                      if (needsOpenRouterBudgetAlign) {
+                        next =
+                          applyOpenRouterThinkingBudgetPayload(
+                            next,
+                            model,
+                            currentThinking,
+                            effectiveThinkingBudgets,
+                          ) ?? next;
+                      }
+                      return next;
                     },
                   }
                 : {}),
@@ -3179,23 +3785,48 @@ export function piHarness(options?: PiHarnessOptions): Harness {
         transformContext: async (messages) => {
           try {
             const activeModel = getActiveResolved().model;
+            const { outputReserve, safetyMargin } =
+              computeModelSafetyBounds(activeModel);
+            const observedPromptTokens =
+              lastObservedPromptTokens !== undefined &&
+              messages.length >= lastObservedMessageCount
+                ? lastObservedPromptTokens +
+                  estimatePiContextTokens(
+                    messages.slice(lastObservedMessageCount),
+                  )
+                : undefined;
+            const remainingTurns = Math.max(1, maxTurns - turnCount);
             const compacted = compactPiContextWithWatermark(messages, {
               contextWindow: activeModel.contextWindow,
               thresholdRatio: compactionThresholdRatio,
               keepRecentTurns: compactionKeepRecentTurns,
               minCompactedUpToIndex: compactedUpToIndex,
-              maxTokensThreshold: compactionMaxTokens,
+              maxTokensThreshold: getActiveCompactionMaxTokens(),
+              outputReserve,
+              safetyMargin,
+              ...(observedPromptTokens !== undefined
+                ? { observedPromptTokens }
+                : {}),
+              ...(lastObservedCacheTokens > 0
+                ? {
+                    cachedPrefixTokens: lastObservedCacheTokens,
+                    cachedMessageCount: lastObservedMessageCount,
+                    remainingTurns,
+                  }
+                : {}),
             });
-            if (compacted.compactedUpToIndex > compactedUpToIndex) {
-              readCacheEpoch += 1;
-              sessionCompactions += 1;
-            }
-            compactedUpToIndex = compacted.compactedUpToIndex;
+            recordActualCompaction(compacted);
+            pendingTransformMessageCount = compacted.messages.length;
+            pendingTransformEstimatedTokens = estimatePiContextTokens(
+              compacted.messages,
+            );
             return compacted.messages;
           } catch (err) {
             log.warn("context compaction failed; keeping original messages", {
               error: err instanceof Error ? err.message : String(err),
             });
+            pendingTransformMessageCount = messages.length;
+            pendingTransformEstimatedTokens = estimatePiContextTokens(messages);
             return messages;
           }
         },
@@ -3632,6 +4263,30 @@ export function piHarness(options?: PiHarnessOptions): Harness {
                 if (turnDurationMs > maxTurnDurationMs) {
                   maxTurnDurationMs = turnDurationMs;
                 }
+                const observedPrompt =
+                  usageEvent.inputTokens +
+                  usageEvent.cacheReadTokens +
+                  usageEvent.cacheWriteTokens;
+                // Guard against gateways/mocks that omit cached tokens or emit
+                // placeholder input counts far below the char-based lower bound;
+                // when implausible, clear the observed baseline so compaction
+                // falls back to the conservative char estimator rather than
+                // letting context grow unbounded.
+                const minPlausiblePromptTokens = Math.floor(
+                  pendingTransformEstimatedTokens * 0.25,
+                );
+                if (
+                  event.message.stopReason !== "error" &&
+                  observedPrompt > 0 &&
+                  observedPrompt >= minPlausiblePromptTokens
+                ) {
+                  lastObservedPromptTokens = observedPrompt;
+                  lastObservedMessageCount = pendingTransformMessageCount;
+                  lastObservedCacheTokens =
+                    usageEvent.cacheReadTokens + usageEvent.cacheWriteTokens;
+                } else {
+                  resetObservedPromptEstimate();
+                }
                 const turnCacheHitPct = computeCacheHitPct(
                   usageEvent.inputTokens,
                   usageEvent.cacheReadTokens,
@@ -3850,4 +4505,64 @@ export function piHarness(options?: PiHarnessOptions): Harness {
       return text;
     },
   };
+}
+
+const EXCLUSION_PROVIDER_ALIASES: Readonly<Record<string, string>> = {
+  gemini: "google",
+  bedrock: "amazon-bedrock",
+  vertex: "google-vertex",
+};
+
+const EXCLUSION_GATEWAY_PREFIXES = new Set([
+  "openrouter",
+  "litellm",
+  "inference-net",
+  "inference",
+  "whip",
+]);
+
+const EXCLUSION_BARE_MODEL_PROVIDERS: readonly (readonly [RegExp, string])[] = [
+  [/^claude(?:[-_.]|$)/, "anthropic"],
+  [/^(?:gpt|o1|o3|o4|chatgpt)(?:[-_.]|$)/, "openai"],
+  [/^gemini(?:[-_.]|$)/, "google"],
+  [/^grok(?:[-_.]|$)/, "xai"],
+  [/^kimi(?:[-_.]|$)/, "moonshotai"],
+  [/^deepseek(?:[-_.]|$)/, "deepseek"],
+  [/^glm(?:[-_.]|$)/, "zhipu"],
+  [/^qwen(?:[-_.]|$)/, "qwen"],
+];
+
+function inferExclusionBareProvider(modelId: string): string | undefined {
+  for (const [pattern, provider] of EXCLUSION_BARE_MODEL_PROVIDERS) {
+    if (pattern.test(modelId)) return provider;
+  }
+  return undefined;
+}
+
+function normalizeModelIdForExclusion(raw: string): string {
+  let id = raw.trim().toLowerCase();
+  if (!id) return "";
+  if (/^[a-z0-9._-]+:[^\s]+$/.test(id)) {
+    const colon = id.indexOf(":");
+    id = `${id.slice(0, colon)}/${id.slice(colon + 1)}`;
+  }
+  let parts = id.split("/").filter(Boolean);
+  while (parts.length >= 2 && EXCLUSION_GATEWAY_PREFIXES.has(parts[0] ?? "")) {
+    const remainder = parts.slice(1).join("/");
+    if (parts.length >= 3 || inferExclusionBareProvider(remainder)) {
+      id = remainder;
+      parts = id.split("/").filter(Boolean);
+    } else {
+      break;
+    }
+  }
+  const slash = id.indexOf("/");
+  if (slash > 0) {
+    const rawProvider = id.slice(0, slash);
+    const model = id.slice(slash + 1);
+    const provider = EXCLUSION_PROVIDER_ALIASES[rawProvider] ?? rawProvider;
+    return `${provider}/${model}`;
+  }
+  const inferred = inferExclusionBareProvider(id);
+  return inferred ? `${inferred}/${id}` : id;
 }

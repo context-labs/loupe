@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   assembleCombinedSummary,
   changedFilesBetween,
+  changedFilesBetweenDetailed,
   changedFilesBetweenViaGit,
   changedLinesBetweenViaApi,
   changedLinesBetweenViaGit,
@@ -32,9 +33,11 @@ import {
   encodeModelMeta,
   encodeSummaryRow,
   ensureGitCommit,
+  ensureGitCommitAsync,
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  fetchReviewThreadsSnapshot,
   findingIdMarker,
   findingModelMarker,
   formatConsensusBadge,
@@ -49,9 +52,11 @@ import {
   isLoupeClearanceReply,
   isResolveForbiddenError,
   isSameActor,
+  isShallowGitRepo,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   makeBaselineResetMarker,
+  makeMarker,
   normalizeFindingBody,
   type PostReviewPublishMeta,
   parseDismissalMarker,
@@ -64,6 +69,8 @@ import {
   postReview,
   reconcilePriorThreads,
   refreshCombinedOverview,
+  resolveGitFileModesAsync,
+  resolvePullMergeBaseSha,
   SCOPE_CLEARED_STUB_MARKER,
   STRANDED_CLEARED_MARKER,
   renderOverviewTable,
@@ -127,6 +134,7 @@ type Thread = {
     id?: number;
     body: string;
     login: string;
+    authorType?: string;
     authorAssociation?: string;
     url?: string;
   }>;
@@ -136,6 +144,7 @@ type Thread = {
       id?: number;
       body: string;
       login: string;
+      authorType?: string;
       authorAssociation?: string;
       url?: string;
     }>
@@ -158,7 +167,10 @@ function threadNode(t: Thread) {
     ...(r.id !== undefined ? { databaseId: r.id } : {}),
     body: r.body,
     url: r.url ?? `https://example.test/reply-${i}`,
-    author: { login: r.login },
+    author: {
+      ...(r.authorType !== undefined ? { __typename: r.authorType } : {}),
+      login: r.login,
+    },
     ...(r.authorAssociation !== undefined
       ? { authorAssociation: r.authorAssociation }
       : {}),
@@ -257,7 +269,12 @@ function octokit({
                 ...(r.id !== undefined ? { databaseId: r.id } : {}),
                 body: r.body,
                 url: r.url ?? `https://example.test/extra-reply-${idx}-${i}`,
-                author: { login: r.login },
+                author: {
+                  ...(r.authorType !== undefined
+                    ? { __typename: r.authorType }
+                    : {}),
+                  login: r.login,
+                },
                 ...(r.authorAssociation !== undefined
                   ? { authorAssociation: r.authorAssociation }
                   : {}),
@@ -315,6 +332,7 @@ function octokit({
       deleteComment: vi.fn(async () => ({})),
     },
     pulls: {
+      ...pullOctokit({ head: "2".repeat(40) }).pulls,
       listReviewComments: vi.fn(),
       listCommentsForReview: vi.fn(async () => ({ data: [] })),
       listReviews: vi.fn(),
@@ -329,6 +347,58 @@ let api: ReturnType<typeof octokit>;
 const bot = { login: "loupe-bot" };
 
 describe("GitHub review publishing", () => {
+  it("skips summary and thread mutations when cancelled during createReview", async () => {
+    const controller = new AbortController();
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "prior",
+            path: "gone.ts",
+            root: {
+              body: makeMarker("code", "a".repeat(40)),
+              login: bot.login,
+            },
+          },
+        ],
+      ],
+    });
+    api.pulls.createReview.mockImplementationOnce(async () => {
+      controller.abort(new Error("cancel after post"));
+      return {};
+    });
+    await expect(
+      postReview(
+        api as never,
+        ref,
+        output,
+        [
+          {
+            path: "src/a.ts",
+            line: 2,
+            severity: "warning",
+            body: "Check this",
+          },
+        ],
+        [],
+        logger,
+        {
+          reviewerName: "code",
+          headSha: "b".repeat(40),
+          fileCount: 1,
+          signal: controller.signal,
+        },
+      ),
+    ).rejects.toThrow("cancel after post");
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(api.issues.createComment).not.toHaveBeenCalled();
+    expect(
+      api.graphql.mock.calls.some(([query]) =>
+        query.includes("resolveReviewThread"),
+      ),
+    ).toBe(false);
+  });
+
   it("creates a persistent summary and an inline-only review", async () => {
     api = octokit();
     await postReview(
@@ -1367,6 +1437,50 @@ describe("stranded-thread cleanup", () => {
     expect(resolveCalls()).toEqual([]);
   });
 
+  it("leaves a new head's blocker open when the head moves during the empty-scope snapshot", async () => {
+    const headA = "a".repeat(40);
+    const headB = "b".repeat(40);
+    api = octokit({
+      threadPages: [
+        [
+          {
+            id: "new-blocker",
+            path: "new.ts",
+            root: {
+              body:
+                "🔴 **blocker** New blocker\n\n<!-- loupe:code sha=" +
+                headB +
+                " -->",
+              login: "loupe-bot",
+            },
+          },
+        ],
+      ],
+    });
+    api.pulls.get.mockResolvedValue({ data: { head: { sha: headA } } });
+    expect(await checkPublishable(api as never, ref, headA)).toEqual({
+      publishable: true,
+    });
+    const graphql = api.graphql.getMockImplementation()!;
+    api.graphql.mockImplementationOnce(async (query, vars) => {
+      api.pulls.get.mockResolvedValue({ data: { head: { sha: headB } } });
+      return graphql(query, vars);
+    });
+    const result = await cleanupStrandedThreads(
+      api as never,
+      ref,
+      new Set(),
+      logger,
+      {
+        reviewerName: "code",
+        headSha: headA,
+      },
+    );
+    expect(resolveCalls()).toEqual([]);
+    expect(result.sweptCount).toBe(0);
+    expect(api.pulls.get).toHaveBeenCalledTimes(2);
+  });
+
   it("cleanupStrandedThreads resolves only stranded threads when nothing is reassessed", async () => {
     api = octokit({
       threadPages: [
@@ -2015,6 +2129,337 @@ describe("listResolvedLoupeFindings", () => {
     const resolved = await listResolvedLoupeFindings(api as never, ref);
     expect(resolved).toEqual([]);
   });
+
+  it("keeps replies from push-authorized private org members reported as CONTRIBUTOR or NONE while excluding bots and non-push actors", async () => {
+    const sha = "a".repeat(40);
+    api = octokit({
+      collaboratorPermissions: {
+        privateOrgAdmin: "admin",
+        privateOrgWriter: "write",
+        "helper-bot": "write",
+        readOnlyMember: "read",
+        outsider: "none",
+      },
+      threadPages: [
+        [
+          {
+            id: "open-thread-1",
+            path: "src/app.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Check cache\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Private org admin note (reported as CONTRIBUTOR).",
+                login: "privateOrgAdmin",
+                authorAssociation: "CONTRIBUTOR",
+              },
+              {
+                body: "Private org writer note (reported as NONE).",
+                login: "privateOrgWriter",
+                authorAssociation: "NONE",
+              },
+              {
+                body: "Bot reply with write permission.",
+                login: "helper-bot",
+                authorType: "Bot",
+                authorAssociation: "COLLABORATOR",
+              },
+              {
+                body: "Read-only member injection.",
+                login: "readOnlyMember",
+                authorAssociation: "MEMBER",
+              },
+              {
+                body: "Outsider injection.",
+                login: "outsider",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(1);
+    expect(open[0]?.replies).toEqual([
+      {
+        author: "privateOrgAdmin",
+        body: "Private org admin note (reported as CONTRIBUTOR).",
+      },
+      {
+        author: "privateOrgWriter",
+        body: "Private org writer note (reported as NONE).",
+      },
+    ]);
+  });
+
+  it("prioritizes likely collaborators and round-robins across threads so earlier read-only replies cannot starve later maintainers", async () => {
+    const sha = "a".repeat(40);
+    const noisyNoneReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only noise ${i}`,
+      login: `outsider-${i}`,
+      authorAssociation: "NONE",
+    }));
+    const noisyContributorReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only contributor noise ${i}`,
+      login: `past-contrib-${i}`,
+      authorAssociation: "CONTRIBUTOR",
+    }));
+    const perms: Record<string, string> = {
+      lateMember: "write",
+      latePrivateAdmin: "admin",
+    };
+    for (let i = 0; i < 55; i += 1) {
+      perms[`outsider-${i}`] = "read";
+      perms[`past-contrib-${i}`] = "read";
+    }
+    api = octokit({
+      collaboratorPermissions: perms,
+      threadPages: [
+        [
+          {
+            id: "noisy-none-thread",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Noisy thread 1\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyNoneReplies,
+          },
+          {
+            id: "noisy-contrib-thread",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Noisy thread 2\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyContributorReplies,
+          },
+          {
+            id: "late-maintainer-thread",
+            path: "src/c.ts",
+            line: 30,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Maintainer thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Maintainer context (MEMBER).",
+                login: "lateMember",
+                authorAssociation: "MEMBER",
+              },
+              {
+                body: "Private org admin context (CONTRIBUTOR).",
+                login: "latePrivateAdmin",
+                authorAssociation: "CONTRIBUTOR",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(3);
+    const lateThread = open.find((f) => f.path === "src/c.ts");
+    expect(lateThread?.replies).toEqual([
+      { author: "lateMember", body: "Maintainer context (MEMBER)." },
+      {
+        author: "latePrivateAdmin",
+        body: "Private org admin context (CONTRIBUTOR).",
+      },
+    ]);
+    // Lookup budget remains capped at 50 even with 112 distinct reply authors.
+    expect(api.repos?.getCollaboratorPermissionLevel).toHaveBeenCalledTimes(50);
+  });
+
+  it("gives every thread a round-robin slot before exhausting the cap on one tier and reuses cached permissions for free", async () => {
+    const sha = "a".repeat(40);
+    const noisyContributorReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only contributor noise ${i}`,
+      login: `contrib-noise-${i}`,
+      authorAssociation: "CONTRIBUTOR",
+    }));
+    const perms: Record<string, string> = {
+      noneMaintainer: "write",
+      cachedResolver: "admin",
+    };
+    for (let i = 0; i < 55; i += 1) {
+      perms[`contrib-noise-${i}`] = "read";
+    }
+    api = octokit({
+      collaboratorPermissions: perms,
+      threadPages: [
+        [
+          {
+            id: "resolved-seed",
+            path: "src/a.ts",
+            line: 5,
+            isResolved: true,
+            resolvedBy: { login: "cachedResolver" },
+            root: {
+              body: `🟡 **warning** Resolved seed\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Not applicable.",
+                login: "cachedResolver",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+          {
+            id: "noisy-contrib-thread",
+            path: "src/b.ts",
+            line: 10,
+            isResolved: true,
+            resolvedBy: { login: "cachedResolver" },
+            root: {
+              body: `🟡 **warning** Noisy resolved thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyContributorReplies,
+          },
+          {
+            id: "late-none-maintainer-thread",
+            path: "src/c.ts",
+            line: 20,
+            isResolved: true,
+            resolvedBy: { login: "noneMaintainer" },
+            root: {
+              body: `🟡 **warning** Maintainer NONE thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Cached admin also commented here.",
+                login: "cachedResolver",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+          {
+            id: "fourth-thread-none-reply",
+            path: "src/d.ts",
+            line: 30,
+            isResolved: true,
+            resolvedBy: { login: "cachedResolver" },
+            root: {
+              body: `🟡 **warning** Fourth thread\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Private maintainer reply reported as NONE.",
+                login: "noneMaintainer",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const resolved = await listResolvedLoupeFindings(api as never, ref);
+    expect(resolved).toHaveLength(4);
+    const third = resolved.find((f) => f.path === "src/c.ts");
+    const fourth = resolved.find((f) => f.path === "src/d.ts");
+    expect(third?.replies).toEqual([
+      { author: "cachedResolver", body: "Cached admin also commented here." },
+    ]);
+    expect(fourth?.replies).toEqual([
+      {
+        author: "noneMaintainer",
+        body: "Private maintainer reply reported as NONE.",
+      },
+    ]);
+    // 2 resolver lookups (cachedResolver, noneMaintainer) + 50 uncached reply lookups = 52 total.
+    expect(api.repos?.getCollaboratorPermissionLevel).toHaveBeenCalledTimes(52);
+  });
+
+  it("does not let 55 CONTRIBUTOR replies on thread 1 starve a NONE-reported uncached maintainer on thread 2", async () => {
+    const sha = "a".repeat(40);
+    const noisyContributorReplies = Array.from({ length: 55 }, (_, i) => ({
+      body: `Read-only contributor noise ${i}`,
+      login: `contrib-spam-${i}`,
+      authorAssociation: "CONTRIBUTOR",
+    }));
+    const perms: Record<string, string> = {
+      uncachedNoneMaintainer: "admin",
+    };
+    for (let i = 0; i < 55; i += 1) {
+      perms[`contrib-spam-${i}`] = "read";
+    }
+    api = octokit({
+      collaboratorPermissions: perms,
+      threadPages: [
+        [
+          {
+            id: "t1",
+            path: "src/a.ts",
+            line: 10,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Thread 1\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: noisyContributorReplies,
+          },
+          {
+            id: "t2",
+            path: "src/b.ts",
+            line: 20,
+            isResolved: false,
+            root: {
+              body: `🟡 **warning** Thread 2\n\n<!-- loupe:code sha=${sha} -->`,
+              login: "loupe-bot",
+            },
+            replies: [
+              {
+                body: "Uncached private org admin reported as NONE.",
+                login: "uncachedNoneMaintainer",
+                authorAssociation: "NONE",
+              },
+            ],
+          },
+        ],
+      ],
+    });
+    const open = await listOpenLoupeFindings(
+      api as never,
+      ref,
+      sha,
+      new Set(["code"]),
+    );
+    expect(open).toHaveLength(2);
+    const thread2 = open.find((f) => f.path === "src/b.ts");
+    expect(thread2?.replies).toEqual([
+      {
+        author: "uncachedNoneMaintainer",
+        body: "Uncached private org admin reported as NONE.",
+      },
+    ]);
+    expect(api.repos?.getCollaboratorPermissionLevel).toHaveBeenCalledTimes(50);
+  });
 });
 
 describe("dismissalKey", () => {
@@ -2255,6 +2700,73 @@ describe("changedFilesBetween local git fallback", () => {
         { workdir: "/nonexistent/loupe-git-dir", logger },
       ),
     ).rejects.toThrow(/300 files/);
+  });
+
+  it("rejects behind/diverged three-dot compare without local git and falls back to exact git diff when checkout exists", async () => {
+    const { root, shallow, shaBase, shaHead } = makeRepoWithTwoCommits();
+    try {
+      // Simulate force-push rollback (shaHead -> shaBase): GitHub three-dot compare returns status:"behind", files:[].
+      const behindApi = {
+        repos: {
+          compareCommits: vi.fn(async () => ({
+            data: { status: "behind", files: [] },
+          })),
+        },
+      };
+      // Without local git checkout, must throw rather than return empty paths.
+      await expect(
+        changedFilesBetweenDetailed(behindApi as never, ref, shaHead, shaBase, {
+          workdir: "/nonexistent/loupe-git-dir",
+          logger,
+        }),
+      ).rejects.toThrow(/behind/i);
+
+      // With local git checkout, computes exact two-tree diff capturing rolled-back files.
+      const rollbackDelta = await changedFilesBetweenDetailed(
+        behindApi as never,
+        ref,
+        shaHead,
+        shaBase,
+        { workdir: shallow, logger },
+      );
+      expect(rollbackDelta.paths).toEqual(new Set(["old.ts", "new name.ts"]));
+      expect(rollbackDelta.compareDeltaDiff).toBeUndefined();
+
+      // Diverged history must also reject without local git and use exact git diff with checkout.
+      const divergedApi = {
+        repos: {
+          compareCommits: vi.fn(async () => ({
+            data: {
+              status: "diverged",
+              files: [
+                { filename: "only-head.ts", patch: "@@ -1 +1 @@\n-a\n+b" },
+              ],
+            },
+          })),
+        },
+      };
+      await expect(
+        changedFilesBetweenDetailed(
+          divergedApi as never,
+          ref,
+          shaBase,
+          shaHead,
+          { workdir: "/nonexistent/loupe-git-dir", logger },
+        ),
+      ).rejects.toThrow(/diverged/i);
+
+      const divergedDelta = await changedFilesBetweenDetailed(
+        divergedApi as never,
+        ref,
+        shaBase,
+        shaHead,
+        { workdir: shallow, logger },
+      );
+      expect(divergedDelta.paths).toEqual(new Set(["old.ts", "new name.ts"]));
+      expect(divergedDelta.compareDeltaDiff).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -10759,5 +11271,776 @@ describe("degraded reviews do not advance incremental baseline", () => {
       rmSync(binDir, { recursive: true, force: true });
       rmSync(repoDir, { recursive: true, force: true });
     }
+  });
+
+  it("logs sanitized structured resolveReviewThread diagnostics (operation, graphqlErrorTypes, httpStatus, latch state) on forbidden and transient errors", async () => {
+    const warnLogger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      child: vi.fn(),
+    };
+    warnLogger.child.mockReturnValue(warnLogger);
+
+    // 1. Forbidden GraphQL error with embedded token string in error message.
+    const threadRootBody =
+      "#### 🔴 Potential crash\n<sub>**Blocker** · `code`</sub>\n\nBody\n\n<!-- loupe:code sha=1111111111111111111111111111111111111111 -->";
+    const forbiddenApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-forb-1",
+            path: "gone1.ts",
+            viewerCanResolve: true,
+            root: { id: 601, body: threadRootBody, login: bot.login },
+          },
+          {
+            id: "t-forb-2",
+            path: "gone2.ts",
+            viewerCanResolve: false,
+            root: { id: 602, body: threadRootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const baseForb = forbiddenApi.graphql.getMockImplementation();
+    forbiddenApi.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(
+          new Error(
+            "Resource not accessible by integration with Bearer ghp_1234567890abcdef1234567890",
+          ),
+          {
+            status: 403,
+            errors: [{ type: "FORBIDDEN", message: "forbidden" }],
+          },
+        );
+      }
+      return baseForb!(query, vars);
+    });
+    await cleanupStrandedThreads(
+      forbiddenApi as never,
+      ref,
+      new Set(),
+      warnLogger as never,
+      { reviewerName: "code" },
+    );
+
+    const cannotResolveCalls = warnLogger.warn.mock.calls.filter(([msg]) =>
+      String(msg).includes("Cannot resolve prior loupe review threads"),
+    );
+    expect(cannotResolveCalls).toHaveLength(1);
+    const meta = cannotResolveCalls[0]?.[1] as Record<string, unknown>;
+    expect(meta.operation).toBe("resolveReviewThread");
+    expect(meta.thread).toBe("t-forb-1");
+    expect(meta.httpStatus).toBe(403);
+    expect(meta.graphqlErrorTypes).toEqual(["FORBIDDEN"]);
+    expect(meta.viewerCanResolve).toBe(true);
+    expect(meta.forbiddenLatched).toBe(false);
+    expect(meta.skippedByLatch).toBe(false);
+    expect(String(meta.error)).not.toContain("ghp_1234567890abcdef1234567890");
+    expect(String(meta.error)).toContain("[REDACTED]");
+
+    // 2. Non-forbidden transient 502 error logs structured diagnostics without latching forbidden.
+    warnLogger.warn.mockClear();
+    const transientApi = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-502",
+            path: "gone3.ts",
+            viewerCanResolve: true,
+            root: { id: 603, body: threadRootBody, login: bot.login },
+          },
+        ],
+      ],
+    });
+    const baseTransient = transientApi.graphql.getMockImplementation();
+    transientApi.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        throw Object.assign(new Error("Bad Gateway"), {
+          status: 502,
+          errors: [{ type: "SERVICE_UNAVAILABLE", message: "upstream 502" }],
+        });
+      }
+      return baseTransient!(query, vars);
+    });
+    await cleanupStrandedThreads(
+      transientApi as never,
+      ref,
+      new Set(),
+      warnLogger as never,
+      { reviewerName: "code" },
+    );
+
+    const transientCalls = warnLogger.warn.mock.calls.filter(([msg]) =>
+      String(msg).includes("Could not resolve a prior loupe thread"),
+    );
+    expect(transientCalls).toHaveLength(1);
+    const tMeta = transientCalls[0]?.[1] as Record<string, unknown>;
+    expect(tMeta.operation).toBe("resolveReviewThread");
+    expect(tMeta.thread).toBe("t-502");
+    expect(tMeta.httpStatus).toBe(502);
+    expect(tMeta.graphqlErrorTypes).toEqual(["SERVICE_UNAVAILABLE"]);
+    expect(tMeta.forbiddenLatched).toBe(false);
+    expect(tMeta.skippedByLatch).toBe(false);
+  });
+
+  it("disambiguates Pass 2 identical normalized bodies by title and line proximity regardless of thread or finding order", () => {
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const sharedBody =
+      "Missing authorization check before mutating tenant state.";
+    const fixedThread = {
+      threadId: "PRRT_FIXED_LINE10",
+      rootCommentId: 501,
+      path: "src/handlers.ts",
+      line: 10,
+      body: `#### 🔴 Update handler skips auth\n<sub>**Blocker** · \`code\`</sub>\n\n${sharedBody}`,
+      severity: "blocker" as const,
+      title: "Update handler skips auth",
+      fingerprint: "fp-old-10",
+      sha: shaPrev,
+      isOutdated: false,
+      viewerCanResolve: true,
+      hasPriorDismissalMarker: false,
+      verifiedFixedShas: [],
+    };
+    const activeThread = {
+      threadId: "PRRT_ACTIVE_LINE80",
+      rootCommentId: 502,
+      path: "src/handlers.ts",
+      line: 80,
+      body: `#### 🔴 Delete handler skips auth\n<sub>**Blocker** · \`code\`</sub>\n\n${sharedBody}`,
+      severity: "blocker" as const,
+      title: "Delete handler skips auth",
+      fingerprint: "fp-old-80",
+      sha: shaPrev,
+      isOutdated: false,
+      viewerCanResolve: true,
+      hasPriorDismissalMarker: false,
+      verifiedFixedShas: [],
+    };
+    const activeFinding = {
+      path: "src/handlers.ts",
+      line: 82,
+      severity: "blocker" as const,
+      title: "Delete handler skips auth",
+      body: sharedBody,
+    };
+
+    // Order 1: fixed thread appears before active thread.
+    const planForward = reconcilePriorThreads({
+      inline: [activeFinding],
+      fingerprints: new Map([[activeFinding, "fp-new-82"]]),
+      priorThreads: [fixedThread, activeThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10])]]),
+    });
+    expect(planForward.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_ACTIVE_LINE80",
+    ]);
+    expect(
+      planForward.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FIXED_LINE10"]);
+
+    // Order 2: reversed priorThreads produces identical reconciliation.
+    const planReversed = reconcilePriorThreads({
+      inline: [activeFinding],
+      fingerprints: new Map([[activeFinding, "fp-new-82"]]),
+      priorThreads: [activeThread, fixedThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10])]]),
+    });
+    expect(planReversed.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_ACTIVE_LINE80",
+    ]);
+    expect(
+      planReversed.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FIXED_LINE10"]);
+
+    // Identical titles too: closest line still disambiguates and never resolves the active thread.
+    const untitledFixed = {
+      ...fixedThread,
+      threadId: "PRRT_UNTITLED_10",
+      title: undefined,
+      body: `🔴 **blocker** ${sharedBody}`,
+    };
+    const untitledActive = {
+      ...activeThread,
+      threadId: "PRRT_UNTITLED_80",
+      title: undefined,
+      body: `🔴 **blocker** ${sharedBody}`,
+    };
+    const untitledFinding = {
+      path: "src/handlers.ts",
+      line: 81,
+      severity: "blocker" as const,
+      body: sharedBody,
+    };
+    const planByLine = reconcilePriorThreads({
+      inline: [untitledFinding],
+      fingerprints: new Map([[untitledFinding, "fp-new-81"]]),
+      priorThreads: [untitledFixed, untitledActive],
+      headSha: shaNext,
+    });
+    expect(planByLine.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_UNTITLED_80",
+    ]);
+    expect(
+      planByLine.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_UNTITLED_10"]);
+
+    // Two active findings in reversed order still pair deterministically with their matching threads.
+    const finding10 = {
+      path: "src/handlers.ts",
+      line: 11,
+      severity: "blocker" as const,
+      body: sharedBody,
+    };
+    const planBothReversed = reconcilePriorThreads({
+      inline: [untitledFinding, finding10],
+      fingerprints: new Map([
+        [untitledFinding, "fp-new-81"],
+        [finding10, "fp-new-11"],
+      ]),
+      priorThreads: [untitledFixed, untitledActive],
+      headSha: shaNext,
+    });
+    expect(
+      planBothReversed.kept.map((k) => [k.finding.line, k.prior.threadId]),
+    ).toEqual([
+      [81, "PRRT_UNTITLED_80"],
+      [11, "PRRT_UNTITLED_10"],
+    ]);
+
+    // Exact line proximity beats a far-away thread even if the far-away fixed
+    // thread shares the exact title while the active thread's title was slightly reworded.
+    const farExactTitleFixed = {
+      ...fixedThread,
+      threadId: "PRRT_FAR_FIXED_10",
+      line: 10,
+      title: "Null pointer dereference",
+      body: `#### 🔴 Null pointer dereference\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const exactLineRewordedActive = {
+      ...activeThread,
+      threadId: "PRRT_EXACT_ACTIVE_80",
+      line: 80,
+      title: "Null pointer dereference in export",
+      body: `#### 🔴 Null pointer dereference in export\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const line80Finding = {
+      path: "src/handlers.ts",
+      line: 80,
+      severity: "blocker" as const,
+      title: "Null pointer dereference",
+      body: sharedBody,
+    };
+    const planProximityFirst = reconcilePriorThreads({
+      inline: [line80Finding],
+      fingerprints: new Map([[line80Finding, "fp-new-80"]]),
+      priorThreads: [farExactTitleFixed, exactLineRewordedActive],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10, 80])]]),
+    });
+    expect(planProximityFirst.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_EXACT_ACTIVE_80",
+    ]);
+    expect(
+      planProximityFirst.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FAR_FIXED_10"]);
+
+    // Conversely, an exact-title thread beyond 15 lines beats a closer thread
+    // with an unrelated title when normalized bodies match.
+    const nearUnrelatedFixed = {
+      ...fixedThread,
+      threadId: "PRRT_NEAR_UNRELATED_12",
+      line: 12,
+      title: "Auth bypass in login",
+      body: `#### 🔴 Auth bypass in login\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const farExactTitleActive = {
+      ...activeThread,
+      threadId: "PRRT_FAR_EXACT_80",
+      line: 80,
+      title: "Null pointer dereference in export",
+      body: `#### 🔴 Null pointer dereference in export\n<sub>**Blocker**</sub>\n\n${sharedBody}`,
+    };
+    const shiftedExportFinding = {
+      path: "src/handlers.ts",
+      line: 15,
+      severity: "blocker" as const,
+      title: "Null pointer dereference in export",
+      body: sharedBody,
+    };
+    const planTitleCompat = reconcilePriorThreads({
+      inline: [shiftedExportFinding],
+      fingerprints: new Map([[shiftedExportFinding, "fp-new-15"]]),
+      priorThreads: [nearUnrelatedFixed, farExactTitleActive],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([12, 80])]]),
+    });
+    expect(planTitleCompat.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_FAR_EXACT_80",
+    ]);
+    expect(
+      planTitleCompat.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_NEAR_UNRELATED_12"]);
+
+    // When a still-broken handler moves onto a fixed handler's former line and
+    // both share a body and similar (but distinct) titles, exact title still
+    // keeps the active handler's thread and resolves the fixed handler's thread.
+    const movedDeleteFinding = {
+      path: "src/handlers.ts",
+      line: 10,
+      severity: "blocker" as const,
+      title: "Delete handler skips auth",
+      body: sharedBody,
+    };
+    const planMovedOntoOldLine = reconcilePriorThreads({
+      inline: [movedDeleteFinding],
+      fingerprints: new Map([[movedDeleteFinding, "fp-new-10-delete"]]),
+      priorThreads: [fixedThread, activeThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([10, 80])]]),
+    });
+    expect(planMovedOntoOldLine.kept.map((k) => k.prior.threadId)).toEqual([
+      "PRRT_ACTIVE_LINE80",
+    ]);
+    expect(
+      planMovedOntoOldLine.toVerifyFixedAndResolve.map((v) => v.prior.threadId),
+    ).toEqual(["PRRT_FIXED_LINE10"]);
+
+    // A stronger retained (overflow/dedup) finding reserves its own Pass 2
+    // thread so a weaker inline finding cannot steal it, while retained
+    // findings only protect threads and never enter `kept` or `toPost`.
+    const newInlineFinding = {
+      path: "src/handlers.ts",
+      line: 12,
+      severity: "blocker" as const,
+      title: "Create handler skips auth",
+      body: sharedBody,
+    };
+    const retainedOverflowFinding = {
+      path: "src/handlers.ts",
+      line: 80,
+      severity: "warning" as const,
+      title: "Delete handler skips auth",
+      body: sharedBody,
+    };
+    const planRetainedProtection = reconcilePriorThreads({
+      inline: [newInlineFinding],
+      retainedFindings: [retainedOverflowFinding],
+      fingerprints: new Map([[newInlineFinding, "fp-new-12-create"]]),
+      priorThreads: [activeThread],
+      headSha: shaNext,
+      touchedLinesByPath: new Map([["src/handlers.ts", new Set([12, 80])]]),
+    });
+    expect(planRetainedProtection.kept).toHaveLength(0);
+    expect(planRetainedProtection.toPost).toEqual([newInlineFinding]);
+    expect(planRetainedProtection.toVerifyFixedAndResolve).toHaveLength(0);
+  });
+});
+
+describe("shallow-aware async git helpers and publish tail optimizations", () => {
+  it("detects shallow git repos and linked worktrees, prefers REST compareCommits on shallow repos, and resolves async git metadata", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "loupe-shallow-git-"));
+    const gitExec = (cwd: string, args: string[]): string => {
+      const res = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      }
+      return res.stdout.trim();
+    };
+    try {
+      const origin = join(tmp, "origin");
+      mkdirSync(origin, { recursive: true });
+      gitExec(origin, ["init", "-b", "main"]);
+      writeFileSync(join(origin, "a.ts"), "export const a = 1;\n", "utf8");
+      writeFileSync(join(origin, "run.sh"), "#!/bin/sh\necho hi\n", "utf8");
+      chmodSync(join(origin, "run.sh"), 0o755);
+      gitExec(origin, ["add", "."]);
+      gitExec(origin, ["commit", "-m", "base"]);
+      const baseSha = gitExec(origin, ["rev-parse", "HEAD"]);
+
+      writeFileSync(join(origin, "a.ts"), "export const a = 2;\n", "utf8");
+      gitExec(origin, ["add", "a.ts"]);
+      gitExec(origin, ["commit", "-m", "head"]);
+      const headSha = gitExec(origin, ["rev-parse", "HEAD"]);
+
+      expect(isShallowGitRepo(origin)).toBe(false);
+      expect(await ensureGitCommitAsync(origin, headSha)).toBe(true);
+      const modes = await resolveGitFileModesAsync(origin, headSha, [
+        "a.ts",
+        "run.sh",
+      ]);
+      expect(modes.get("a.ts")).toBe("100644");
+      expect(modes.get("run.sh")).toBe("100755");
+
+      // Non-shallow repo uses local git merge-base without calling REST compareCommits.
+      const nonShallowCompare = vi.fn(async () => ({
+        data: { merge_base_commit: { sha: "0".repeat(40) } },
+      }));
+      const localMb = await resolvePullMergeBaseSha(
+        { repos: { compareCommits: nonShallowCompare } } as never,
+        ref,
+        baseSha,
+        headSha,
+        { workdir: origin },
+      );
+      expect(localMb).toBe(baseSha);
+      expect(nonShallowCompare).not.toHaveBeenCalled();
+
+      // Shallow clone + linked worktree pointing to shallow common dir.
+      const shallow = join(tmp, "shallow");
+      gitExec(tmp, ["clone", "--depth=1", `file://${origin}`, shallow]);
+      expect(isShallowGitRepo(shallow)).toBe(true);
+
+      const wt = join(tmp, "shallow-wt");
+      gitExec(shallow, ["worktree", "add", "--detach", wt, "HEAD"]);
+      expect(isShallowGitRepo(wt)).toBe(true);
+
+      // On shallow repo, prefers REST compareCommits first.
+      const restMb = "c".repeat(40);
+      const shallowCompare = vi.fn(async () => ({
+        data: { merge_base_commit: { sha: restMb } },
+      }));
+      const resolvedShallow = await resolvePullMergeBaseSha(
+        { repos: { compareCommits: shallowCompare } } as never,
+        ref,
+        baseSha,
+        headSha,
+        { workdir: shallow },
+      );
+      expect(resolvedShallow).toBe(restMb);
+      expect(shallowCompare).toHaveBeenCalledTimes(1);
+
+      // When REST compareCommits fails on shallow repo, falls back to local git merge-base.
+      const failingCompare = vi.fn(async () => {
+        throw new Error("rate limited");
+      });
+      const fallbackMb = await resolvePullMergeBaseSha(
+        { repos: { compareCommits: failingCompare } } as never,
+        ref,
+        headSha,
+        headSha,
+        { workdir: shallow },
+      );
+      expect(fallbackMb).toBe(headSha);
+      expect(failingCompare).toHaveBeenCalledTimes(1);
+
+      // Concurrent shallow fetches of distinct missing SHAs serialize per git
+      // common dir so `.git/shallow.lock` never rejects a sibling fetch.
+      writeFileSync(join(origin, "a.ts"), "export const a = 3;\n", "utf8");
+      gitExec(origin, ["add", "a.ts"]);
+      gitExec(origin, ["commit", "-m", "head2"]);
+      const head2Sha = gitExec(origin, ["rev-parse", "HEAD"]);
+      const shallowLatest = join(tmp, "shallow-latest");
+      gitExec(tmp, ["clone", "--depth=1", `file://${origin}`, shallowLatest]);
+      const [fetchedBase, fetchedHead] = await Promise.all([
+        ensureGitCommitAsync(shallowLatest, baseSha),
+        ensureGitCommitAsync(shallowLatest, headSha),
+      ]);
+      expect(fetchedBase).toBe(true);
+      expect(fetchedHead).toBe(true);
+      expect(await ensureGitCommitAsync(shallowLatest, head2Sha)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shares the resolve-forbidden latch across calls on the same (octokit, pr) while still attempting viewerCanResolve=true threads", async () => {
+    const markerA =
+      "<!-- loupe:alpha sha=1111111111111111111111111111111111111111 -->";
+    const markerB =
+      "<!-- loupe:beta sha=1111111111111111111111111111111111111111 -->";
+    const api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-alpha-denied-1",
+            path: "src/a.ts",
+            viewerCanResolve: false,
+            root: {
+              id: 101,
+              body: `#### 🔴 Bug A1\n${markerA}`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-alpha-denied-2",
+            path: "src/a.ts",
+            viewerCanResolve: false,
+            root: {
+              id: 102,
+              body: `#### 🔴 Bug A2\n${markerA}`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-beta-denied",
+            path: "src/b.ts",
+            viewerCanResolve: false,
+            root: {
+              id: 103,
+              body: `#### 🔴 Bug B1\n${markerB}`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-beta-allowed",
+            path: "src/b.ts",
+            viewerCanResolve: true,
+            root: {
+              id: 104,
+              body: `#### 🔴 Bug B2\n${markerB}`,
+              login: bot.login,
+            },
+          },
+        ],
+      ],
+    });
+    const emptyOutput = {
+      summary: "Clean.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    let cachedThreadsPage: Awaited<ReturnType<typeof baseGraphql>> | undefined;
+    const resolveAttempts: string[] = [];
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        const id = (vars as { threadId: string }).threadId;
+        resolveAttempts.push(id);
+        if (id.includes("denied")) {
+          throw Object.assign(new Error("Resource not accessible"), {
+            status: 403,
+            errors: [{ type: "FORBIDDEN", message: "forbidden" }],
+          });
+        }
+        return {};
+      }
+      if (query.includes("reviewThreads(")) {
+        cachedThreadsPage ??= await baseGraphql(query, vars);
+        return cachedThreadsPage;
+      }
+      return baseGraphql(query, vars);
+    });
+
+    await postReview(api as never, ref, emptyOutput, [], [], logger, {
+      reviewerName: "alpha",
+      headSha: "2".repeat(40),
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+    });
+    await postReview(api as never, ref, emptyOutput, [], [], logger, {
+      reviewerName: "beta",
+      headSha: "2".repeat(40),
+      fileCount: 1,
+      refreshPaths: new Set(["src/b.ts"]),
+    });
+
+    // Only 1 forbidden probe fires across both reviewers on the same (octokit, pr),
+    // while viewerCanResolve=true is still resolved.
+    expect(resolveAttempts).toEqual(["t-alpha-denied-1", "t-beta-allowed"]);
+  });
+
+  it("coalesces REVIEW_THREADS_QUERY via prefetchedReviewThreads and bounds reply+resolve concurrency to 3 while preserving reply-before-resolve", async () => {
+    const emptyOutput = {
+      summary: "Clean.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const marker = `<!-- loupe:code sha=${shaPrev} -->`;
+    const threads = Array.from({ length: 5 }, (_, idx) => ({
+      id: `PRRT_BATCH_${idx + 1}`,
+      path: "src/a.ts",
+      line: (idx + 1) * 10,
+      viewerCanResolve: true,
+      root: {
+        id: 800 + idx,
+        body: `#### 🔴 Issue ${idx + 1}\n<sub>**Blocker** · \`code\`</sub>\n\nBody ${idx + 1}\n\n${marker}`,
+        login: bot.login,
+      },
+    }));
+    const api = octokit({ threadPages: [threads] });
+
+    let inFlightReplies = 0;
+    let maxInFlightReplies = 0;
+    let inFlightResolves = 0;
+    let maxInFlightResolves = 0;
+    const events: string[] = [];
+
+    (
+      api.pulls.createReplyForReviewComment as ReturnType<typeof vi.fn>
+    ).mockImplementation(async (args: { comment_id: number }) => {
+      inFlightReplies += 1;
+      maxInFlightReplies = Math.max(maxInFlightReplies, inFlightReplies);
+      events.push(`reply-start:${args.comment_id}`);
+      await new Promise((r) => setTimeout(r, 15));
+      events.push(`reply-end:${args.comment_id}`);
+      inFlightReplies -= 1;
+      return { data: { id: args.comment_id + 1000 } };
+    });
+
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    let listThreadQueries = 0;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("reviewThreads(")) {
+        listThreadQueries += 1;
+        return baseGraphql(query, vars);
+      }
+      if (query.includes("resolveReviewThread")) {
+        const id = (vars as { threadId: string }).threadId;
+        inFlightResolves += 1;
+        maxInFlightResolves = Math.max(maxInFlightResolves, inFlightResolves);
+        events.push(`resolve-start:${id}`);
+        await new Promise((r) => setTimeout(r, 15));
+        events.push(`resolve-end:${id}`);
+        inFlightResolves -= 1;
+        return {};
+      }
+      return baseGraphql(query, vars);
+    });
+
+    const prefetched = await fetchReviewThreadsSnapshot(api as never, ref);
+    await listResolvedLoupeFindings(api as never, ref, undefined, {
+      prefetchedThreads: prefetched,
+    });
+    await postReview(api as never, ref, emptyOutput, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNext,
+      priorSha: shaPrev,
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([
+        ["src/a.ts", new Set([10, 20, 30, 40, 50])],
+      ]),
+      prefetchedReviewThreads: prefetched,
+    });
+
+    expect(listThreadQueries).toBe(1);
+    expect(maxInFlightReplies).toBeGreaterThan(1);
+    expect(maxInFlightReplies).toBeLessThanOrEqual(3);
+    expect(maxInFlightResolves).toBeGreaterThan(1);
+    expect(maxInFlightResolves).toBeLessThanOrEqual(3);
+    // Every reply must finish before its corresponding resolve starts.
+    for (let idx = 0; idx < 5; idx += 1) {
+      const replyEnd = events.indexOf(`reply-end:${800 + idx}`);
+      const resolveStart = events.indexOf(
+        `resolve-start:PRRT_BATCH_${idx + 1}`,
+      );
+      expect(replyEnd).toBeGreaterThanOrEqual(0);
+      expect(resolveStart).toBeGreaterThan(replyEnd);
+    }
+  });
+
+  it("drains in-flight publish mutations and stops dequeuing new ones before rejecting on abort", async () => {
+    const emptyOutput = {
+      summary: "Clean.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const marker = `<!-- loupe:code sha=${shaPrev} -->`;
+    const threads = Array.from({ length: 5 }, (_, idx) => ({
+      id: `PRRT_DRAIN_${idx + 1}`,
+      path: "src/a.ts",
+      line: (idx + 1) * 10,
+      viewerCanResolve: true,
+      root: {
+        id: 900 + idx,
+        body: `#### 🔴 Issue ${idx + 1}\n<sub>**Blocker** · \`code\`</sub>\n\nBody ${idx + 1}\n\n${marker}`,
+        login: bot.login,
+      },
+    }));
+    const api = octokit({ threadPages: [threads] });
+    const controller = new AbortController();
+
+    const startedResolves: string[] = [];
+    let siblingResolveSettled = false;
+    let releaseSibling!: () => void;
+    const siblingStarted = new Promise<void>((resolve) => {
+      const baseGraphql = api.graphql.getMockImplementation()!;
+      api.graphql.mockImplementation(async (query: string, vars) => {
+        if (query.includes("resolveReviewThread")) {
+          const id = (vars as { threadId: string }).threadId;
+          startedResolves.push(id);
+          if (id === "PRRT_DRAIN_1") {
+            await siblingStarted;
+            controller.abort(new Error("publish cancelled"));
+            throw controller.signal.reason;
+          }
+          if (id === "PRRT_DRAIN_2") {
+            resolve();
+            await new Promise<void>((done) => {
+              releaseSibling = done;
+            });
+            siblingResolveSettled = true;
+            return {};
+          }
+          return {};
+        }
+        return baseGraphql(query, vars);
+      });
+    });
+
+    const postPromise = postReview(
+      api as never,
+      ref,
+      emptyOutput,
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNext,
+        fileCount: 1,
+        refreshPaths: new Set(["src/a.ts"]),
+        signal: controller.signal,
+      },
+    );
+
+    // Wait until worker 1 has thrown and worker 2 is still in flight.
+    await siblingStarted;
+    await new Promise((r) => setTimeout(r, 20));
+    let settledEarly = false;
+    void postPromise.then(
+      () => {
+        settledEarly = true;
+      },
+      () => {
+        settledEarly = true;
+      },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settledEarly).toBe(false);
+    expect(siblingResolveSettled).toBe(false);
+
+    // Releasing the in-flight sibling allows postReview to reject cleanly
+    // without dequeuing remaining threads beyond the initial batch.
+    releaseSibling();
+    await expect(postPromise).rejects.toThrow("publish cancelled");
+    expect(siblingResolveSettled).toBe(true);
+    expect(startedResolves).not.toContain("PRRT_DRAIN_4");
+    expect(startedResolves).not.toContain("PRRT_DRAIN_5");
   });
 });

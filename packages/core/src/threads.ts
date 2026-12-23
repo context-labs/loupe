@@ -98,8 +98,9 @@ export type ListLoupeThreadsOptions = {
   /**
    * When true, skip replies with missing/bot authors or untrusted
    * `authorAssociation` (outside OWNER/MEMBER/COLLABORATOR) before applying
-   * the per-thread reply cap, so unauthorized spam cannot evict later
-   * maintainer replies. Callers must still verify repository push permission.
+   * the per-thread reply cap. Note: under a repo-scoped `GITHUB_TOKEN`,
+   * private org members may report `CONTRIBUTOR` or `NONE`, so callers that
+   * verify authoritative repository push permission should leave this `false`.
    */
   readonly trustedAssociationsOnly?: boolean;
   /**

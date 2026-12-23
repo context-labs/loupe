@@ -684,6 +684,7 @@ export type CheckRunPublishResult =
     };
 
 export type CreateInProgressCheckRunOptions = {
+  readonly signal?: AbortSignal;
   readonly headSha: string;
   readonly logger: Logger;
   readonly name?: string;
@@ -711,6 +712,7 @@ export type CreateInProgressCheckRunResult =
 
 export type PublishCheckRunOptions = {
   readonly logger: Logger;
+  readonly signal?: AbortSignal;
   /** Head to annotate when no reviewer published one (e.g. all empty scope). */
   readonly fallbackHeadSha?: string;
   /** False when the PR was found closed/merged at the end of the run. */
@@ -840,6 +842,7 @@ export async function createInProgressCheckRun(
     if (!opts.headSha || !/^[0-9a-f]{7,64}$/i.test(opts.headSha)) {
       return { created: false, skippedReason: "no-head-sha" };
     }
+    opts.signal?.throwIfAborted();
     const { data } = await checks.create({
       owner: ref.owner,
       repo: ref.repo,
@@ -959,7 +962,7 @@ export async function publishReviewCheckRun(
       ...(opts.detailsUrl ? { details_url: opts.detailsUrl } : {}),
       // Check run writes are not idempotent (create duplicates the run, update
       // appends annotations), so never let the shared Octokit blindly retry.
-      request: { retries: 0 },
+      request: { retries: 0, ...(opts.signal ? { signal: opts.signal } : {}) },
     };
 
     let existingId: number | undefined =
@@ -1001,6 +1004,7 @@ export async function publishReviewCheckRun(
       ) => Promise<{ data: { id: number } }>,
       extra: Record<string, unknown>,
     ): Promise<{ id: number; annotations: number }> => {
+      opts.signal?.throwIfAborted();
       try {
         const { data } = await call({ ...base, ...extra, output });
         return { id: data.id, annotations: output.annotations.length };
@@ -1012,6 +1016,7 @@ export async function publishReviewCheckRun(
             error: messageOf(err),
           },
         );
+        opts.signal?.throwIfAborted();
         const { data } = await call({
           ...base,
           ...extra,
@@ -1041,6 +1046,7 @@ export async function publishReviewCheckRun(
           annotations: sent.annotations,
         };
       } catch (err: unknown) {
+        opts.signal?.throwIfAborted();
         if (!isDefinitiveRejection(err)) {
           // Ambiguous (5xx/network): the update may have landed. Re-read
           // instead of creating, so a lost response never yields a duplicate

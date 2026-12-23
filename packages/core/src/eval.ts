@@ -188,6 +188,7 @@ const evalEnsembleEntrySchema = z.union([
       harness: evalHarnessSchema.optional(),
       reasoning: z.enum(["low", "medium", "high"]).optional(),
       maxTurns: z.number().int().positive().optional(),
+      compactionMaxTokens: z.number().int().positive().optional(),
       cacheRetention: evalCacheRetentionSchema.optional(),
     })
     .strict(),
@@ -223,12 +224,14 @@ const evalReviewerConfigSchema = z.object({
   verifyHarness: evalHarnessSchema.optional(),
   verifyModel: z.string().optional(),
   verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+  verifyMaxTurns: z.number().int().positive().optional(),
   pathInstructions: z
     .array(z.object({ glob: z.string(), instruction: z.string() }))
     .optional(),
   ensemble: evalEnsembleSchema.optional(),
   skills: z.array(z.string()).optional(),
   maxTurns: z.number().int().positive().optional(),
+  compactionMaxTokens: z.number().int().positive().optional(),
   maxComments: z.number().int().positive().optional(),
   procedure: z.boolean().optional(),
   promptCache: z.boolean().optional(),
@@ -252,11 +255,13 @@ const evalConfigSchema = z
     verifyHarness: evalHarnessSchema.optional(),
     verifyModel: z.string().optional(),
     verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
+    verifyMaxTurns: z.number().int().positive().optional(),
     ensemble: evalEnsembleSchema.optional(),
     profile: z.enum(["quiet", "chill", "assertive"]).optional(),
     timezone: z.string().optional(),
     dir: z.union([z.string(), z.array(z.string())]).optional(),
     maxTurns: z.number().int().positive().optional(),
+    compactionMaxTokens: z.number().int().positive().optional(),
     maxComments: z.number().int().positive().optional(),
     procedure: z.boolean().optional(),
     promptCache: z.boolean().optional(),
@@ -427,6 +432,7 @@ export type RunReplayEvalOptions = {
   readonly verifyHarnessEnv?: Record<string, string>;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  readonly verifyMaxTurns?: number;
   /**
    * Optional resolver for named harnesses (`verifyHarness` and per-leg
    * `ensemble[].harness`) declared in `.loupe.json`. Results are cached per
@@ -442,6 +448,7 @@ export type RunReplayEvalOptions = {
   readonly profile?: Profile;
   readonly agentic?: boolean;
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly matchOptions?: MatchFindingsOptions;
   readonly label?: string;
   readonly logger?: Logger;
@@ -462,10 +469,12 @@ type ResolvedEvalReviewer = {
   readonly verifyHarness?: HarnessName;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  readonly verifyMaxTurns?: number;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   readonly ensemble?: readonly EnsembleLegSpec[];
   readonly skills?: readonly string[];
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly maxComments?: number;
   readonly procedure?: boolean;
   readonly promptCache?: boolean;
@@ -1602,12 +1611,14 @@ function loadEvalReviewersFromConfig(
       verifyHarness: r.verifyHarness ?? cfg.verifyHarness,
       verifyModel: r.verifyModel ?? cfg.verifyModel,
       verifyReasoning: r.verifyReasoning ?? cfg.verifyReasoning,
+      verifyMaxTurns: r.verifyMaxTurns ?? cfg.verifyMaxTurns,
       pathInstructions: r.pathInstructions,
       ...((r.ensemble ?? cfg.ensemble)
         ? { ensemble: r.ensemble ?? cfg.ensemble }
         : {}),
       ...(mergedSkills.length > 0 ? { skills: mergedSkills } : {}),
       maxTurns: r.maxTurns ?? cfg.maxTurns,
+      compactionMaxTokens: r.compactionMaxTokens ?? cfg.compactionMaxTokens,
       maxComments: r.maxComments ?? cfg.maxComments,
       procedure: r.procedure ?? cfg.procedure,
       promptCache: r.promptCache ?? cfg.promptCache,
@@ -1724,6 +1735,9 @@ async function resolveEvalReviewerHarnesses(
                         : {}),
                       ...(leg.maxTurns !== undefined
                         ? { maxTurns: leg.maxTurns }
+                        : {}),
+                      ...(leg.compactionMaxTokens !== undefined
+                        ? { compactionMaxTokens: leg.compactionMaxTokens }
                         : {}),
                       ...(leg.cacheRetention !== undefined
                         ? { cacheRetention: leg.cacheRetention }
@@ -1948,6 +1962,11 @@ async function runSingleReplayCase(
           : reviewer.verifyReasoning !== undefined
             ? { verifyReasoning: reviewer.verifyReasoning }
             : {}),
+        ...(opts.verifyMaxTurns !== undefined
+          ? { verifyMaxTurns: opts.verifyMaxTurns }
+          : reviewer.verifyMaxTurns !== undefined
+            ? { verifyMaxTurns: reviewer.verifyMaxTurns }
+            : {}),
         ...(opts.profile !== undefined
           ? { profile: opts.profile }
           : reviewer.profile !== undefined
@@ -1962,6 +1981,11 @@ async function runSingleReplayCase(
           ? { maxTurns: opts.maxTurns }
           : reviewer.maxTurns !== undefined
             ? { maxTurns: reviewer.maxTurns }
+            : {}),
+        ...(opts.compactionMaxTokens !== undefined
+          ? { compactionMaxTokens: opts.compactionMaxTokens }
+          : reviewer.compactionMaxTokens !== undefined
+            ? { compactionMaxTokens: reviewer.compactionMaxTokens }
             : {}),
         ...(reviewer.resolvedEnsembleModels
           ? { ensembleModels: reviewer.resolvedEnsembleModels }

@@ -3,7 +3,12 @@ import { describe, expect, it, vi } from "vitest";
 import { HarnessError } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
-import { makeOctokit, withRateLimitRetry } from "../src/index";
+import {
+  makeOctokit,
+  resolveReviewThread,
+  updateReviewComment,
+  withRateLimitRetry,
+} from "../src/index";
 
 const silentLogger: Logger = {
   debug: () => {},
@@ -117,6 +122,56 @@ describe("withRateLimitRetry", () => {
 });
 
 describe("makeOctokit throttling + retry", () => {
+  it.each([
+    { status: 503, message: "Service unavailable", graphql: false },
+    { status: 429, message: "API rate limit exceeded", graphql: false },
+    { status: 403, message: "Secondary rate limit", graphql: true },
+  ])(
+    "cancels a mutation during $status backoff",
+    async ({ status, message, graphql }) => {
+      // Octokit's shared limiter retains timestamps across clients.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const controller = new AbortController();
+        const reason = new Error("review cancelled");
+        const octokit = makeOctokit("tok", silentLogger);
+        const fetch = vi.fn(async (_url: string, _init: RequestInit) => {
+          setTimeout(() => controller.abort(reason), 50);
+          return Response.json(
+            { message },
+            {
+              status,
+              headers: {
+                "retry-after": "1",
+                "x-ratelimit-remaining": "0",
+                "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 1),
+              },
+            },
+          );
+        });
+        octokit.hook.before("request", (options) => {
+          options.request.fetch = fetch;
+        });
+        const write = graphql
+          ? resolveReviewThread(octokit, "thread", controller.signal)
+          : updateReviewComment(
+              octokit,
+              { owner: "acme", repo: "app", pull_number: 1 },
+              2,
+              "updated",
+              controller.signal,
+            );
+        const result = write.catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(fetch.mock.calls[0]?.[1].signal).toBe(controller.signal);
+        expect(await result).toBe(reason);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("does not re-issue a 429 declined by plugin-throttling", async () => {
     let calls = 0;
     const octokit = makeOctokit("tok", silentLogger);

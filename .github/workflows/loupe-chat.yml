@@ -25,12 +25,13 @@ jobs:
   authorize:
     name: "authorize loupe chat"
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     continue-on-error: true
     if: >-
       ( github.event_name == 'pull_request_review_comment' ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ) &&
-      contains(github.event.comment.body, '@loupe') &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      github.event.comment.user.type != 'Bot' &&
+      contains(github.event.comment.body, '@loupe')
     steps:
       - name: Authorize commenter, verify same-repo PR, and dispatch runner
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0

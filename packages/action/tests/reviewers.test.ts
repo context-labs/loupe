@@ -924,10 +924,13 @@ describe("per-reviewer harness and pi credential forwarding", () => {
     ]);
     expect(settings.whip?.contextWindow).toBe(262_144);
     expect(settings.whip?.maxTokens).toBe(32_768);
+    expect(settings.verifyMaxTurns).toBe(8);
+    expect(settings.compactionMaxTokens).toBe(128_000);
     expect(settings.whip?.modelOverrides).toEqual({
       "moonshotai/kimi-k3.1-pro": {
         contextWindow: 262_144,
         maxTokens: 32_768,
+        compactionMaxTokens: 160_000,
       },
       "anthropic/claude-sonnet-4-6": {
         compat: {
@@ -1564,5 +1567,72 @@ describe("promptLayout and prewarmPrefix config", () => {
       reviewers: [{ name: "code", prompt: "x", promptLayout: "bad" }],
     });
     expect(() => loadReviewers(badReviewer)).toThrow();
+  });
+
+  it("parses verifyMaxTurns and compactionMaxTokens at top level, per reviewer, per ensemble leg, and in whip.modelOverrides", () => {
+    const p = config({
+      verifyMaxTurns: 9,
+      compactionMaxTokens: 120_000,
+      whip: {
+        provider: {
+          name: "proxy",
+          baseUrl: "https://api.inference.net/v1",
+          apiKeyEnv: "INFERENCE_API_KEY",
+        },
+        models: ["m1"],
+        modelOverrides: {
+          m1: { compactionMaxTokens: 150_000 },
+        },
+      },
+      reviewers: [
+        {
+          name: "code",
+          prompt: "x",
+          verifyMaxTurns: 12,
+          compactionMaxTokens: 96_000,
+          ensemble: [
+            "openai/gpt-5.4",
+            {
+              model: "anthropic/claude-opus-4-6",
+              compactionMaxTokens: 180_000,
+            },
+          ],
+        },
+      ],
+    });
+    const settings = loadSettings(p);
+    expect(settings.verifyMaxTurns).toBe(9);
+    expect(settings.compactionMaxTokens).toBe(120_000);
+    expect(settings.whip?.modelOverrides?.["m1"]?.compactionMaxTokens).toBe(
+      150_000,
+    );
+    const [code] = loadReviewers(p);
+    expect(code?.verifyMaxTurns).toBe(12);
+    expect(code?.compactionMaxTokens).toBe(96_000);
+    expect(code?.ensemble?.[1]).toEqual({
+      model: "anthropic/claude-opus-4-6",
+      compactionMaxTokens: 180_000,
+    });
+
+    for (const invalid of [
+      { verifyMaxTurns: 0, reviewers: [{ name: "code", prompt: "x" }] },
+      { verifyMaxTurns: 2.5, reviewers: [{ name: "code", prompt: "x" }] },
+      { compactionMaxTokens: -10, reviewers: [{ name: "code", prompt: "x" }] },
+      { compactionMaxTokens: 1.5, reviewers: [{ name: "code", prompt: "x" }] },
+      {
+        reviewers: [
+          {
+            name: "code",
+            prompt: "x",
+            ensemble: [
+              "openai/gpt-5.4",
+              { model: "anthropic/claude-opus-4-6", compactionMaxTokens: 0 },
+            ],
+          },
+        ],
+      },
+    ]) {
+      expect(() => loadSettings(config(invalid))).toThrow();
+    }
   });
 });

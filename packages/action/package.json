@@ -1,6 +1,6 @@
 {
   "name": "@loupe/action",
-  "version": "0.41.0",
+  "version": "0.45.0",
   "type": "module",
   "private": true,
   "exports": { ".": "./src/main.ts" },
@@ -21,6 +21,6 @@
     "commander": "15.1.0"
   },
   "devDependencies": {
-    "@types/bun": "1.4.5"
+    "@types/bun": "1.5.0"
   }
 }

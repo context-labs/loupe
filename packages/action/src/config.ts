@@ -67,6 +67,7 @@ const envSchema = z.object({
   LOUPE_VERIFY_HARNESS: optionalInput,
   LOUPE_VERIFY_MODEL: optionalInput,
   LOUPE_VERIFY_REASONING: optionalInput,
+  LOUPE_VERIFY_MAX_TURNS: optionalInput,
   LOUPE_PROMPT_FILE: z.string().optional(),
   LOUPE_CONVENTION_PATHS: z
     .string()
@@ -94,6 +95,7 @@ const envSchema = z.object({
   LOUPE_SKILLS: z.string().default(""),
   LOUPE_TIMEZONE: optionalInput,
   LOUPE_MAX_TURNS: optionalInput,
+  LOUPE_COMPACTION_MAX_TOKENS: optionalInput,
   LOUPE_VERIFY_COMMAND: optionalInput,
   LOUPE_VERIFY_COMMAND_GLOBS: optionalInput,
   LOUPE_MAX_COMMENTS: optionalInput,
@@ -123,6 +125,26 @@ function asMaxTurns(v: string | undefined): number | undefined {
   const n = Number(v);
   if (!Number.isInteger(n) || n <= 0) {
     throw new Error(`Invalid max-turns "${v}". Use a positive integer.`);
+  }
+  return n;
+}
+
+function asVerifyMaxTurns(v: string | undefined): number | undefined {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`Invalid verify-max-turns "${v}". Use a positive integer.`);
+  }
+  return n;
+}
+
+function asCompactionMaxTokens(v: string | undefined): number | undefined {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(
+      `Invalid compaction-max-tokens "${v}". Use a positive integer.`,
+    );
   }
   return n;
 }
@@ -215,9 +237,11 @@ export type ExplicitConfigInputs = {
   readonly verifyHarnessName?: HarnessName;
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
+  readonly verifyMaxTurns?: number;
   readonly profile?: Profile;
   readonly ensembleModels?: readonly EnsembleLegSpec[];
   readonly maxTurns?: number;
+  readonly compactionMaxTokens?: number;
   readonly maxComments?: number;
   readonly inlineDiffMaxChars?: number;
   readonly sharding?: ShardingConfig;
@@ -249,6 +273,8 @@ export type Config = {
   readonly verifyModel?: string;
   /** Optional reasoning override for the verification pass. */
   readonly verifyReasoning?: ReasoningEffort;
+  /** Optional max tool turns override for the verification pass (default 6). */
+  readonly verifyMaxTurns?: number;
   readonly guidance?: string;
   readonly configPath?: string;
   readonly reviewerFilter?: string;
@@ -262,6 +288,10 @@ export type Config = {
   readonly timezone: string;
   readonly whipConfig?: WhipConfig;
   readonly maxTurns?: number;
+  /** Optional context compaction token threshold for built-in pi sessions (default 64,000). */
+  readonly compactionMaxTokens?: number;
+  /** Explicit LOUPE_COMPACTION_MAX_TOKENS override (wins over per-reviewer and per-leg config). */
+  readonly compactionMaxTokensOverride?: number;
   /** Opt-in type-check command, env-only (see build note). */
   readonly verifyCommand?: string;
   /** Optional glob list gating which reviewers await `verifyCommand`. */
@@ -371,6 +401,7 @@ export function loadConfig(
   const explicitVerifyHarnessName = asHarnessName(env.LOUPE_VERIFY_HARNESS);
   const explicitVerifyModel = env.LOUPE_VERIFY_MODEL;
   const explicitVerifyReasoning = asReasoning(env.LOUPE_VERIFY_REASONING);
+  const explicitVerifyMaxTurns = asVerifyMaxTurns(env.LOUPE_VERIFY_MAX_TURNS);
   const explicitProfile = asProfile(env.LOUPE_PROFILE);
   const explicitEnsembleModels = (() => {
     const fromEnv = env.LOUPE_ENSEMBLE.split(",")
@@ -393,6 +424,9 @@ export function loadConfig(
     return undefined;
   })();
   const explicitMaxTurns = asMaxTurns(env.LOUPE_MAX_TURNS);
+  const explicitCompactionMaxTokens = asCompactionMaxTokens(
+    env.LOUPE_COMPACTION_MAX_TOKENS,
+  );
   const explicitMaxComments = asMaxComments(env.LOUPE_MAX_COMMENTS);
   const explicitPriorComments = asPriorComments(env.LOUPE_PRIOR_COMMENTS);
   const explicitPromptCache = env.LOUPE_PROMPT_CACHE;
@@ -426,11 +460,17 @@ export function loadConfig(
     ...(explicitVerifyReasoning !== undefined
       ? { verifyReasoning: explicitVerifyReasoning }
       : {}),
+    ...(explicitVerifyMaxTurns !== undefined
+      ? { verifyMaxTurns: explicitVerifyMaxTurns }
+      : {}),
     ...(explicitProfile !== undefined ? { profile: explicitProfile } : {}),
     ...(explicitEnsembleModels !== undefined
       ? { ensembleModels: explicitEnsembleModels }
       : {}),
     ...(explicitMaxTurns !== undefined ? { maxTurns: explicitMaxTurns } : {}),
+    ...(explicitCompactionMaxTokens !== undefined
+      ? { compactionMaxTokens: explicitCompactionMaxTokens }
+      : {}),
     ...(explicitMaxComments !== undefined
       ? { maxComments: explicitMaxComments }
       : {}),
@@ -476,6 +516,7 @@ export function loadConfig(
     verifyHarnessName: explicitVerifyHarnessName ?? file.verifyHarness,
     verifyModel: explicitVerifyModel ?? file.verifyModel,
     verifyReasoning: explicitVerifyReasoning ?? file.verifyReasoning,
+    verifyMaxTurns: explicitVerifyMaxTurns ?? file.verifyMaxTurns,
     guidance: env.LOUPE_PROMPT_FILE
       ? readFileSync(inWorkspace(env.LOUPE_PROMPT_FILE), "utf8")
       : undefined,
@@ -494,6 +535,9 @@ export function loadConfig(
       .filter(Boolean),
     timezone: env.LOUPE_TIMEZONE ?? file.timezone ?? "UTC",
     maxTurns: explicitMaxTurns ?? file.maxTurns,
+    compactionMaxTokens:
+      explicitCompactionMaxTokens ?? file.compactionMaxTokens,
+    compactionMaxTokensOverride: explicitCompactionMaxTokens,
     // Env-only by design: verifyCommand executes a shell command in the runner,
     // and `file` is the PR-head .loupe.json (attacker-controlled on forks). It
     // must come from the base-controlled workflow env, never from head config.

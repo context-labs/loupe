@@ -28,6 +28,7 @@ import {
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  fetchReviewThreadsSnapshot,
   filterScopedPaths,
   findDuplicateEnsembleLeg,
   findingFingerprintMarker,
@@ -77,6 +78,7 @@ import {
   type PullRef,
   type ReviewDiagnostics,
   type ReviewResult,
+  type ReviewThreadsSnapshot,
   type ReviewerFindings,
   type SkipReason,
   type StreamingUpgradeAction,
@@ -104,6 +106,11 @@ import {
 type StreamingDedupEntry = PublishedFindingRecord & {
   readonly ownerReviewer: string;
   readonly ownerSlotIndex: number;
+};
+
+type DedupState = {
+  readonly entries: StreamingDedupEntry[];
+  requestedChangesSubmitted: boolean;
 };
 
 /** What one reviewer did: its result, or the failure that was reported on the PR. */
@@ -651,6 +658,7 @@ async function produceOne(
           octokit,
           ref,
           `⚠️ loupe · ${label} could not complete this review - ${reason.split("\n")[0]?.slice(0, 300)}\n\nSee the Actions run logs for details.`,
+          input.signal,
         );
       } catch (postErr) {
         logger.warn(`[${label}] could not post the failure comment`, {
@@ -1302,7 +1310,15 @@ export async function runReviews(
     if (runController.signal.aborted) {
       throw abortReasonAsError(runController.signal.reason);
     }
-    await publishCheckRunFailOpen(config, logger, opts, ctx, outcomes, false);
+    await publishCheckRunFailOpen(
+      config,
+      logger,
+      opts,
+      ctx,
+      outcomes,
+      false,
+      runController.signal,
+    );
     return outcomes;
   })();
   // Prevent unhandled rejection if signalAbortPromise settles before workPromise.
@@ -1326,6 +1342,7 @@ export async function runReviews(
         ctx,
         err.outcomes,
         true,
+        runController.signal,
       );
     }
     throw err;
@@ -1394,6 +1411,7 @@ async function startInProgressCheckRunFailOpen(
         {
           headSha,
           logger,
+          signal,
           ...(checkName ? { name: checkName } : {}),
           ...(config.commentScope ? { scope: config.commentScope } : {}),
           summary,
@@ -1502,9 +1520,8 @@ async function finalizeDanglingCheckRunFailOpen(
 }
 
 /**
- * Publish the native "Loupe Review" check run for a finished run. Never throws
- * and never changes the run's status: a token without `checks: write` (the
- * common case, and every fork PR) just logs and moves on.
+ * Publish the native "Loupe Review" check run. Propagate cancellation while
+ * treating checks API errors as optional.
  */
 async function publishCheckRunFailOpen(
   config: Config,
@@ -1513,6 +1530,7 @@ async function publishCheckRunFailOpen(
   ctx: CheckRunContext,
   outcomes: readonly ReviewerOutcome[],
   summaryFailed: boolean,
+  signal: AbortSignal,
 ): Promise<void> {
   if (opts.publishCheckRun === false || !ctx.octokit || ctx.checkRunFinalized) {
     return;
@@ -1550,6 +1568,7 @@ async function publishCheckRunFailOpen(
       outcomes,
       {
         logger,
+        signal,
         // Final gate: never annotate a head the PR has moved past, or a PR that
         // closed after the reviewers published (title-skip runs included).
         checkHead: (headSha) =>
@@ -1572,6 +1591,7 @@ async function publishCheckRunFailOpen(
         ...(config.commentScope ? { scope: config.commentScope } : {}),
       },
     );
+    signal.throwIfAborted();
     if (checkRunIdForPublish !== undefined) {
       if (res?.published) {
         ctx.checkRunFinalized = true;
@@ -1599,6 +1619,7 @@ async function publishCheckRunFailOpen(
       });
     }
   } catch (err: unknown) {
+    signal.throwIfAborted();
     logger.warn("Check run publication failed (fail-open)", {
       error: err instanceof Error ? err.message : String(err),
     });
@@ -1639,6 +1660,8 @@ async function runReviewsInner(
     verify: config.verify,
     whipConfig: config.whipConfig,
     maxTurns: config.maxTurns,
+    compactionMaxTokens: config.compactionMaxTokens,
+    verifyMaxTurns: config.verifyMaxTurns,
     verifyCommand:
       opts.agentic === false || opts.checkoutValid === false
         ? undefined
@@ -1786,6 +1809,8 @@ async function runReviewsInner(
           verifyModel: exp?.verifyModel ?? r.verifyModel ?? config.verifyModel,
           verifyReasoning:
             exp?.verifyReasoning ?? r.verifyReasoning ?? config.verifyReasoning,
+          verifyMaxTurns:
+            exp?.verifyMaxTurns ?? r.verifyMaxTurns ?? config.verifyMaxTurns,
           pathInstructions: r.pathInstructions,
           precedentsText: r.precedentsText ?? config.precedentsText,
           hotspots: r.hotspots ?? config.hotspots,
@@ -1794,6 +1819,13 @@ async function runReviewsInner(
           skills: [...new Set([...(r.skills ?? []), ...config.skills])],
           timezone: config.timezone,
           maxTurns: exp?.maxTurns ?? r.maxTurns ?? config.maxTurns,
+          compactionMaxTokens:
+            exp?.compactionMaxTokens ??
+            config.compactionMaxTokensOverride ??
+            r.compactionMaxTokens ??
+            config.compactionMaxTokens,
+          compactionMaxTokensOverride:
+            exp?.compactionMaxTokens ?? config.compactionMaxTokensOverride,
           maxComments: exp?.maxComments ?? r.maxComments ?? config.maxComments,
           inlineDiffMaxChars: r.inlineDiffMaxChars ?? config.inlineDiffMaxChars,
           sharding: r.sharding ?? config.sharding,
@@ -1839,6 +1871,11 @@ async function runReviewsInner(
         verifyHarnessName: config.verifyHarnessName,
         verifyModel: config.verifyModel,
         verifyReasoning: config.verifyReasoning,
+        verifyMaxTurns: config.verifyMaxTurns,
+        compactionMaxTokens: config.compactionMaxTokens,
+        compactionMaxTokensOverride:
+          config.explicitInputs?.compactionMaxTokens ??
+          config.compactionMaxTokensOverride,
         profile: config.profile,
         guidance: config.guidance,
         precedentsText: config.precedentsText,
@@ -2384,6 +2421,7 @@ async function runReviewsInner(
           );
         }
         for (const { index, entry, resetBaseline } of sweepEligible) {
+          signal.throwIfAborted();
           const reviewerKey = entry.input.reviewerName ?? "default";
           if (!reviewersWithOpenThreads.has(reviewerKey)) continue;
           try {
@@ -2399,6 +2437,7 @@ async function runReviewsInner(
                   ? "reviewer no longer triggered by this PR's changes"
                   : "file no longer changed in this PR",
                 headSha: prefetchedPull.headSha,
+                signal,
                 ...(config.commentScope
                   ? { commentScope: config.commentScope }
                   : {}),
@@ -2527,13 +2566,8 @@ async function runReviewsInner(
     const traceSlots: (ReviewerTrace | undefined)[] = inputs.map(
       () => undefined,
     );
-    const dedupState: {
-      readonly entries: StreamingDedupEntry[];
-      requestedChangesSubmitted: boolean;
-    } = {
-      entries: [],
-      requestedChangesSubmitted: false,
-    };
+    // A failed shared prefetch lets reviewers observe different PR heads.
+    const dedupByHead = new Map<string, DedupState>();
     let publishChain: Promise<void> = Promise.resolve();
     let queuedPublishes = 0;
     let summaryDirty = false;
@@ -2596,11 +2630,25 @@ async function runReviewsInner(
                 },
               };
             } else {
+              let dedupState = dedupByHead.get(producedReview.headSha);
+              if (!dedupState) {
+                dedupState = { entries: [], requestedChangesSubmitted: false };
+                dedupByHead.set(producedReview.headSha, dedupState);
+              }
               const hasDismissableItems =
                 producedReview.inline.length > 0 ||
                 producedReview.uncertain.length > 0 ||
                 producedReview.dropped.length > 0;
-              const publishResolved =
+              const shouldPrefetchPublishThreads =
+                hasDismissableItems &&
+                (config.priorComments ?? "resolve") === "resolve" &&
+                producedReview.refreshPaths?.size !== 0 &&
+                typeof sharedOctokit.graphql === "function" &&
+                typeof fetchReviewThreadsSnapshot === "function";
+              const readPublishResolved = async (
+                snapshot: ReviewThreadsSnapshot | undefined,
+                fallback: typeof prefetchedResolved,
+              ) =>
                 hasDismissableItems &&
                 typeof listResolvedLoupeFindings === "function"
                   ? await listResolvedLoupeFindings(
@@ -2612,6 +2660,7 @@ async function runReviewsInner(
                           ? { scope: config.commentScope }
                           : {}),
                         matchScopeExactly: true,
+                        ...(snapshot ? { prefetchedThreads: snapshot } : {}),
                       },
                     ).catch((err: unknown) => {
                       logger.debug(
@@ -2621,9 +2670,54 @@ async function runReviewsInner(
                             err instanceof Error ? err.message : String(err),
                         },
                       );
-                      return prefetchedResolved;
+                      return fallback;
                     })
-                  : prefetchedResolved;
+                  : fallback;
+
+              let publishReviewThreadsSnapshot = shouldPrefetchPublishThreads
+                ? await fetchReviewThreadsSnapshot(sharedOctokit, ref).catch(
+                    () => undefined,
+                  )
+                : undefined;
+              const snapshotHasResolved =
+                publishReviewThreadsSnapshot?.threads.some(
+                  (t) => t?.isResolved === true,
+                ) ?? false;
+              const snapshotHasOpen =
+                publishReviewThreadsSnapshot?.threads.some(
+                  (t) => t !== null && !t.isResolved,
+                ) ?? false;
+              let publishResolved = await readPublishResolved(
+                publishReviewThreadsSnapshot,
+                prefetchedResolved,
+              );
+              const refreshCoherentPublishSnapshot =
+                async (): Promise<void> => {
+                  if (!shouldPrefetchPublishThreads) return;
+                  const refreshed = await fetchReviewThreadsSnapshot(
+                    sharedOctokit,
+                    ref,
+                  ).catch(() => undefined);
+                  if (!refreshed) {
+                    publishReviewThreadsSnapshot = undefined;
+                    return;
+                  }
+                  publishReviewThreadsSnapshot = refreshed;
+                  publishResolved = await readPublishResolved(
+                    refreshed,
+                    publishResolved,
+                  );
+                };
+              // If the initial snapshot contained both resolved threads (which
+              // can trigger async collaborator permission lookups) and open
+              // threads, refresh BOTH `publishResolved` and
+              // `publishReviewThreadsSnapshot` from a single post-lookup
+              // snapshot so dismissal filtering and prior-thread reconciliation
+              // stay coherent without reposting or overwriting a concurrent
+              // `@loupe dismiss`.
+              if (snapshotHasResolved && snapshotHasOpen) {
+                await refreshCoherentPublishSnapshot();
+              }
 
               const singleReviewerModel =
                 producedReview.diagnostics.model &&
@@ -2745,6 +2839,7 @@ async function runReviewsInner(
               };
 
               let anyUpgradedToBlocker = false;
+              let anyStreamingUpgradeAttempted = false;
               const upgradedToBlockerOwnerSlots = new Set<number>();
               const knownPaths = [...producedReview.headPaths];
               for (const upgrade of upgrades) {
@@ -2806,12 +2901,15 @@ async function runReviewsInner(
                     formatFixCallout: true,
                   },
                 );
+                signal.throwIfAborted();
+                anyStreamingUpgradeAttempted = true;
                 try {
                   await updateReviewComment(
                     sharedOctokit,
                     ref,
                     upgrade.existing.commentId,
                     upgradedBody,
+                    signal,
                   );
                   const idx = dedupState.entries.findIndex(
                     (entry) =>
@@ -2872,9 +2970,13 @@ async function runReviewsInner(
                   restoreFailedUpgrade(upgrade);
                 }
               }
+              if (anyStreamingUpgradeAttempted) {
+                await refreshCoherentPublishSnapshot();
+              }
 
               const ensureUpgradeRequestChanges =
                 async (): Promise<boolean> => {
+                  signal.throwIfAborted();
                   if (
                     !anyUpgradedToBlocker ||
                     dedupState.requestedChangesSubmitted ||
@@ -2897,6 +2999,7 @@ async function runReviewsInner(
                         createdRequestChangesReviewIds.push(reviewId);
                       },
                       config.commentScope,
+                      signal,
                     );
                     if (sent) {
                       dedupState.requestedChangesSubmitted = true;
@@ -2927,6 +3030,9 @@ async function runReviewsInner(
               const publishInput: RunInput = {
                 ...input,
                 prefetchedResolved: publishResolved,
+                ...(publishReviewThreadsSnapshot
+                  ? { prefetchedReviewThreads: publishReviewThreadsSnapshot }
+                  : {}),
                 ...(mutableSuppressedFindings.length > 0
                   ? { suppressedFindings: mutableSuppressedFindings }
                   : {}),
@@ -2943,6 +3049,7 @@ async function runReviewsInner(
                 },
               };
 
+              signal.throwIfAborted();
               try {
                 const summaryBody = await publishReviewPullRequest(
                   publishInput,
@@ -2995,10 +3102,11 @@ async function runReviewsInner(
                     dedupState.requestedChangesSubmitted = true;
                   }
                 } else {
+                  const resolvedForFilter = publishResolved;
                   const afterDismissal =
-                    publishResolved && publishResolved.length > 0
+                    resolvedForFilter && resolvedForFilter.length > 0
                       ? mutableInline.filter(
-                          (f) => !isDismissedFinding(f, publishResolved),
+                          (f) => !isDismissedFinding(f, resolvedForFilter),
                         )
                       : mutableInline;
                   const postedInline = resultFromProduced(
@@ -3065,6 +3173,7 @@ async function runReviewsInner(
                   },
                 };
               } catch (err: unknown) {
+                signal.throwIfAborted();
                 if (publishMeta) {
                   const publishedFallbackModel =
                     diagnostics.model &&
@@ -3179,18 +3288,15 @@ async function runReviewsInner(
               reason: fresh.reason,
             });
           } else {
+            signal.throwIfAborted();
             try {
-              const progressiveOpts =
-                createdRequestChangesReviewIds.length > 0 || config.commentScope
-                  ? {
-                      ...(createdRequestChangesReviewIds.length > 0
-                        ? { createdReviewIds: createdRequestChangesReviewIds }
-                        : {}),
-                      ...(config.commentScope
-                        ? { scope: config.commentScope }
-                        : {}),
-                    }
-                  : undefined;
+              const progressiveOpts = {
+                signal,
+                ...(createdRequestChangesReviewIds.length > 0
+                  ? { createdReviewIds: createdRequestChangesReviewIds }
+                  : {}),
+                ...(config.commentScope ? { scope: config.commentScope } : {}),
+              };
               await upsertCombinedSummary(
                 sharedOctokit,
                 ref,
@@ -3202,9 +3308,10 @@ async function runReviewsInner(
                     ? { scope: config.commentScope }
                     : undefined,
                 ),
-                ...(progressiveOpts ? [progressiveOpts] : []),
+                progressiveOpts,
               );
             } catch (err: unknown) {
+              signal.throwIfAborted();
               logger.warn("Progressive combined summary upsert failed", {
                 reviewer: label,
                 error: err instanceof Error ? err.message : String(err),
@@ -3407,6 +3514,7 @@ async function runReviewsInner(
       ),
       refreshResolvedPromise,
     ]);
+    signal.throwIfAborted();
 
     const activeOutcomes: { index: number; outcome: ReviewerOutcome }[] = [];
     const publishableActive: typeof activeProduced = [];
@@ -3510,6 +3618,7 @@ async function runReviewsInner(
           }
         },
       };
+      signal.throwIfAborted();
       try {
         const summaryBody = await publishReviewPullRequest(
           publishInput,
@@ -3542,6 +3651,7 @@ async function runReviewsInner(
           ...(publishMeta ? { publishMeta } : {}),
         };
       } catch (err: unknown) {
+        signal.throwIfAborted();
         // Publishing failed after a successful produce. Report it as a failed
         // outcome so the combined summary surfaces it, without re-running the
         // reviewer (the model calls already succeeded).
@@ -3577,10 +3687,10 @@ async function runReviewsInner(
       // suppresses duplicates or upgrades severities in place.
       const remaining = [...publishableActive];
       const batchOutcomeSlots = new Map<number, ReviewerOutcome>();
-      const batchDedupState: {
-        readonly entries: StreamingDedupEntry[];
-        requestedChangesSubmitted: boolean;
-      } = { entries: [], requestedChangesSubmitted: false };
+      const batchDedupState: DedupState = {
+        entries: [],
+        requestedChangesSubmitted: false,
+      };
       let loggedInitialDedup = false;
 
       const isBatchResolvedMidRun = (
@@ -3953,12 +4063,14 @@ async function runReviewsInner(
                 formatFixCallout: true,
               },
             );
+            signal.throwIfAborted();
             try {
               await updateReviewComment(
                 sharedOctokit,
                 ref,
                 upgrade.existing.commentId,
                 upgradedBody,
+                signal,
               );
               const idx = batchDedupState.entries.findIndex(
                 (entry) =>
@@ -4014,6 +4126,7 @@ async function runReviewsInner(
 
           const ensureBatchUpgradeRequestChanges =
             async (): Promise<boolean> => {
+              signal.throwIfAborted();
               if (
                 !anyUpgradedToBlocker ||
                 batchDedupState.requestedChangesSubmitted ||
@@ -4036,6 +4149,7 @@ async function runReviewsInner(
                     createdRequestChangesReviewIds.push(reviewId);
                   },
                   config.commentScope,
+                  signal,
                 );
                 if (sent) {
                   batchDedupState.requestedChangesSubmitted = true;
@@ -4176,6 +4290,7 @@ async function runReviewsInner(
     return outcomes;
   }
 
+  signal.throwIfAborted();
   let combinedSummaryBody: string | undefined;
   let summaryScanTruncated = false;
   try {
@@ -4188,6 +4303,7 @@ async function runReviewsInner(
         config.commentScope ? { scope: config.commentScope } : undefined,
       ),
       {
+        signal,
         createdReviewIds: createdRequestChangesReviewIds,
         ...(config.commentScope ? { scope: config.commentScope } : {}),
         onPreparedBody: (body) => {
@@ -4202,6 +4318,7 @@ async function runReviewsInner(
       summaryScanTruncated = Boolean(upserted.truncated);
     }
   } catch (err) {
+    signal.throwIfAborted();
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.
     if (combinedSummaryBody !== undefined) {
@@ -4289,7 +4406,9 @@ async function runReviewsInner(
       runHeadSha &&
       (!prefetchedPull?.headSha || prefetchedPull.headSha === runHeadSha)
     ) {
+      signal.throwIfAborted();
       await dismissStaleLoupeRequestChanges(sharedOctokit, ref, logger, {
+        signal,
         runHeadSha,
         hasActiveBlockers,
         degraded,

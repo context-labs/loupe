@@ -2,7 +2,7 @@
   "name": "loupe",
   "private": true,
   "type": "module",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "workspaces": ["packages/*"],
   "scripts": {
     "format": "oxfmt --check \"**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}\"",
@@ -20,7 +20,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "@types/picomatch": "^4.0.3",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",

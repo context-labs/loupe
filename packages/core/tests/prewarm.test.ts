@@ -473,6 +473,207 @@ describe("prewarmSharedPrefixes and PrefixPrewarmCoordinator", () => {
     expect(events[1]).toBe("prewarm-end");
     expect(events.slice(2).sort()).toEqual(["r1-go", "r2-go"]);
   });
+
+  it("releases promptCacheKeyMode=disabled sessions immediately without waiting on barrier timeout", async () => {
+    const logger = makeLogger();
+    const coordinator = createPrefixPrewarmCoordinator(["disabled", "slow"], {
+      logger,
+      barrierTimeoutMs: 5_000,
+    });
+    const prewarmSpy = vi.fn(async () => {});
+    const started = Date.now();
+    await coordinator.register("disabled", [
+      {
+        harnessName: "pi",
+        model: "google/gemini-3-pro-preview",
+        sharedPrefixHash: "hash-disabled",
+        promptCacheKeyMode: "disabled",
+        prewarm: prewarmSpy,
+      },
+    ]);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(250);
+    expect(prewarmSpy).not.toHaveBeenCalled();
+    coordinator.leave("slow");
+  });
+
+  it("triggers group prewarm as soon as the 2nd participant arrives without waiting for a slow 3rd participant", async () => {
+    const logger = makeLogger();
+    const coordinator = createPrefixPrewarmCoordinator(
+      ["r1", "r2", "slow-r3"],
+      {
+        logger,
+        barrierTimeoutMs: 5_000,
+      },
+    );
+    const prewarmSpy = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const started = Date.now();
+    await Promise.all([
+      coordinator.register("r1", [
+        {
+          harnessName: "pi",
+          model: "anthropic/claude-opus-4-6",
+          sharedPrefixHash: "shared-fast-hash",
+          prewarm: prewarmSpy,
+        },
+      ]),
+      coordinator.register("r2", [
+        {
+          harnessName: "pi",
+          model: "anthropic/claude-opus-4-6",
+          sharedPrefixHash: "shared-fast-hash",
+          prewarm: prewarmSpy,
+        },
+      ]),
+    ]);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(500);
+    expect(prewarmSpy).toHaveBeenCalledTimes(1);
+    coordinator.leave("slow-r3");
+  });
+
+  it("does not trigger a stale prewarm when a second participant arrives after barrier timeout", async () => {
+    const logger = makeLogger();
+    const coordinator = createPrefixPrewarmCoordinator(["early", "late"], {
+      logger,
+      barrierTimeoutMs: 25,
+    });
+    const earlyPrewarm = vi.fn(async () => {});
+    const latePrewarm = vi.fn(async () => {});
+
+    // Early arrives alone and times out without warming.
+    await coordinator.register("early", [
+      {
+        harnessName: "pi",
+        model: "anthropic/claude-opus-4-6",
+        sharedPrefixHash: "stale-hash",
+        prewarm: earlyPrewarm,
+      },
+    ]);
+    expect(earlyPrewarm).not.toHaveBeenCalled();
+
+    // Late arrives after barrier opened with only 1 session: must NOT trigger early's stale prewarm.
+    await coordinator.register("late", [
+      {
+        harnessName: "pi",
+        model: "anthropic/claude-opus-4-6",
+        sharedPrefixHash: "stale-hash",
+        prewarm: latePrewarm,
+      },
+    ]);
+    expect(earlyPrewarm).not.toHaveBeenCalled();
+    expect(latePrewarm).not.toHaveBeenCalled();
+  });
+
+  it("defers first-pass merge-base lookup off the LLM launch critical path and still persists nextPatchState", async () => {
+    const workdir = makeWorkdir();
+    const gitExec = (cwd: string, args: string[]) =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      }).trim();
+    const origin = makeWorkdir();
+    gitExec(origin, ["init", "-b", "main"]);
+    writeFileSync(join(origin, "a.ts"), "export const a = 1;\n");
+    gitExec(origin, ["add", "."]);
+    gitExec(origin, ["commit", "-m", "base"]);
+    const baseSha = gitExec(origin, ["rev-parse", "HEAD"]);
+    writeFileSync(join(origin, "a.ts"), "export const a = 2;\n");
+    gitExec(origin, ["add", "."]);
+    gitExec(origin, ["commit", "-m", "head"]);
+    const headSha = gitExec(origin, ["rev-parse", "HEAD"]);
+    gitExec(workdir, ["clone", "--depth=1", `file://${origin}`, "."]);
+
+    const events: string[] = [];
+    let releaseCompare: (() => void) | undefined;
+    const compareGate = new Promise<void>((resolve) => {
+      releaseCompare = resolve;
+    });
+    const compareCommits = vi.fn(async () => {
+      events.push("compare-start");
+      await compareGate;
+      events.push("compare-end");
+      return { data: { merge_base_commit: { sha: baseSha } } };
+    });
+
+    const fakeOctokit = {
+      repos: { compareCommits },
+    };
+    const pull: PullContext = {
+      title: "Deferred first-pass git",
+      description: "",
+      baseSha,
+      headSha,
+      files: [
+        {
+          path: "a.ts",
+          patch:
+            "@@ -1,1 +1,1 @@\n-export const a = 1;\n+export const a = 2;\n",
+        },
+      ],
+      filesTruncated: false,
+      headPaths: new Set(["a.ts"]),
+    };
+    const history: PullHistory = {
+      self: "loupe[bot]",
+      issueComments: [],
+      reviews: Promise.resolve([]),
+    };
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async () => {
+        events.push("llm-start");
+        // Release compareCommits only after LLM has already started!
+        releaseCompare?.();
+        return JSON.stringify({
+          summary: "Clean.",
+          findings: [],
+          concerns: [],
+        });
+      },
+    };
+    const runCache = createReviewRunCache();
+    try {
+      const produced = await produceReview({
+        octokit: fakeOctokit as never,
+        ref: { owner: "acme", repo: "app", pull_number: 1 },
+        prefetchedPull: pull,
+        prefetchedHistory: history,
+        prefetchedResolved: [],
+        harness,
+        harnessEnv: {},
+        conventionPaths: [],
+        workdir,
+        verifiedHeadSha: headSha,
+        model: "anthropic/claude-opus-4-6",
+        reviewerName: "code",
+        verify: false,
+        hotspots: false,
+        incremental: { patchIdSkip: "on" },
+        runCache,
+        logger: makeLogger(),
+      });
+      expect(events.indexOf("llm-start")).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf("compare-end")).toBeGreaterThan(
+        events.indexOf("llm-start"),
+      );
+      expect(produced.patchState?.baseSha).toBe(baseSha);
+      expect(produced.patchState?.filePatchIds["a.ts"]).toBeTruthy();
+    } finally {
+      runCache.dispose?.();
+    }
+  });
 });
 
 describe("produceLocalReview shared-prefix and pre-warm integration", () => {

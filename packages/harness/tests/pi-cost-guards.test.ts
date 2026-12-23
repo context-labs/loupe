@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_COMPACTION_KEEP_RECENT_TURNS,
   DEFAULT_COMPACTION_MAX_TOKENS,
+  applyOpenRouterThinkingBudgetPayload,
   compactPiContextWithWatermark,
   estimatePiContextTokens,
   piHarness,
@@ -797,5 +798,704 @@ describe("pi thinking-limit recovery stays on the same model", () => {
       "switching pi harness to fallback model",
       expect.anything(),
     );
+  });
+
+  it("bounds dynamic-default Google models across all levels so pi-ai never emits unbounded thinkingBudget=-1", async () => {
+    const geminiProLatest = resolvePiModel("google/gemini-pro-latest", {
+      env: { GEMINI_API_KEY: "gemini-test-key-1234567890" },
+    }).model;
+    const budgets = thinkingBudgetsForCharLimit(60_000, geminiProLatest);
+    expect(budgets).toEqual({
+      minimal: 128,
+      low: 2_048,
+      medium: 8_192,
+      high: 15_000,
+    });
+    // Generous guard (>= 32,768 tokens) preserves native dynamic thinking (-1) instead of capping lower levels.
+    expect(
+      thinkingBudgetsForCharLimit(200_000, geminiProLatest),
+    ).toBeUndefined();
+
+    // Bedrock adaptive Claude models are effort-based, not token-budget models: tight guard must still step high -> low.
+    const bedrockAdaptive = {
+      id: "us.anthropic.claude-opus-4-6-v1:0",
+      name: "Claude Opus 4.6",
+      api: "bedrock-converse-stream" as const,
+      provider: "amazon-bedrock",
+      baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+      reasoning: true,
+      input: ["text"] as const,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 64_000,
+    } as unknown as Model<Api>;
+    const tightBedrockBudgets = thinkingBudgetsForCharLimit(
+      4_096,
+      bedrockAdaptive,
+    );
+    expect(
+      thinkingLimitStepDownLevel(bedrockAdaptive, "high", tightBedrockBudgets),
+    ).toBe("low");
+
+    // Verify pi-ai serializes positive thinkingBudget instead of -1 on gemini-pro-latest.
+    const catalog = builtinModels();
+    let captured: Record<string, unknown> | undefined;
+    const stream = catalog.streamSimple(
+      geminiProLatest,
+      {
+        messages: [{ role: "user", content: "ping", timestamp: 1 }],
+      },
+      {
+        apiKey: "gemini-test-key-1234567890",
+        reasoning: "high",
+        ...(budgets ? { thinkingBudgets: budgets } : {}),
+        onPayload: (payload) => {
+          captured = payload as Record<string, unknown>;
+          throw new Error("stop-before-network");
+        },
+      },
+    );
+    await stream.result().catch(() => undefined);
+    expect(
+      (
+        captured?.["config"] as {
+          thinkingConfig?: { thinkingBudget?: number };
+        }
+      )?.thinkingConfig?.thinkingBudget,
+    ).toBe(15_000);
+  });
+
+  it("aligns OpenRouter Gemini 2.5 reasoning.max_tokens with OpenRouter effort ratios without mutating generous guards or Gemini 3+ models", async () => {
+    const orGemini25 = resolvePiModel("openrouter/google/gemini-2.5-pro", {
+      env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+    }).model;
+    // OpenRouter Gemini 2.5 Pro has maxTokens=32,768: effort medium=16,384 (>15k) and high=26,214 (>15k).
+    const budgets = thinkingBudgetsForCharLimit(60_000, orGemini25);
+    expect(budgets).toEqual({ high: 15_000, medium: 15_000 });
+
+    const rewrittenHigh = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 65_536,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      budgets,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewrittenHigh.reasoning).toEqual({ max_tokens: 15_000 });
+
+    // Medium effort on OpenRouter (50% of max_tokens) also gets capped to 15,000.
+    const rewrittenMedium = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 65_536,
+        reasoning: { effort: "medium" },
+      },
+      orGemini25,
+      "medium",
+      budgets,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewrittenMedium.reasoning).toEqual({ max_tokens: 15_000 });
+
+    // Low effort on flash-lite (maxTokens=65,535 -> 20% = 13,107): untouched at 60k guard, capped at 40k guard (10,000).
+    const orGemini25FlashLite = resolvePiModel(
+      "openrouter/google/gemini-2.5-flash-lite",
+      { env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" } },
+    ).model;
+    const flashLite60k = thinkingBudgetsForCharLimit(
+      60_000,
+      orGemini25FlashLite,
+    );
+    expect(flashLite60k).toEqual({ high: 15_000, medium: 15_000 });
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini25FlashLite.id,
+          max_tokens: 65_535,
+          reasoning: { effort: "low" },
+        },
+        orGemini25FlashLite,
+        "low",
+        flashLite60k,
+      ),
+    ).toBeUndefined();
+
+    const flashLite40k = thinkingBudgetsForCharLimit(
+      40_000,
+      orGemini25FlashLite,
+    );
+    expect(flashLite40k).toEqual({
+      high: 10_000,
+      medium: 10_000,
+      low: 10_000,
+    });
+    const rewrittenLow = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25FlashLite.id,
+        max_tokens: 65_535,
+        reasoning: { effort: "low" },
+      },
+      orGemini25FlashLite,
+      "low",
+      flashLite40k,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewrittenLow.reasoning).toEqual({ max_tokens: 10_000 });
+
+    // Tight 20k guard (5,000 tokens) also caps minimal effort (10% of 65,535 = 6,553 > 5,000).
+    const flashLite20k = thinkingBudgetsForCharLimit(
+      20_000,
+      orGemini25FlashLite,
+    );
+    expect(flashLite20k).toEqual({
+      high: 5_000,
+      medium: 5_000,
+      low: 5_000,
+      minimal: 5_000,
+    });
+    const rewrittenMinimal = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25FlashLite.id,
+        max_tokens: 65_535,
+        reasoning: { effort: "minimal" },
+      },
+      orGemini25FlashLite,
+      "minimal",
+      flashLite20k,
+    ) as { reasoning?: { effort?: string; max_tokens?: number } };
+    expect(rewrittenMinimal.reasoning).toEqual({ max_tokens: 5_000 });
+
+    // Small max_tokens (8,192 -> high effort = 6,553): untouched when 6,553 <= 15,000,
+    // capped when budget is 6,000, and clamped to answer headroom when max_tokens is 2,048.
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini25.id,
+          max_tokens: 8_192,
+          reasoning: { effort: "high" },
+        },
+        orGemini25,
+        "high",
+        budgets,
+      ),
+    ).toBeUndefined();
+
+    const cappedSmallMax = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 8_192,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      { high: 6_000 },
+    ) as { reasoning?: { max_tokens?: number } };
+    expect(cappedSmallMax.reasoning).toEqual({ max_tokens: 6_000 });
+
+    const clampedHeadroom = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 2_048,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      { high: 1_500 },
+    ) as { reasoning?: { max_tokens?: number } };
+    expect(clampedHeadroom.reasoning).toEqual({ max_tokens: 1_024 });
+
+    // Skips rewriting when answer reserve cannot fit model's minimal budget (512 for flash-lite).
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini25FlashLite.id,
+          max_tokens: 1_200,
+          reasoning: { effort: "high" },
+        },
+        orGemini25FlashLite,
+        "high",
+        { high: 600 },
+      ),
+    ).toBeUndefined();
+
+    // Generous guard (undefined budgets) leaves effort untouched.
+    expect(thinkingBudgetsForCharLimit(200_000, orGemini25)).toBeUndefined();
+    const untouchedGenerous = applyOpenRouterThinkingBudgetPayload(
+      {
+        model: orGemini25.id,
+        max_tokens: 65_536,
+        reasoning: { effort: "high" },
+      },
+      orGemini25,
+      "high",
+      undefined,
+    );
+    expect(untouchedGenerous).toBeUndefined();
+
+    // Non-2.5 OpenRouter Gemini (3.x thinkingLevel model) is untouched.
+    const orGemini3 = resolvePiModel("openrouter/google/gemini-3-pro-preview", {
+      env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+    }).model;
+    expect(
+      applyOpenRouterThinkingBudgetPayload(
+        {
+          model: orGemini3.id,
+          max_tokens: 65_536,
+          reasoning: { effort: "high" },
+        },
+        orGemini3,
+        "high",
+        { high: 15_000 },
+      ),
+    ).toBeUndefined();
+
+    // End-to-end: piHarness passes onPayload that rewrites OpenRouter Gemini 2.5 reasoning.
+    const workdir = makeTempDir("loupe-or-gemini25-");
+    let transformedPayload: unknown;
+    const streamFn: StreamFn = (model, _context, options) => {
+      transformedPayload = options?.onPayload?.(
+        { model: model.id, reasoning: { effort: "medium" } },
+        model,
+      );
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() =>
+        pushDone(
+          stream,
+          makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+        ),
+      );
+      return stream;
+    };
+    await piHarness({ streamFn, maxTurnThinkingChars: 60_000 }).review(
+      makeHarnessContext(workdir, {
+        model: "openrouter/google/gemini-2.5-pro",
+        agentic: false,
+        reasoning: "medium",
+        env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+      }),
+    );
+    expect(await transformedPayload).toEqual({
+      model: orGemini25.id,
+      reasoning: { max_tokens: 15_000 },
+    });
+  });
+});
+
+describe("pi compaction accounting, actual-usage estimation, and break-even hysteresis", () => {
+  it("keeps watermark, sessionCompactions, and read cache untouched on a no-op compaction (foldedCount === 0)", async () => {
+    // 1. Unit check: tiny tool results never fold -> foldedCount === 0, watermark unchanged.
+    const tiny = transcript(4, 20);
+    const noop = compactPiContextWithWatermark(tiny, {
+      contextWindow: 1_000_000,
+      maxTokensThreshold: 10,
+      keepRecentTurns: 2,
+    });
+    expect(noop.foldedCount).toBe(0);
+    expect(noop.foldedToolCallIds).toEqual([]);
+    expect(noop.estimatedSavedTokens).toBe(0);
+    expect(noop.compactedUpToIndex).toBe(0);
+    expect(noop.messages).toEqual(tiny);
+
+    // 2. Live harness check: tiny reads that cannot fold never increment
+    // sessionCompactions and never invalidate cached reads.
+    const workdir = makeTempDir("loupe-pi-noop-compact-");
+    writeFileSync(join(workdir, "small.ts"), "export const x = 1;\n");
+    writeFileSync(join(workdir, "small2.ts"), "export const y = 2;\n");
+    const logger = makeLogger();
+    let turn = 0;
+    let rereadText = "";
+    const streamFn: StreamFn = (model, context) => {
+      turn += 1;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        if (turn === 1) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "s1",
+                  name: "read_file",
+                  arguments: { path: "small.ts" },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        if (turn === 2) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "s2",
+                  name: "read_file",
+                  arguments: { path: "small2.ts" },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        if (turn === 3) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "s3",
+                  name: "read_file",
+                  arguments: { path: "small.ts" },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        const lastTool = [...context.messages]
+          .reverse()
+          .find((m) => m.role === "toolResult");
+        rereadText = textOfToolResult(lastTool);
+        pushDone(
+          stream,
+          makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+        );
+      });
+      return stream;
+    };
+
+    const res = await piHarness({
+      streamFn,
+      compactionKeepRecentTurns: 1,
+      compactionMaxTokens: 10,
+    }).review(
+      makeHarnessContext(workdir, { agentic: true, maxTurns: 6, logger }),
+    );
+    expect(res).toBe("ok");
+    expect(rereadText).toContain("[unchanged; already read earlier");
+    const summaryCall = logger.info.mock.calls.find(
+      ([msg]) => msg === "pi session complete",
+    );
+    expect(summaryCall?.[1]?.compactions).toBeUndefined();
+  });
+
+  it("uses actual prompt tokens (input + cacheRead + cacheWrite + new-message delta) and avoids premature char-overestimate compaction", async () => {
+    const workdir = makeTempDir("loupe-pi-actual-usage-");
+    // Each file is ~40,000 chars (~11.4k char-estimated tokens). 6 files = ~69k char-est.
+    const line = `export const line = "${"a".repeat(80)}"; // `;
+    const bigBody = Array.from({ length: 380 }, (_, i) => `${line}${i}`).join(
+      "\n",
+    );
+    for (let i = 1; i <= 6; i++) {
+      writeFileSync(join(workdir, `f${i}.ts`), bigBody);
+    }
+
+    const snapshots: AgentMessage[][] = [];
+    let turn = 0;
+    const streamFn: StreamFn = (model, context) => {
+      turn += 1;
+      snapshots.push(context.messages.map((m) => structuredClone(m)));
+      const stream = createAssistantMessageEventStream();
+      // Report realistic BPE prompt tokens lower than char/3.5 overestimate
+      // (about 7,500 tokens per file instead of 11,500, still well above the
+      // 25% plausibility floor): 5 files = 37,500 actual tokens, well below 64k!
+      const actualPrompt = Math.max(1_000, (turn - 1) * 7_500 + 1_000);
+      const makeUsageMsg = (
+        content: AssistantMessage["content"],
+        stopReason: AssistantMessage["stopReason"],
+      ): AssistantMessage => ({
+        ...makeAssistantMessage(model, content, stopReason),
+        usage: {
+          input: Math.floor(actualPrompt * 0.4),
+          output: 50,
+          cacheRead: Math.floor(actualPrompt * 0.6),
+          cacheWrite: 0,
+          totalTokens: actualPrompt + 50,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+      });
+      queueMicrotask(() => {
+        if (turn <= 6) {
+          pushDone(
+            stream,
+            makeUsageMsg(
+              [
+                {
+                  type: "toolCall",
+                  id: `u-${turn}`,
+                  name: "read_file",
+                  arguments: { path: `f${turn}.ts` },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        pushDone(
+          stream,
+          makeUsageMsg([{ type: "text", text: "done" }], "stop"),
+        );
+      });
+      return stream;
+    };
+
+    const res = await piHarness({ streamFn }).review(
+      makeHarnessContext(workdir, { agentic: true, maxTurns: 10 }),
+    );
+    expect(res).toBe("done");
+    // Turn 7 has char estimate > 64k (~69k), yet actual observed prompt tokens
+    // (~38.5k + ~11.4k delta = ~50k) are below 64k so no compaction fired.
+    const finalSnap = snapshots[6]!;
+    expect(estimatePiContextTokens(finalSnap)).toBeGreaterThan(64_000);
+    const compactedCount = finalSnap.filter((m) =>
+      textOfToolResult(m).startsWith("[compacted tool_result "),
+    ).length;
+    expect(compactedCount).toBe(0);
+  });
+
+  it("skips discretionary folds that fail cache break-even hysteresis, but forces mandatory folds near contextWindow ceiling", () => {
+    // 4 turns of 2,000-char results (~580 tokens each). Folding turns 1..2 saves ~1,100 tokens.
+    const msgs = transcript(4, 2_000);
+    // Discretionary trigger (observedPromptTokens = 5,000 >= maxTokensThreshold = 4,000),
+    // but large cached prefix (40,000 tokens) and only 2 remaining turns -> break-even fails!
+    const skipped = compactPiContextWithWatermark(msgs, {
+      contextWindow: 200_000,
+      maxTokensThreshold: 4_000,
+      keepRecentTurns: 2,
+      observedPromptTokens: 5_000,
+      cachedPrefixTokens: 40_000,
+      cachedMessageCount: msgs.length,
+      remainingTurns: 2,
+    });
+    expect(skipped.foldedCount).toBe(0);
+    expect(skipped.compactedUpToIndex).toBe(0);
+
+    // Same transcript with small cached prefix and many remaining turns -> breaks even and folds!
+    const folded = compactPiContextWithWatermark(msgs, {
+      contextWindow: 200_000,
+      maxTokensThreshold: 4_000,
+      keepRecentTurns: 2,
+      observedPromptTokens: 5_000,
+      cachedPrefixTokens: 500,
+      cachedMessageCount: msgs.length,
+      remainingTurns: 10,
+    });
+    expect(folded.foldedCount).toBe(2);
+    expect(folded.foldedToolCallIds).toEqual(["call-1", "call-2"]);
+    expect(folded.estimatedSavedTokens).toBeGreaterThan(500);
+    expect(folded.compactedUpToIndex).toBe(5);
+
+    // Mandatory safety ceiling (observedPromptTokens >= contextWindow - outputReserve - safetyMargin)
+    // ALWAYS folds even when cached prefix is huge and remainingTurns is 1!
+    const mandatory = compactPiContextWithWatermark(msgs, {
+      contextWindow: 20_000,
+      outputReserve: 4_000,
+      safetyMargin: 2_000,
+      maxTokensThreshold: 100_000,
+      keepRecentTurns: 2,
+      observedPromptTokens: 14_500,
+      cachedPrefixTokens: 14_000,
+      cachedMessageCount: msgs.length,
+      remainingTurns: 1,
+    });
+    expect(mandatory.foldedCount).toBe(2);
+    expect(mandatory.foldedToolCallIds).toEqual(["call-1", "call-2"]);
+  });
+
+  it("honors ctx.compactionMaxTokens and whipConfig.modelOverrides compactionMaxTokens in live piHarness", async () => {
+    const workdir = makeTempDir("loupe-pi-compact-override-");
+    const body = Array.from(
+      { length: 40 },
+      (_, i) => `export const v${i} = "${"z".repeat(45)}";`,
+    ).join("\n");
+    for (let i = 1; i <= 4; i++) {
+      writeFileSync(join(workdir, `m${i}.ts`), body);
+    }
+
+    const runWith = async (overrides: Partial<HarnessContext>) => {
+      let turn = 0;
+      let sawCompacted = false;
+      const streamFn: StreamFn = (model, context) => {
+        turn += 1;
+        sawCompacted ||= context.messages.some((m) =>
+          textOfToolResult(m).startsWith("[compacted tool_result "),
+        );
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (turn <= 4) {
+            pushDone(
+              stream,
+              makeAssistantMessage(
+                model,
+                [
+                  {
+                    type: "toolCall",
+                    id: `o${turn}`,
+                    name: "read_file",
+                    arguments: { path: `m${turn}.ts` },
+                  },
+                ],
+                "toolUse",
+              ),
+            );
+            return;
+          }
+          pushDone(
+            stream,
+            makeAssistantMessage(model, [{ type: "text", text: "ok" }], "stop"),
+          );
+        });
+        return stream;
+      };
+      await piHarness({
+        streamFn,
+        compactionKeepRecentTurns: 1,
+      }).review(
+        makeHarnessContext(workdir, {
+          agentic: true,
+          maxTurns: 8,
+          ...overrides,
+        }),
+      );
+      return sawCompacted;
+    };
+
+    // High threshold via ctx.compactionMaxTokens prevents compaction; low threshold triggers it.
+    expect(await runWith({ compactionMaxTokens: 50_000 })).toBe(false);
+    expect(await runWith({ compactionMaxTokens: 1_500 })).toBe(true);
+
+    // Model override triggers compaction when ctx.compactionMaxTokens is unset.
+    expect(
+      await runWith({
+        whipConfig: {
+          provider: {
+            name: "p",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["m"],
+          modelOverrides: {
+            "anthropic/claude-opus-4-6": { compactionMaxTokens: 1_500 },
+          },
+        },
+      }),
+    ).toBe(true);
+  });
+
+  it("re-evaluates compaction on fallback switch even when fallback model has equal contextWindow", async () => {
+    const workdir = makeTempDir("loupe-pi-fallback-equal-window-");
+    const body = Array.from(
+      { length: 40 },
+      (_, i) => `export const f${i} = "${"q".repeat(45)}";`,
+    ).join("\n");
+    for (let i = 1; i <= 3; i++) {
+      writeFileSync(join(workdir, `f${i}.ts`), body);
+    }
+
+    let turn = 0;
+    let sawCompactedOnPrimary = false;
+    let sawCompactedOnFallback = false;
+    const seenModels: string[] = [];
+
+    const streamFn: StreamFn = (model, context) => {
+      turn += 1;
+      seenModels.push(model.id);
+      const hasCompacted = context.messages.some((m) =>
+        textOfToolResult(m).startsWith("[compacted tool_result "),
+      );
+      if (model.id === "custom/primary") {
+        sawCompactedOnPrimary ||= hasCompacted;
+      } else if (model.id === "custom/fallback") {
+        sawCompactedOnFallback ||= hasCompacted;
+      }
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        if (turn <= 3) {
+          pushDone(
+            stream,
+            makeAssistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: `fb${turn}`,
+                  name: "read_file",
+                  arguments: { path: `f${turn}.ts` },
+                },
+              ],
+              "toolUse",
+            ),
+          );
+          return;
+        }
+        if (model.id === "custom/primary") {
+          const errMsg: AssistantMessage = {
+            ...makeAssistantMessage(model, [], "error"),
+            errorMessage: "HTTP 503 service unavailable",
+          };
+          stream.push({ type: "error", reason: "error", error: errMsg });
+          return;
+        }
+        pushDone(
+          stream,
+          makeAssistantMessage(
+            model,
+            [{ type: "text", text: "done on fallback" }],
+            "stop",
+          ),
+        );
+      });
+      return stream;
+    };
+
+    const reply = await piHarness({
+      streamFn,
+      maxTurnRetries: 0,
+      compactionKeepRecentTurns: 1,
+    }).review(
+      makeHarnessContext(workdir, {
+        agentic: true,
+        maxTurns: 8,
+        model: "custom/primary",
+        whipConfig: {
+          provider: {
+            name: "gw",
+            baseUrl: "https://example.com/v1",
+            apiKeyEnv: "TEST_KEY",
+          },
+          models: ["custom/primary", "custom/fallback"],
+          fallbackModels: ["custom/fallback"],
+          modelOverrides: {
+            "custom/primary": {
+              contextWindow: 128_000,
+              compactionMaxTokens: 50_000,
+            },
+            // Same contextWindow as primary, but stricter compactionMaxTokens.
+            "custom/fallback": {
+              contextWindow: 128_000,
+              compactionMaxTokens: 1_500,
+            },
+          },
+        },
+        env: { TEST_KEY: "sk-test" },
+      }),
+    );
+
+    expect(reply).toBe("done on fallback");
+    expect(seenModels).toContain("custom/primary");
+    expect(seenModels).toContain("custom/fallback");
+    expect(sawCompactedOnPrimary).toBe(false);
+    expect(sawCompactedOnFallback).toBe(true);
   });
 });

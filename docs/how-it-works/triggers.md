@@ -6,7 +6,7 @@ Two workflows, one action. They are separate files so neither shows as a perpetu
 | Workflow | Event | Runs when | Permissions |
 | --- | --- | --- | --- |
 | review | `pull_request`: opened, synchronize, reopened, ready_for_review | PR is not a draft, its branch belongs to this repository, and any optional `paths` filter matches | `id-token: write`, `pull-requests: write`, `contents: read` (optional `contents: write` if you want `GITHUB_TOKEN` to auto-resolve threads via GraphQL `resolveReviewThread`), optional `checks: write` ([Check run](./github-objects.md#check-run)) |
-| chat | `issue_comment`, `pull_request_review_comment` (created) | Comment is on a PR, contains `@loupe`, and its author is an owner, member, or collaborator | `id-token: write`, `pull-requests: write`, `contents: write` (for `@loupe fix`), optional `checks: write` ([Check run](./github-objects.md#check-run)) |
+| chat | `issue_comment`, `pull_request_review_comment` (created) | Comment is on a PR, contains `@loupe`, is authored by a non-bot user, and the user has `admin`, `maintain`, or `write` repository permission (verified via `getCollaboratorPermissionLevel`) | `id-token: write`, `pull-requests: write`, `contents: write` (for `@loupe fix`), optional `checks: write` ([Check run](./github-objects.md#check-run)) |
 
 ## Decision flow
 
@@ -25,7 +25,7 @@ flowchart TD
     ISPR -->|no| S1
     ISPR -->|yes| M{Body contains @loupe?}
     M -->|no| S1
-    M -->|yes| A{Owner, member, or collaborator?}
+    M -->|yes| A{Non-bot with write/maintain/admin permission?}
     A -->|no| S1
     A -->|yes| Q[Queue behind any running chat job for this PR]
     Q --> CH[Chat job]

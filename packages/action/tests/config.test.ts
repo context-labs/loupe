@@ -674,4 +674,47 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("parses LOUPE_VERIFY_MAX_TURNS and LOUPE_COMPACTION_MAX_TOKENS with env -> file precedence and positive integer validation", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-compact-verify-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          verifyMaxTurns: 8,
+          compactionMaxTokens: 128_000,
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+      );
+      vi.stubEnv("GITHUB_TOKEN", "tok");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "7");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+
+      const fromFile = loadConfig();
+      expect(fromFile.verifyMaxTurns).toBe(8);
+      expect(fromFile.compactionMaxTokens).toBe(128_000);
+      expect(fromFile.explicitInputs?.verifyMaxTurns).toBeUndefined();
+      expect(fromFile.explicitInputs?.compactionMaxTokens).toBeUndefined();
+
+      vi.stubEnv("LOUPE_VERIFY_MAX_TURNS", "12");
+      vi.stubEnv("LOUPE_COMPACTION_MAX_TOKENS", "160000");
+      const fromEnv = loadConfig();
+      expect(fromEnv.verifyMaxTurns).toBe(12);
+      expect(fromEnv.compactionMaxTokens).toBe(160_000);
+      expect(fromEnv.explicitInputs?.verifyMaxTurns).toBe(12);
+      expect(fromEnv.explicitInputs?.compactionMaxTokens).toBe(160_000);
+
+      vi.stubEnv("LOUPE_VERIFY_MAX_TURNS", "0");
+      expect(() => loadConfig()).toThrow(/Invalid verify-max-turns/);
+
+      vi.stubEnv("LOUPE_VERIFY_MAX_TURNS", "12");
+      vi.stubEnv("LOUPE_COMPACTION_MAX_TOKENS", "-5");
+      expect(() => loadConfig()).toThrow(/Invalid compaction-max-tokens/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

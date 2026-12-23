@@ -141,6 +141,8 @@ type FakeGitHub = {
   priorSummaryBody?: string;
   /** Optional `changed_files` count on the PR (exceeding `files` marks truncation). */
   changedFiles?: number;
+  /** Optional GitHub compare status (e.g. `"behind"` or `"diverged"`). */
+  compareStatus?: string;
 };
 
 function fakeOctokit(gh: FakeGitHub) {
@@ -313,7 +315,10 @@ function fakeOctokit(gh: FakeGitHub) {
       compareCommits: vi.fn(async () => {
         if (gh.compare instanceof Error) throw gh.compare;
         return {
-          data: { files: (gh.compare ?? []).map((filename) => ({ filename })) },
+          data: {
+            ...(gh.compareStatus ? { status: gh.compareStatus } : {}),
+            files: (gh.compare ?? []).map((filename) => ({ filename })),
+          },
         };
       }),
     },
@@ -7427,4 +7432,142 @@ describe("scope-cleared vs no-delta reviewer runs", () => {
     expect(res.inline).toHaveLength(0);
     expect(res.diagnostics.outOfScopeDropped).toBe(2);
   });
+
+  it("does not silently skip review when a force-push rollback returns compare status behind with empty files", async () => {
+    const api = fakeOctokit({
+      priorSummarySha: SHA_A,
+      files: [{ filename: "svc/a.ts", patch: patchA }],
+      compare: [],
+      compareStatus: "behind",
+    });
+    const reviewSpy = vi.fn(async () =>
+      reviewJson([
+        {
+          path: "svc/a.ts",
+          line: 2,
+          severity: "blocker",
+          title: "Reintroduced auth bypass",
+          body: "Force-push rollback restored the missing auth guard.",
+        },
+      ]),
+    );
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: reviewSpy,
+    };
+
+    const res = await produceReview(
+      request(api, harness, checkout(), {
+        checkoutValid: false,
+        agentic: false,
+        verify: false,
+      }),
+    );
+
+    expect(reviewSpy).toHaveBeenCalledTimes(1);
+    expect(res.inline).toHaveLength(1);
+    expect(res.inline[0]?.title).toBe("Reintroduced auth bypass");
+  });
+
+  it.each(["batch1-first", "batch2-first"] as const)(
+    "tracks resolved models per concurrent headless fallback batch without manufacturing fake consensus (%s)",
+    async (completionOrder) => {
+      const bigBodyA = Array.from(
+        { length: 420 },
+        (_, i) => `+export const a${i} = "${"x".repeat(250)}";`,
+      ).join("\n");
+      const bigBodyB = Array.from(
+        { length: 420 },
+        (_, i) => `+export const b${i} = "${"y".repeat(250)}";`,
+      ).join("\n");
+      const api = fakeOctokit({
+        files: [
+          {
+            filename: "svc/a.ts",
+            patch: `@@ -0,0 +1,420 @@\n${bigBodyA}`,
+          },
+          {
+            filename: "svc/b.ts",
+            patch: `@@ -0,0 +1,420 @@\n${bigBodyB}`,
+          },
+        ],
+      });
+
+      const sharedFinding = {
+        path: "svc/a.ts",
+        line: 2,
+        severity: "blocker" as const,
+        title: "Missing tenant isolation check",
+        body: "Handler reads tenant record without checking caller org.",
+      };
+      const legBOnlyFinding = {
+        path: "svc/b.ts",
+        line: 2,
+        severity: "warning" as const,
+        title: "Unbounded retry loop",
+        body: "Loop retries indefinitely without backoff.",
+      };
+
+      const fallbackPhases: string[] = [];
+      const harness: Harness = {
+        name: "pi",
+        credentialKeys: [],
+        available: async () => true,
+        review: async (ctx) => {
+          if (ctx.model === "openai/gpt-5.4") {
+            ctx.onResolvedModel?.("openai/gpt-5.4");
+            return reviewJson([sharedFinding]);
+          }
+          // Leg B (anthropic/claude-opus-4-6) fails agentic primary and falls back to 2 concurrent headless batches.
+          if (ctx.agentic) {
+            throw new Error("agentic turn failure");
+          }
+          fallbackPhases.push(ctx.phase ?? "");
+          const isBatch1 = ctx.phase?.includes("/b1:");
+          if (isBatch1) {
+            if (completionOrder === "batch2-first") {
+              await new Promise((r) => setTimeout(r, 40));
+            }
+            // Batch 1 (covering svc/a.ts) failed over to openai/gpt-5.4.
+            ctx.onResolvedModel?.("openai/gpt-5.4");
+            return reviewJson([sharedFinding]);
+          }
+          if (completionOrder === "batch1-first") {
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          // Batch 2 (covering svc/b.ts) succeeded on anthropic/claude-opus-4-6.
+          ctx.onResolvedModel?.("anthropic/claude-opus-4-6");
+          return reviewJson([legBOnlyFinding]);
+        },
+      };
+
+      const produced = await produceReview(
+        request(api, harness, checkout(), {
+          agentic: true,
+          verify: false,
+          sharding: false,
+          ensembleModels: ["openai/gpt-5.4", "anthropic/claude-opus-4-6"],
+        }),
+      );
+
+      expect(fallbackPhases).toHaveLength(2);
+      expect(fallbackPhases.some((p) => p.includes("/b1:"))).toBe(true);
+      expect(fallbackPhases.some((p) => p.includes("/b2:"))).toBe(true);
+
+      // Batch 1 fell back to openai/gpt-5.4, so svc/a.ts has only 1 unique voter (openai/gpt-5.4) and MUST NOT confirm.
+      expect(produced.inline).toHaveLength(0);
+      const aFinding = produced.uncertain.find((f) => f.path === "svc/a.ts");
+      const bFinding = produced.uncertain.find((f) => f.path === "svc/b.ts");
+      expect(aFinding?.model).toBe("openai/gpt-5.4");
+      expect(aFinding?.consensus?.agreedModels).toEqual(["openai/gpt-5.4"]);
+      expect(aFinding?.consensus?.agreement).toBe(0.5);
+      expect(bFinding?.model).toBe("anthropic/claude-opus-4-6");
+      expect(bFinding?.consensus?.agreedModels).toEqual([
+        "anthropic/claude-opus-4-6",
+      ]);
+      expect(bFinding?.consensus?.agreement).toBe(0.5);
+    },
+  );
 });

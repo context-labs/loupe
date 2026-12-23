@@ -456,6 +456,7 @@ export type CliReviewerOverrideInput = {
           readonly harness?: "whip" | "pi" | "claude" | "codex";
           readonly reasoning?: ReasoningEffort;
           readonly maxTurns?: number;
+          readonly compactionMaxTokens?: number;
           readonly cacheRetention?: PromptCacheRetention;
         }
     )[];
@@ -500,6 +501,7 @@ export function resolveCliReviewerOptions({
     verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
     verifyModel: r.verifyModel ?? settings.verifyModel,
     verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
+    verifyMaxTurns: r.verifyMaxTurns ?? settings.verifyMaxTurns,
     pathInstructions: r.pathInstructions,
     precedentsText: r.precedentsText ?? settings.precedentsText,
     hotspots: r.hotspots ?? settings.hotspots,
@@ -511,6 +513,7 @@ export function resolveCliReviewerOptions({
         : undefined),
     skills: mergedSkills.length > 0 ? mergedSkills : undefined,
     maxTurns: cli.maxTurns ?? r.maxTurns ?? base.maxTurns,
+    compactionMaxTokens: r.compactionMaxTokens ?? settings.compactionMaxTokens,
     maxComments: cli.maxComments ?? r.maxComments ?? base.maxComments,
     inlineDiffMaxChars: r.inlineDiffMaxChars ?? settings.inlineDiffMaxChars,
     sharding: r.sharding ?? settings.sharding,
@@ -1034,6 +1037,8 @@ export function buildLocalReviewerSpecs(params: {
               verifyModel: r.verifyModel ?? params.settings.verifyModel,
               verifyReasoning:
                 r.verifyReasoning ?? params.settings.verifyReasoning,
+              verifyMaxTurns:
+                r.verifyMaxTurns ?? params.settings.verifyMaxTurns,
               // Boolean opt-out only: the command string never comes from config.
               verifyCommand:
                 r.verifyCommand === false ? undefined : params.verifyCommand,
@@ -1047,6 +1052,8 @@ export function buildLocalReviewerSpecs(params: {
               skills: r.skills,
               timezone: params.settings.timezone ?? "UTC",
               maxTurns: r.maxTurns ?? params.settings.maxTurns,
+              compactionMaxTokens:
+                r.compactionMaxTokens ?? params.settings.compactionMaxTokens,
               maxComments: r.maxComments ?? params.settings.maxComments,
               inlineDiffMaxChars:
                 r.inlineDiffMaxChars ?? params.settings.inlineDiffMaxChars,
@@ -1384,6 +1391,7 @@ program
           verifyHarnessName: settings.verifyHarness,
           verifyModel: settings.verifyModel,
           verifyReasoning: settings.verifyReasoning,
+          verifyMaxTurns: settings.verifyMaxTurns,
           full: opts.full,
           promptCache,
           cacheRetention,
@@ -1394,6 +1402,7 @@ program
           skills,
           timezone,
           maxTurns,
+          compactionMaxTokens: settings.compactionMaxTokens,
           maxComments,
           priorComments,
           whipConfig: settings.whip,

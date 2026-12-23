@@ -43,6 +43,7 @@ jobs:
   verify:
     name: "verify chat request"
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       issues: read
@@ -125,13 +126,6 @@ jobs:
               }
               if (!/@loupe\b/i.test(comment.body ?? "")) {
                 deny(`Comment ${commentId} does not mention @loupe; skipping.`);
-                return;
-              }
-              const assoc = comment.author_association ?? "";
-              if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(assoc)) {
-                deny(
-                  `Comment ${commentId} author_association '${assoc}' is not trusted; skipping.`,
-                );
                 return;
               }
               const login = comment.user?.login;
@@ -254,6 +248,30 @@ jobs:
                 `Comment ${commentId} does not belong to ${owner}/${repo} PR #${pullNumber}`,
               );
             }
+            const login = comment.user?.login;
+            if (
+              typeof comment.body !== "string" ||
+              !/@loupe\b/i.test(comment.body) ||
+              !login ||
+              comment.user?.type?.toLowerCase() === "bot" ||
+              /\[bot\]$/i.test(login) ||
+              login.toLowerCase() === "github-actions"
+            ) {
+              throw new Error(
+                `Comment ${commentId} failed TOCTOU authorization re-check`,
+              );
+            }
+            const { data: perm } =
+              await github.rest.repos.getCollaboratorPermissionLevel({
+                owner,
+                repo,
+                username: login,
+              });
+            if (!["admin", "maintain", "write"].includes(perm.permission)) {
+              throw new Error(
+                `Commenter ${login} no longer has admin/maintain/write permission`,
+              );
+            }
             const outPath = path.join(
               process.env.RUNNER_TEMP,
               "loupe-chat-event.json",
@@ -320,7 +338,7 @@ jobs:
       - name: Respond
         continue-on-error: true
         # Inline review-comment payload fields above take effect once pinned to v0.24.0.
-        uses: context-labs/loupe@7cfb6243d9b17bf1457a99a9f544fb9c18293053 # v0.41.0
+        uses: context-labs/loupe@e9fd5fd76adae70df2580c84ea72f0b864262c4a # v0.44.0
         with:
           config: .loupe/config.json
         env:

@@ -680,7 +680,6 @@ describe("handleComment re-review completion gate", () => {
 });
 
 describe("handleComment author authorization gate", () => {
-  const untrusted = ["NONE", "CONTRIBUTOR", "FIRST_TIMER"];
   const commands = [
     "@loupe review",
     "@loupe fix",
@@ -688,26 +687,49 @@ describe("handleComment author authorization gate", () => {
     "@loupe help",
   ];
 
-  for (const association of untrusted) {
-    for (const command of commands) {
-      it(`ignores "${command}" from ${association}`, async () => {
-        state.merged = false;
-        state.closed = false;
-        postIssueComment.mockClear();
-        updateIssueComment.mockClear();
-        runReviews.mockClear();
+  // Authorization is strictly based on repository push permission + non-bot
+  // check. An actor with `read` or `none` permission is denied regardless of
+  // `author_association`.
+  for (const permission of ["none", "read"]) {
+    for (const association of [
+      "NONE",
+      "CONTRIBUTOR",
+      "MEMBER",
+      "COLLABORATOR",
+    ]) {
+      for (const command of commands) {
+        it(`ignores "${command}" when permission is "${permission}" (${association})`, async () => {
+          state.merged = false;
+          state.closed = false;
+          postIssueComment.mockClear();
+          updateIssueComment.mockClear();
+          runReviews.mockClear();
+          getCollaboratorPermissionLevel.mockResolvedValueOnce({
+            data: { permission },
+          });
 
-        await handleComment(eventConfig(command, association), logger);
+          await handleComment(eventConfig(command, association), logger);
 
-        expect(postIssueComment).not.toHaveBeenCalled();
-        expect(updateIssueComment).not.toHaveBeenCalled();
-        expect(runReviews).not.toHaveBeenCalled();
-      });
+          expect(postIssueComment).not.toHaveBeenCalled();
+          expect(updateIssueComment).not.toHaveBeenCalled();
+          expect(runReviews).not.toHaveBeenCalled();
+        });
+      }
     }
   }
 
-  for (const permission of ["write", "admin"]) {
-    for (const association of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+  // Under a repo-scoped GITHUB_TOKEN, GitHub hides private org membership in
+  // REST/GraphQL `author_association` and reports legitimate org admins/writers
+  // as CONTRIBUTOR or NONE. Authoritative collaborator permission must allow them.
+  for (const permission of ["write", "maintain", "admin"]) {
+    for (const association of [
+      "OWNER",
+      "MEMBER",
+      "COLLABORATOR",
+      "CONTRIBUTOR",
+      "NONE",
+      "FIRST_TIME_CONTRIBUTOR",
+    ]) {
       it(`dispatches @loupe review from ${association} with ${permission} permission`, async () => {
         state.merged = false;
         state.closed = false;
@@ -729,6 +751,33 @@ describe("handleComment author authorization gate", () => {
       });
     }
   }
+
+  it("dispatches @loupe review when author_association is omitted and permission is admin", async () => {
+    state.merged = false;
+    state.closed = false;
+    postIssueComment.mockClear();
+    updateIssueComment.mockClear();
+    runReviews.mockClear();
+    getCollaboratorPermissionLevel.mockResolvedValueOnce({
+      data: { permission: "admin" },
+    });
+    runReviews.mockResolvedValueOnce([
+      { name: "code", ok: true, result: cleanResult },
+    ]);
+
+    const cfg = eventConfig("@loupe review", "CONTRIBUTOR", "alice");
+    const raw = JSON.parse(readFileSync(cfg.eventPath!, "utf8")) as {
+      comment: Record<string, unknown>;
+    };
+    delete raw.comment["author_association"];
+    writeFileSync(cfg.eventPath!, JSON.stringify(raw));
+
+    await handleComment(cfg, logger);
+
+    expect(runReviews).toHaveBeenCalledTimes(1);
+    expect(postIssueComment).toHaveBeenCalledTimes(1);
+    expect(updateIssueComment).toHaveBeenCalledTimes(1);
+  });
 
   // author_association is not an authz signal: a read-only actor is denied even
   // when GitHub reports them as a MEMBER or COLLABORATOR.
@@ -1529,7 +1578,10 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
     replyToReviewComment.mockClear();
     resolveReviewThread.mockClear();
 
-    // 1. Untrusted author is silently ignored by authz gate.
+    // 1. Untrusted author (no push permission) is silently ignored by authz gate.
+    getCollaboratorPermissionLevel.mockResolvedValueOnce({
+      data: { permission: "none" },
+    });
     await handleComment(
       eventConfig("@loupe dismiss fake", "NONE", "stranger", {
         eventName: "pull_request_review_comment",
@@ -1627,8 +1679,14 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
       async (params?: unknown) => {
         const username = (params as { username?: string } | undefined)
           ?.username;
+        const permission =
+          username === "readonly"
+            ? "read"
+            : username === "outsider"
+              ? "none"
+              : "write";
         return {
-          data: { permission: username === "readonly" ? "read" : "write" },
+          data: { permission },
         };
       },
     );
@@ -1657,7 +1715,8 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
           {
             id: 604,
             author: "alice",
-            body: "MISSING ASSOCIATION INJECTION",
+            authorAssociation: "CONTRIBUTOR",
+            body: "Private org member context reported as CONTRIBUTOR.",
           },
           {
             id: 605,
@@ -1698,6 +1757,10 @@ describe("thread-aware @loupe replies, thread-scoped fix, and @loupe dismiss", (
         "SQL injection via raw interpolation",
       );
       expect(callOpts?.threadContext?.replies).toEqual([
+        {
+          author: "alice",
+          body: "Private org member context reported as CONTRIBUTOR.",
+        },
         { author: "alice", body: "Authorized context from maintainer." },
       ]);
     } finally {
@@ -2388,10 +2451,21 @@ describe("respond hardening regressions", () => {
     }[],
   };
 
-  it("filters untrusted GraphQL thread replies by authorAssociation for regular chat questions", async () => {
+  it("filters unauthorized GraphQL thread replies by collaborator permission for regular chat questions", async () => {
     state.merged = false;
     state.closed = false;
     buildChatUserPrompt.mockClear();
+    getCollaboratorPermissionLevel.mockImplementation(
+      async (params?: unknown) => {
+        const username = (params as { username?: string } | undefined)
+          ?.username;
+        return {
+          data: {
+            permission: username === "external-attacker" ? "none" : "write",
+          },
+        };
+      },
+    );
     listLoupeThreads.mockResolvedValueOnce([
       {
         ...sampleLoupeThread,
@@ -2405,7 +2479,7 @@ describe("respond hardening regressions", () => {
           {
             id: 602,
             author: "maintainer",
-            authorAssociation: "MEMBER",
+            authorAssociation: "CONTRIBUTOR",
             body: "Verified this query runs on untrusted request params.",
           },
         ],
@@ -2413,26 +2487,37 @@ describe("respond hardening regressions", () => {
     ]);
     harnessReview.mockResolvedValueOnce("Answered safely.");
 
-    await handleComment(
-      eventConfig("@loupe is this safe?", "OWNER", "alice", {
-        eventName: "pull_request_review_comment",
-        comment: { id: 603, in_reply_to_id: 500, path: "src/db.ts", line: 42 },
-      }),
-      logger,
-    );
+    try {
+      await handleComment(
+        eventConfig("@loupe is this safe?", "CONTRIBUTOR", "alice", {
+          eventName: "pull_request_review_comment",
+          comment: {
+            id: 603,
+            in_reply_to_id: 500,
+            path: "src/db.ts",
+            line: 42,
+          },
+        }),
+        logger,
+      );
 
-    const chatOpts = buildChatUserPrompt.mock.calls[0]?.[2] as
-      | { threadContext?: { replies: { author: string; body: string }[] } }
-      | undefined;
-    expect(chatOpts?.threadContext?.replies).toEqual([
-      {
-        author: "maintainer",
-        body: "Verified this query runs on untrusted request params.",
-      },
-    ]);
+      const chatOpts = buildChatUserPrompt.mock.calls[0]?.[2] as
+        | { threadContext?: { replies: { author: string; body: string }[] } }
+        | undefined;
+      expect(chatOpts?.threadContext?.replies).toEqual([
+        {
+          author: "maintainer",
+          body: "Verified this query runs on untrusted request params.",
+        },
+      ]);
+    } finally {
+      getCollaboratorPermissionLevel.mockImplementation(async () => ({
+        data: { permission: "write" },
+      }));
+    }
   });
 
-  it("allows @loupe dismiss retry to post missing dismissal marker on already-resolved thread and short-circuits once marker exists", async () => {
+  it("restores a missing dismissal marker and repeats the trusted confirmation on retry", async () => {
     state.merged = false;
     state.closed = false;
     resolveReviewThread.mockClear();
@@ -2461,7 +2546,7 @@ describe("respond hardening regressions", () => {
       "<!-- loupe:dismissed-by:alice reason:intentional tradeoff -->",
     );
 
-    // 2. Thread is already resolved AND already carries a trusted Loupe dismissal marker -> short-circuit.
+    // Only the last reply counts as a trusted dismissal.
     resolveReviewThread.mockClear();
     replyToReviewComment.mockClear();
     listLoupeThreads.mockResolvedValueOnce([
@@ -2494,7 +2579,7 @@ describe("respond hardening regressions", () => {
       expect.anything(),
       expect.anything(),
       500,
-      "This Loupe review thread is already dismissed.",
+      posted1,
     );
   });
 
@@ -4888,61 +4973,97 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
     }
   });
 
-  it("automatically runs incremental delta re-review in-process after a successful @loupe fix push", async () => {
-    state.merged = false;
-    state.closed = false;
-    const { root, bareDir, workDir, headSha } = setupRepo();
-    const prevExitCode = process.exitCode;
-    process.exitCode = 0;
-    runReviews.mockClear();
-    postIssueComment.mockClear();
-    updateIssueComment.mockClear();
-    loadReviewers.mockClear();
-    const trustedReviewers = [{ name: "trusted-code", guidance: "base rules" }];
-    loadReviewers.mockReturnValueOnce(trustedReviewers as never);
-    try {
-      harnessReview.mockImplementationOnce(async (ctx) => {
-        writeFileSync(join(ctx.workdir, "src/app.ts"), "export const v = 2;\n");
-        return "Applied fix.";
-      });
-      await handleComment(
-        {
-          ...eventConfig("@loupe fix update v to 2", "OWNER", "alice"),
-          workdir: workDir,
-          configPath: "/trusted/.loupe/config.json",
-        },
-        logger,
-      );
-      const pushedSha = spawnSync(
-        "git",
-        ["rev-parse", "refs/heads/feat/test"],
-        { cwd: bareDir, encoding: "utf8" },
-      ).stdout.trim();
-      expect(pushedSha).not.toBe(headSha);
-      expect(process.exitCode).toBe(0);
-      expect(runReviews).toHaveBeenCalledTimes(1);
-      expect(runReviews.mock.calls[0]?.[2]).toEqual(
-        expect.objectContaining({
-          full: false,
-          checkoutValid: true,
-          checkedOutSha: pushedSha,
-          prefetchedReviewers: trustedReviewers,
-        }),
-      );
-      const updatedBody = String(updateIssueComment.mock.calls.at(-1)?.[3]);
-      expect(updatedBody).toContain("Pushed a fix to `feat/test`");
-      expect(updatedBody).toContain(
-        `Re-review of \`${pushedSha.slice(0, 7)}\``,
-      );
-      expect(updatedBody).toContain("- **code**: ✅ No issues");
-    } finally {
-      process.exitCode = prevExitCode;
-      pullsGet.mockImplementation(async () => defaultPr());
-      harnessReview.mockReset();
-      harnessReview.mockResolvedValue("Looks safe.");
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  it.each(["posted", "post failed", "post and edits failed"])(
+    "automatically runs incremental delta re-review after a successful @loupe fix push (confirmation %s)",
+    async (confirmation) => {
+      state.merged = false;
+      state.closed = false;
+      const { root, bareDir, workDir, headSha } = setupRepo();
+      const prevExitCode = process.exitCode;
+      process.exitCode = 0;
+      runReviews.mockClear();
+      postIssueComment.mockClear();
+      updateIssueComment.mockClear();
+      loadReviewers.mockClear();
+      const trustedReviewers = [
+        { name: "trusted-code", guidance: "base rules" },
+      ];
+      loadReviewers.mockReturnValueOnce(trustedReviewers as never);
+      postIssueComment.mockResolvedValueOnce(123);
+      if (confirmation !== "posted") {
+        postIssueComment.mockRejectedValueOnce(
+          new Error("confirmation failed"),
+        );
+      }
+      if (confirmation === "post and edits failed") {
+        updateIssueComment
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new Error("ack edit failed"))
+          .mockRejectedValueOnce(new Error("completion edit failed"));
+      }
+      try {
+        harnessReview.mockImplementationOnce(async (ctx) => {
+          writeFileSync(
+            join(ctx.workdir, "src/app.ts"),
+            "export const v = 2;\n",
+          );
+          return "Applied fix.";
+        });
+        await handleComment(
+          {
+            ...eventConfig("@loupe fix update v to 2", "OWNER", "alice"),
+            workdir: workDir,
+            configPath: "/trusted/.loupe/config.json",
+          },
+          logger,
+        );
+        const pushedSha = spawnSync(
+          "git",
+          ["rev-parse", "refs/heads/feat/test"],
+          { cwd: bareDir, encoding: "utf8" },
+        ).stdout.trim();
+        expect(pushedSha).not.toBe(headSha);
+        expect(process.exitCode).toBe(0);
+        expect(runReviews).toHaveBeenCalledTimes(1);
+        expect(runReviews.mock.calls[0]?.[2]).toEqual(
+          expect.objectContaining({
+            full: false,
+            checkoutValid: true,
+            checkedOutSha: pushedSha,
+            prefetchedReviewers: trustedReviewers,
+          }),
+        );
+        if (confirmation !== "posted") {
+          expect(loggerWarn).toHaveBeenCalledWith(
+            expect.stringContaining("confirmation"),
+            expect.objectContaining({ error: "confirmation failed" }),
+          );
+          expect(updateIssueComment.mock.calls[1]?.slice(2)).toEqual([
+            123,
+            postIssueComment.mock.calls[1]?.[2],
+          ]);
+          expect(updateIssueComment.mock.invocationCallOrder[1]).toBeLessThan(
+            runReviews.mock.invocationCallOrder[0]!,
+          );
+        }
+        expect(updateIssueComment.mock.calls.at(-1)?.[2]).toBe(
+          confirmation === "posted" ? 42 : 123,
+        );
+        const updatedBody = String(updateIssueComment.mock.calls.at(-1)?.[3]);
+        expect(updatedBody).toContain("Pushed a fix to `feat/test`");
+        expect(updatedBody).toContain(
+          `Re-review of \`${pushedSha.slice(0, 7)}\``,
+        );
+        expect(updatedBody).toContain("- **code**: ✅ No issues");
+      } finally {
+        process.exitCode = prevExitCode;
+        pullsGet.mockImplementation(async () => defaultPr());
+        harnessReview.mockReset();
+        harnessReview.mockResolvedValue("Looks safe.");
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("automatically runs incremental delta re-review after an inline thread @loupe fix push", async () => {
     state.merged = false;

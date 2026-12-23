@@ -2,7 +2,7 @@ name: "loupe self-review"
 
 # loupe dogfooding loupe: reviews its own PRs with the config in .loupe/config.json
 # (pi harness via LiteLLM: tiered code ensemble gpt-6.2-sol + claude-sonnet-5-5
-# verified by gemini-4-neon; docs single detector gemini-4-hydrogen verified by
+# verified by gemini-helium; docs single detector gemini-helium verified by
 # claude-sonnet-5-5; maxTurns 15, streamingPublication true). Advisory and
 # non-blocking: the required check is CI (ci.yml); this never gates a merge.
 # @loupe chat lives in loupe-chat.yml.
@@ -69,7 +69,7 @@ jobs:
           sudo -k
       - name: Review
         continue-on-error: true
-        uses: context-labs/loupe@7cfb6243d9b17bf1457a99a9f544fb9c18293053 # v0.41.0
+        uses: context-labs/loupe@e9fd5fd76adae70df2580c84ea72f0b864262c4a # v0.44.0
         with:
           config: .loupe/config.json
         env:
