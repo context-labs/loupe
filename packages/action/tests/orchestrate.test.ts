@@ -198,11 +198,14 @@ let mockPullTitle: string | undefined;
 let mockPullFiles: string[] = ["svc/billing.ts"];
 let mockPullFilesTruncated = false;
 let mockPullBaseSha = "a".repeat(40);
+let mockPullBaseRef = "main";
 let mockPullHeadSha = "b".repeat(40);
 let mockCompareFiles:
   | readonly { filename: string; previous_filename?: string }[]
   | undefined;
 let mockCompareError: Error | undefined;
+let mockMergeBaseCompareStatus: "ahead" | "identical" | "behind" | "diverged" =
+  "ahead";
 let mockBaseConfigBytes: Buffer | undefined;
 const mockPostIssueComment = vi.fn(async () => {});
 const mockUpdateReviewComment = vi.fn(async () => {});
@@ -261,12 +264,17 @@ vi.mock("@loupe/core", () => ({
       createReview: vi.fn(async () => ({})),
     },
     repos: {
-      compareCommitsWithBasehead: vi.fn(async () => {
-        if (mockCompareError) throw mockCompareError;
-        const files =
-          mockCompareFiles ?? mockPullFiles.map((filename) => ({ filename }));
-        return { data: { status: "ahead", files } };
-      }),
+      compareCommitsWithBasehead: vi.fn(
+        async (params?: { readonly basehead?: string }) => {
+          if (mockCompareError) throw mockCompareError;
+          if (params?.basehead?.includes("...refs/heads/")) {
+            return { data: { status: mockMergeBaseCompareStatus, files: [] } };
+          }
+          const files =
+            mockCompareFiles ?? mockPullFiles.map((filename) => ({ filename }));
+          return { data: { status: "ahead", files } };
+        },
+      ),
       getContent: vi.fn(async () => {
         if (!mockBaseConfigBytes) throw new Error("not found");
         return {
@@ -284,6 +292,7 @@ vi.mock("@loupe/core", () => ({
     return {
       title: mockPullTitle,
       description: "",
+      baseRef: mockPullBaseRef,
       baseSha: mockPullBaseSha,
       headSha: mockPullHeadSha,
       headPaths: new Set(mockPullFiles),
@@ -407,9 +416,11 @@ function reset() {
   mockPullFiles = ["svc/billing.ts"];
   mockPullFilesTruncated = false;
   mockPullBaseSha = "a".repeat(40);
+  mockPullBaseRef = "main";
   mockPullHeadSha = "b".repeat(40);
   mockCompareFiles = undefined;
   mockCompareError = undefined;
+  mockMergeBaseCompareStatus = "ahead";
   mockBaseConfigBytes = undefined;
   mockProduce.mockClear();
   mockPublish.mockClear();
@@ -6160,7 +6171,33 @@ describe("runReviews untrusted PR-head harness guard", () => {
       expect(okOutcomes.every((o) => o.ok)).toBe(true);
       expect(producedCalls).toHaveLength(1);
 
-      // 1b) Custom merge checkout whose merge tree alters `.loupe/config.json`
+      // 1b) Custom merge checkout whose first parent is NOT an ancestor of the
+      //     PR base branch (forged merge parent with matching config) -> fail
+      //     closed even when `parents[1] === headSha` and `getContent` matches.
+      reset();
+      mockPullTitle = "feat: forged merge base parent";
+      mockPullBaseSha = baseSha;
+      mockPullHeadSha = prHeadSha;
+      mockPullFiles = ["app.ts"];
+      mockCompareFiles = [{ filename: "app.ts" }];
+      mockBaseConfigBytes = readFileSync(cfgPath);
+      mockMergeBaseCompareStatus = "diverged";
+      await expect(
+        runReviews(
+          {
+            ...baseConfig(cfgPath, true),
+            workdir: cloneDir,
+            harnessName: "whip",
+            explicitInputs: {},
+          },
+          logger as any,
+        ),
+      ).rejects.toThrow(
+        /merge checkout base parent is not on the PR base branch/i,
+      );
+      expect(mockProduce).not.toHaveBeenCalled();
+
+      // 1c) Custom merge checkout whose merge tree alters `.loupe/config.json`
       //     (differs from trusted base commit bytes) -> fail closed even when
       //     `parents[1] === headSha` and `compare(base...head)` is clean.
       reset();

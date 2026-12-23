@@ -148,6 +148,8 @@ export type PullContext = {
   readonly title: string;
   readonly description: string;
   readonly files: readonly DiffFile[];
+  /** The PR base branch name (e.g. `main`) when fetched. */
+  readonly baseRef?: string;
   /** The PR base commit SHA (target branch tip when fetched). */
   readonly baseSha?: string;
   /** The PR head commit SHA (what this review is of). */
@@ -329,6 +331,7 @@ export async function fetchPullContext(
       patch: f.patch,
       ...(f.previous_filename ? { previousPath: f.previous_filename } : {}),
     })),
+    ...(pr.base?.ref ? { baseRef: pr.base.ref } : {}),
     ...(pr.base?.sha ? { baseSha: pr.base.sha } : {}),
     headSha: pr.head.sha,
     headPaths: new Set(files.map((f) => f.filename)),

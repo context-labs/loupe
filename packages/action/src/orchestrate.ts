@@ -2763,13 +2763,43 @@ async function runReviewsInner(
       const compareBaseSha = gitCheckout.mergeBaseSha ?? prefetchedPull.baseSha;
       const compareHeadSha = prefetchedPull.headSha;
       const compareApi = sharedOctokit.repos?.compareCommitsWithBasehead;
+      // For merge checkouts whose first parent differs from the live PR
+      // `baseSha`, verify that the merge's first parent is actually an ancestor
+      // of the PR's base branch on GitHub before trusting it as the diff base
+      // or reading config bytes from it. Otherwise an attacker-crafted merge
+      // commit with a forged first parent could hide config edits.
       if (
-        !compareBaseSha ||
-        !compareHeadSha ||
-        typeof compareApi !== "function"
+        gitCheckout.mergeBaseSha &&
+        gitCheckout.mergeBaseSha !== prefetchedPull.baseSha
+      ) {
+        const baseBranchTarget = prefetchedPull.baseRef
+          ? `refs/heads/${prefetchedPull.baseRef}`
+          : prefetchedPull.baseSha;
+        if (!baseBranchTarget || typeof compareApi !== "function") {
+          untrustedReason =
+            "merge checkout base parent could not be verified on the PR base branch";
+        } else {
+          try {
+            const { data: baseCmp } = await compareApi({
+              owner: ref.owner,
+              repo: ref.repo,
+              basehead: `${gitCheckout.mergeBaseSha}...${baseBranchTarget}`,
+            });
+            if (baseCmp.status !== "ahead" && baseCmp.status !== "identical") {
+              untrustedReason =
+                "merge checkout base parent is not on the PR base branch";
+            }
+          } catch {
+            untrustedReason = "merge checkout base parent verification failed";
+          }
+        }
+      }
+      if (
+        !untrustedReason &&
+        (!compareBaseSha || !compareHeadSha || typeof compareApi !== "function")
       ) {
         untrustedReason = "immutable base/head comparison was unavailable";
-      } else {
+      } else if (!untrustedReason && compareBaseSha && compareHeadSha) {
         try {
           const { data: cmp } = await compareApi({
             owner: ref.owner,
