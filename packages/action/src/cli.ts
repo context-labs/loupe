@@ -8,7 +8,15 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 
 import {
   anchorLabel,
@@ -972,10 +980,13 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     typeof realpathSync.native === "function"
       ? realpathSync.native
       : realpathSync;
+  let resolvedConfigPath = configPath;
   let canonicalConfigPath = configPath;
   let canonicalizationFailed = false;
   try {
     canonicalConfigPath = realpathFn(rawConfigPath);
+    const parentReal = realpathFn(dirname(rawConfigPath));
+    resolvedConfigPath = join(parentReal, basename(rawConfigPath));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code !== "ENOENT" && code !== "ENOTDIR") {
@@ -999,12 +1010,16 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
       (dir) =>
         isPathInsideDir(dir, rawConfigPath) ||
         isPathInsideDir(dir, configPath) ||
+        isPathInsideDir(dir, resolvedConfigPath) ||
         isPathInsideDir(dir, canonicalConfigPath),
     );
   const requireProviderGuard =
     inCheckout || opts.allowedProviderHosts !== undefined;
   if (!requireProviderGuard) {
-    return { configPath, settings: loadSettings(canonicalConfigPath) };
+    return {
+      configPath: resolvedConfigPath,
+      settings: loadSettings(resolvedConfigPath),
+    };
   }
 
   let allowedProviderHosts: readonly string[];
@@ -1027,8 +1042,8 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     }
   }
   return {
-    configPath,
-    settings: loadSettings(canonicalConfigPath, {
+    configPath: resolvedConfigPath,
+    settings: loadSettings(resolvedConfigPath, {
       allowedProviderHosts,
       logger: opts.logger,
     }),

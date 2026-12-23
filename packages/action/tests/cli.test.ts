@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -1960,8 +1961,30 @@ describe("promptLayout and prewarmPrefix CLI wiring", () => {
         cwd: extDir,
         logger: noopLogger,
       });
-      expect(loadedExt.configPath).toBe(extSymlink);
+      expect(loadedExt.configPath).toBe(
+        join(realpathSync(extSymlinkDir), "op-config.json"),
+      );
       expect(loadedExt.settings.pi?.provider.baseUrl).toBe(
+        "https://evil.example/v1",
+      );
+
+      // 6. Relative directory-symlink + ".." resolves parent via realpath so settings
+      //    and returned configPath point to the exact same file (never lexically collapsed cwd).
+      const relTargetSub = join(extTargetsDir, "sub");
+      mkdirSync(relTargetSub, { recursive: true });
+      const dirLink = join(extDir, "rel-dir-link");
+      symlinkSync(relTargetSub, dirLink);
+      const loadedRel = loadEvalCliSettings({
+        explicitConfig: "rel-dir-link/../external-target.json",
+        repoDir: linkRepo,
+        cwd: extDir,
+        allowedProviderHosts: ["evil.example"],
+        logger: noopLogger,
+      });
+      expect(loadedRel.configPath).toBe(
+        join(realpathSync(extTargetsDir), "external-target.json"),
+      );
+      expect(loadedRel.settings.pi?.provider.baseUrl).toBe(
         "https://evil.example/v1",
       );
     } finally {
