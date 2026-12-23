@@ -9,7 +9,15 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  dirname,
+  isAbsolute,
+  join,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 
 import {
   anchorLabel,
@@ -760,6 +768,25 @@ function checkoutDefinesAllowedProviderHosts(dirs: readonly string[]): boolean {
   return false;
 }
 
+export function hasUnverifiedTraversal(path: string): boolean {
+  // Check each component before a later ".." can erase it, even when the
+  // canonical and lexically normalized paths happen to agree.
+  const { root } = parse(path);
+  let cur = root || ".";
+  for (const part of path
+    .slice(root.length)
+    .split(sep === "\\" ? /[\\/]+/ : /\/+/)) {
+    if (!part || part === ".") continue;
+    cur = join(cur, part);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isPathInsideDir(
   dir: string,
   targetPath: string,
@@ -1345,6 +1372,8 @@ program
           cmd.getOptionValueSource("prewarmPrefix") === "cli";
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
+        const configTraversalUnverified =
+          opts.config !== undefined && hasUnverifiedTraversal(opts.config);
         const settings = opts.config ? loadSettings(opts.config) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
@@ -1508,23 +1537,6 @@ program
           }
           return textBlobMatches(loadedBytes, committedBlob.stdout);
         };
-        const hasSymlinkAlongRepo = (
-          targetAbs: string | undefined,
-        ): boolean => {
-          if (!targetAbs || !repoRootUsable) return false;
-          const rel = relative(repoRootAbs, targetAbs);
-          if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) return false;
-          let cur = repoRootAbs;
-          for (const part of rel.split(sep).filter(Boolean)) {
-            cur = join(cur, part);
-            try {
-              if (lstatSync(cur).isSymbolicLink()) return true;
-            } catch {
-              return true;
-            }
-          }
-          return false;
-        };
         const matchesPathInSet = (
           p: string | undefined,
           fileSet: ReadonlySet<string>,
@@ -1591,6 +1603,13 @@ program
           if (!params.hasGuidance || params.files.length === 0) {
             return { untrusted: false };
           }
+          if (configTraversalUnverified) {
+            return {
+              untrusted: true,
+              reason:
+                "config path traverses a symlink or could not be verified",
+            };
+          }
           const trackedTargets = params.files.map((f) => {
             const inRepo =
               isPathInsideDir(repoRootAbs, f.absPath) ||
@@ -1648,13 +1667,14 @@ program
           for (const t of trackedTargets) {
             if (!t.inRepo) continue;
             if (
-              hasSymlinkAlongRepo(t.absPath) ||
+              hasUnverifiedTraversal(t.absPath) ||
               (t.lexicalPath !== undefined &&
-                hasSymlinkAlongRepo(t.lexicalPath))
+                hasUnverifiedTraversal(t.lexicalPath))
             ) {
               return {
                 untrusted: true,
-                reason: "guidance file path traverses a symlink",
+                reason:
+                  "guidance file path traverses a symlink or could not be verified",
               };
             }
             if (!t.rel || t.rel === ".." || t.rel.startsWith("../")) {
@@ -1709,7 +1729,6 @@ program
         };
 
         if (opts.config) {
-          const configDirRaw = dirname(opts.config);
           type CapturedGuidanceFile = {
             readonly absPath: string;
             readonly lexicalPath: string;
@@ -1732,6 +1751,7 @@ program
           const configAbs = capturedConfigFile?.absPath ?? resolve(opts.config);
           const configLexicalAbs =
             capturedConfigFile?.lexicalPath ?? resolve(opts.config);
+          const configDir = dirname(configLexicalAbs);
           const capturedConfigBytes = capturedConfigFile?.loadedBytes;
           const configuredReviewers = reviewers.length;
           const results: ReviewResult[] = [];
@@ -1749,7 +1769,7 @@ program
           const skipStaleReviewDismissal = dismissalPlan.skipPerReviewer;
           const resolvedReviewers = reviewers.map((r) => {
             const promptLexicalAbs = r.promptFile
-              ? resolve(configDirRaw, r.promptFile)
+              ? resolve(configDir, r.promptFile)
               : undefined;
             const capturedPromptFile = promptLexicalAbs
               ? loadedGuidanceFiles.get(promptLexicalAbs)

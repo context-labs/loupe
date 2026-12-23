@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -24,6 +25,7 @@ import {
   cliStaleDismissalPlan,
   executeCliReview,
   formatLocalReviewText,
+  hasUnverifiedTraversal,
   isPathInsideDir,
   loadCliSettings,
   parseCliEnsemble,
@@ -40,6 +42,23 @@ import type { LoupeSettings, Reviewer } from "../src/reviewers";
 describe("CLI helpers", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("fences config paths with symlinks or unverifiable components before ..", () => {
+    const dir = realpathSync.native(
+      mkdtempSync(join(tmpdir(), "loupe-traversal-")),
+    );
+    try {
+      mkdirSync(join(dir, "sub"));
+      symlinkSync("sub", join(dir, "link"));
+      writeFileSync(join(dir, "config.json"), "{}");
+      const path = (part: string) => `${dir}/${part}/../config.json`;
+      expect(hasUnverifiedTraversal(path("sub"))).toBe(false);
+      expect(hasUnverifiedTraversal(path("link"))).toBe(true);
+      expect(hasUnverifiedTraversal(path("missing"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reads release version dynamically from packages/action/package.json (not 0.1.0 placeholder)", () => {

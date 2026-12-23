@@ -20,6 +20,7 @@ import {
   loadReviewers,
   loadSettings,
   parseAllowedProviderHosts,
+  readReviewerPromptFile,
   resolveAutoConfigPath,
 } from "../src/reviewers";
 import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "../src/run";
@@ -1777,11 +1778,15 @@ describe("promptLayout and prewarmPrefix config", () => {
       const targetSub = join(targetParent, "sub");
       mkdirSync(targetSub, { recursive: true });
       const realCfg = join(targetParent, "target.json");
+      const realPrompt = join(targetParent, "prompt.md");
+      writeFileSync(realPrompt, "Real guidance");
+      writeFileSync(join(dir, "prompt.md"), "Decoy guidance");
       writeFileSync(
         realCfg,
         JSON.stringify({
           model: "openai/gpt-5.4",
-          reviewers: [{ name: "from-real-parent", prompt: "Real guidance" }],
+          precedentsFile: "prompt.md",
+          reviewers: [{ name: "from-real-parent", promptFile: "prompt.md" }],
         }),
       );
       // Put a decoy file at the lexically normalized path `<dir>/target.json`.
@@ -1789,7 +1794,7 @@ describe("promptLayout and prewarmPrefix config", () => {
         join(dir, "target.json"),
         JSON.stringify({
           model: "anthropic/claude-opus-4-6",
-          reviewers: [{ name: "from-lexical-dir", prompt: "Decoy guidance" }],
+          reviewers: [{ name: "from-lexical-dir", promptFile: "prompt.md" }],
         }),
       );
       symlinkSync(targetSub, join(dir, "link-sub"));
@@ -1797,15 +1802,27 @@ describe("promptLayout and prewarmPrefix config", () => {
       const symlinkTraversalPath = `${join(dir, "link-sub")}/../target.json`;
       const settings = loadSettings(symlinkTraversalPath);
       const seenPaths: string[] = [];
+      const lexicalPaths: (string | undefined)[] = [];
       const reviewers = loadReviewers(symlinkTraversalPath, {
-        onFileRead: (absPath) => {
+        onFileRead: (absPath, _bytes, lexicalPath) => {
           seenPaths.push(absPath);
+          lexicalPaths.push(lexicalPath);
         },
       });
 
       expect(settings.model).toBe("openai/gpt-5.4");
       expect(reviewers.map((r) => r.name)).toEqual(["from-real-parent"]);
-      expect(seenPaths).toEqual([realpathSync.native(realCfg)]);
+      expect(reviewers[0]?.guidance).toBe("Real guidance");
+      expect(settings.precedentsText).toBe("Real guidance");
+      expect(reviewers[0]?.precedentsText).toBe("Real guidance");
+      expect(readReviewerPromptFile(symlinkTraversalPath, "prompt.md")).toBe(
+        "Real guidance",
+      );
+      expect(seenPaths).toEqual([
+        realpathSync.native(realCfg),
+        realpathSync.native(realPrompt),
+      ]);
+      expect(lexicalPaths).toEqual(seenPaths);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

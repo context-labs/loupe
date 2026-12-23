@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 import {
   COMMENT_SCOPE_RE,
@@ -744,11 +744,12 @@ export function loadSettings(
   const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
   const c = configSchema.parse(raw);
   if (c.whip && guard) enforceWhipGuard(c.whip, guard);
+  const dir = resolveConfigDir(configPath);
   const topPrecedents = c.precedentsFile
-    ? readPrecedentsFromConfigDir(dirname(configPath), c.precedentsFile)
+    ? readPrecedentsFromConfigDir(dir, c.precedentsFile)
     : undefined;
   const topIncidentMemory = c.incidentMemoryFile
-    ? readPrecedentsFromConfigDir(dirname(configPath), c.incidentMemoryFile)
+    ? readPrecedentsFromConfigDir(dir, c.incidentMemoryFile)
     : undefined;
   return {
     harness: c.harness,
@@ -876,6 +877,12 @@ export function asDirs(
   return list.length > 0 ? list : undefined;
 }
 
+// Let the filesystem apply ".." after expanding directory symlinks. A config
+// file that is itself a symlink still has companions beside the link.
+function resolveConfigDir(configPath: string): string {
+  return realpathSync.native(dirname(configPath));
+}
+
 /**
  * Read a reviewer's `promptFile` contained inside the directory of `configPath`.
  * Used both eagerly by {@link loadReviewers} and lazily when callers filter
@@ -894,7 +901,7 @@ export function readReviewerPromptFile(
 ): string {
   // promptFile comes from the reviewed PR's config, so contain it to the
   // config's own directory before reading it as a reviewer system prompt.
-  const dir = dirname(configPath);
+  const dir = resolveConfigDir(configPath);
   const absPath = resolveWithin(dir, promptFile);
   const bytes = readFileSync(absPath);
   opts?.onFileRead?.(absPath, bytes, resolve(dir, promptFile));
@@ -923,10 +930,14 @@ export function loadReviewers(
   // reviewer profiles from the same file; keep provenance normalization separate.
   const configBytes = readFileSync(configPath);
   const canonicalConfigPath = realpathSync.native(configPath);
-  opts?.onFileRead?.(canonicalConfigPath, configBytes, resolve(configPath));
+  const dir = resolveConfigDir(configPath);
+  opts?.onFileRead?.(
+    canonicalConfigPath,
+    configBytes,
+    join(dir, basename(configPath)),
+  );
   const raw: unknown = JSON.parse(configBytes.toString("utf8"));
   const config = configSchema.parse(raw);
-  const dir = dirname(configPath);
   const topSkills = config.skills ?? [];
   const topPrecedents = config.precedentsFile
     ? readPrecedentsFromConfigDir(dir, config.precedentsFile)
