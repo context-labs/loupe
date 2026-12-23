@@ -10204,4 +10204,83 @@ describe("shared-prefix cache_control and piHarness.prewarm", () => {
     expect(directRes?.skipped).not.toBe(true);
     expect(streamFn).toHaveBeenCalledTimes(1);
   });
+
+  it("skips prewarm for unkeyed models (Google Gemini, OpenRouter Gemini, custom auto-only without cacheControlFormat) while warming keyed/explicit models", async () => {
+    const workdir = makeTempDir("loupe-pi-prewarm-unkeyed-");
+    const streamFn = vi.fn();
+    const harness = piHarness({ streamFn });
+    const whipConfig: WhipConfig = {
+      ...sampleWhipConfig,
+      providers: [
+        {
+          name: "autogw",
+          baseUrl: "https://auto-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["unkeyed-auto"],
+          compat: { promptCacheKeyMode: "auto" },
+        },
+        {
+          name: "keyedgw",
+          baseUrl: "https://keyed-gw.example.test/v1",
+          apiKeyEnv: "CUSTOMGW_API_KEY",
+          models: ["gpt-6.3-astra"],
+          compat: { promptCacheKeyMode: "enabled" },
+        },
+      ],
+    };
+
+    expect(
+      harness.supportsPrewarm?.({
+        model: "google/gemini-2.5-pro",
+        env: { GEMINI_API_KEY: "gmk-test-key-1234567890" },
+        cacheRetention: "short",
+      }),
+    ).toBe(false);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "openrouter/google/gemini-2.5-pro",
+        env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+        cacheRetention: "short",
+      }),
+    ).toBe(false);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "autogw/unkeyed-auto",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(false);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "keyedgw/gpt-6.3-astra",
+        env: { CUSTOMGW_API_KEY: "sk-custom-test-key-1234567890" },
+        whipConfig,
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+    expect(
+      harness.supportsPrewarm?.({
+        model: "openrouter/anthropic/claude-opus-4-6",
+        env: { OPENROUTER_API_KEY: "sk-or-test-key-1234567890" },
+        cacheRetention: "short",
+      }),
+    ).toBe(true);
+
+    const skippedRes = await harness.prewarm?.({
+      systemPrompt: "SYS",
+      sharedUserPrefix: "PREFIX",
+      model: "google/gemini-2.5-pro",
+      agentic: false,
+      workdir,
+      env: { GEMINI_API_KEY: "gmk-test-key-1234567890" },
+      cacheRetention: "short",
+      logger: makeLogger(),
+    });
+    expect(skippedRes).toEqual({
+      skipped: true,
+      reason: "unkeyed-prompt-cache",
+    });
+    expect(streamFn).not.toHaveBeenCalled();
+  });
 });

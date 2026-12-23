@@ -18,6 +18,7 @@ import {
   collectLocalDiff,
   compareEvalReports,
   createPrefixPrewarmCoordinator,
+  DEFAULT_PREWARM_WAIT_TIMEOUT_MS,
   createReviewRunCache,
   dedupeFindings,
   dismissStaleLoupeRequestChanges,
@@ -449,6 +450,7 @@ export type CliReviewerOverrideInput = {
     readonly cacheRetention?: PromptCacheRetention;
     readonly promptLayout?: PromptLayout;
     readonly prewarmPrefix?: boolean;
+    readonly prewarmWaitTimeoutMs?: number;
     readonly ensembleModels?: readonly (
       | string
       | {
@@ -502,6 +504,11 @@ export function resolveCliReviewerOptions({
     verifyModel: r.verifyModel ?? settings.verifyModel,
     verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
     verifyMaxTurns: r.verifyMaxTurns ?? settings.verifyMaxTurns,
+    verifyRouting: r.verifyRouting ?? settings.verifyRouting,
+    skipUnanimousVerifyForNonBlockers:
+      r.skipUnanimousVerifyForNonBlockers ??
+      settings.skipUnanimousVerifyForNonBlockers,
+    repairModel: r.repairModel ?? settings.repairModel,
     pathInstructions: r.pathInstructions,
     precedentsText: r.precedentsText ?? settings.precedentsText,
     hotspots: r.hotspots ?? settings.hotspots,
@@ -546,6 +553,8 @@ export function resolveCliReviewerOptions({
     prewarmPrefix: cli.prewarmPrefixExplicit
       ? cli.prewarmPrefix
       : (r.prewarmPrefix ?? base.prewarmPrefix),
+    prewarmWaitTimeoutMs:
+      r.prewarmWaitTimeoutMs ?? settings.prewarmWaitTimeoutMs,
     dirs: explicitDirs ?? r.dirs ?? base.dirs,
   };
 }
@@ -968,9 +977,20 @@ export function buildLocalReviewerSpecs(params: {
   const prewarmIds = resolvedConfigs
     .filter((entry) => entry.prewarmEnabled)
     .map((entry) => entry.participantId);
+  const prewarmTimeoutMs = resolvedConfigs
+    .filter((entry) => entry.prewarmEnabled)
+    .reduce<number | undefined>((acc, { r }) => {
+      const v = r.prewarmWaitTimeoutMs ?? params.settings.prewarmWaitTimeoutMs;
+      const effective =
+        v === undefined || v <= 0 ? DEFAULT_PREWARM_WAIT_TIMEOUT_MS : v;
+      return acc === undefined ? effective : Math.max(acc, effective);
+    }, undefined);
   const prewarmCoordinator =
     prewarmIds.length >= 2
-      ? createPrefixPrewarmCoordinator(prewarmIds, { logger: params.logger })
+      ? createPrefixPrewarmCoordinator(prewarmIds, {
+          logger: params.logger,
+          ...(prewarmTimeoutMs !== undefined ? { prewarmTimeoutMs } : {}),
+        })
       : undefined;
   const coordinatedRunCache = prewarmCoordinator
     ? { ...params.runCache, prewarmCoordinator }
@@ -1039,6 +1059,11 @@ export function buildLocalReviewerSpecs(params: {
                 r.verifyReasoning ?? params.settings.verifyReasoning,
               verifyMaxTurns:
                 r.verifyMaxTurns ?? params.settings.verifyMaxTurns,
+              verifyRouting: r.verifyRouting ?? params.settings.verifyRouting,
+              skipUnanimousVerifyForNonBlockers:
+                r.skipUnanimousVerifyForNonBlockers ??
+                params.settings.skipUnanimousVerifyForNonBlockers,
+              repairModel: r.repairModel ?? params.settings.repairModel,
               // Boolean opt-out only: the command string never comes from config.
               verifyCommand:
                 r.verifyCommand === false ? undefined : params.verifyCommand,
@@ -1063,6 +1088,8 @@ export function buildLocalReviewerSpecs(params: {
               cacheRetention,
               promptLayout,
               prewarmPrefix,
+              prewarmWaitTimeoutMs:
+                r.prewarmWaitTimeoutMs ?? params.settings.prewarmWaitTimeoutMs,
               ...(prewarmCoordinator && prewarmEnabled
                 ? { prewarmParticipantId: participantId }
                 : {}),
@@ -1466,6 +1493,7 @@ program
                 cacheRetention,
                 promptLayout,
                 prewarmPrefix,
+                prewarmWaitTimeoutMs: settings.prewarmWaitTimeoutMs,
                 ensembleModels,
               },
             }),
@@ -1996,6 +2024,10 @@ program
                 verify: verifyExplicit
                   ? opts.verify
                   : (settings.verify ?? true),
+                verifyRouting: settings.verifyRouting,
+                skipUnanimousVerifyForNonBlockers:
+                  settings.skipUnanimousVerifyForNonBlockers,
+                repairModel: settings.repairModel,
                 verifyCommand: opts.verifyCommand,
                 precedentsText: settings.precedentsText,
                 hotspots: settings.hotspots,
@@ -2006,6 +2038,7 @@ program
                 cacheRetention,
                 promptLayout,
                 prewarmPrefix,
+                prewarmWaitTimeoutMs: settings.prewarmWaitTimeoutMs,
                 runCache,
                 logger,
               }),

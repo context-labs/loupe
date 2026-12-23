@@ -246,6 +246,9 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_PR_NUMBER`, `LOUPE_HARNESS`, `LOUPE_MODEL`, `LOUPE_REASONING`,
 `LOUPE_VERIFY_HARNESS`, `LOUPE_VERIFY_MODEL`, `LOUPE_VERIFY_REASONING`,
 `LOUPE_VERIFY_MAX_TURNS` (positive integer verification turn cap; overrides `.loupe.json` `verifyMaxTurns`, defaults to `6` capped by `maxTurns` when unset),
+`LOUPE_VERIFY_ROUTING` (`default` | `cross-family-non-blockers`; defaults to `default`),
+`LOUPE_SKIP_UNANIMOUS_VERIFY_FOR_NON_BLOCKERS` (`true` | `false`; defaults to `false`),
+`LOUPE_REPAIR_MODEL` (optional cheaper model ID for JSON syntax repair calls),
 `LOUPE_PROMPT_FILE`,
 `LOUPE_CONFIG`, `LOUPE_REVIEWER`, `LOUPE_COMMENT_SCOPE` (optional scope slug matching `^[A-Za-z0-9._-]+$`, excluding `"combined"` and `"stale"`, isolating summaries, baselines, check runs, and stale-review dismissal across concurrent workflows on the same PR), `LOUPE_DIR`, `LOUPE_CONVENTION_PATHS`,
 `LOUPE_CREDENTIAL_PROVIDERS`, `LOUPE_INFISICAL_ENV`,
@@ -255,7 +258,7 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_MAX_COMMENTS`, `LOUPE_PRIOR_COMMENTS`, `LOUPE_CROSS_REVIEWER_DEDUP`,
 `LOUPE_STREAMING_PUBLICATION` (empty / default `false` falls back to
 `.loupe.json` or `false`; `true` enables streaming publication),
-`LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`), `LOUPE_PROMPT_LAYOUT` (`legacy` | `shared-prefix`), `LOUPE_PREWARM_PREFIX` (`true` | `false`),
+`LOUPE_PROMPT_CACHE`, `LOUPE_CACHE_RETENTION` (`none` | `short` | `long`; forced to `none` when `prompt-cache` is `false`), `LOUPE_PROMPT_LAYOUT` (`legacy` | `shared-prefix`), `LOUPE_PREWARM_PREFIX` (`true` | `false`), `LOUPE_PREWARM_WAIT_TIMEOUT_MS` (non-negative integer ms; default `25000`, `0` skips waiting),
 `LOUPE_PATCH_ID_SKIP` (`off` | `shadow` | `on`; workflow env override and emergency kill switch taking precedence over `patch-id-skip` / `LOUPE_PATCH_ID_SKIP_INPUT` and `.loupe.json`),
 `LOUPE_PATCH_ID_SKIP_INPUT` (internal bridge for the `patch-id-skip` Action input so `LOUPE_PATCH_ID_SKIP=off` always wins),
 `LOUPE_ALLOWED_PROVIDER_HOSTS` (whip provider-host allow-list; see [credentials.md](credentials.md)),

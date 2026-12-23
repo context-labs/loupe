@@ -1413,7 +1413,7 @@ describe("shared-prefix prompt layout", () => {
     expect(codeParts.sharedPrefix).not.toContain("Check src/service.ts");
   });
 
-  it("shared-prefix mode produces byte-identical shared prefix across shards of the same PR", () => {
+  it("shared-prefix mode produces byte-identical shared prefix across shards and unsharded siblings of the same PR", () => {
     const sharedBase = {
       title: "Large multi-module change",
       description: "Touches service and helper.",
@@ -1430,6 +1430,10 @@ describe("shared-prefix prompt layout", () => {
       reviewerProfile: "chill" as const,
     };
 
+    const unsharded = buildUserPromptParts({
+      ...sharedBase,
+      scopedPaths: ["src/service.ts"],
+    });
     const shard1 = buildUserPromptParts({
       ...sharedBase,
       focusPaths: ["src/service.ts"],
@@ -1449,12 +1453,64 @@ describe("shared-prefix prompt layout", () => {
       },
     });
 
+    // When the canonical PR diff fits inlineDiffMaxChars, sharded and unsharded
+    // siblings share the exact same inlined sharedPrefix.
     expect(shard1.sharedPrefix).toBe(shard2.sharedPrefix);
+    expect(shard1.sharedPrefix).toBe(unsharded.sharedPrefix);
     expect(shard1.sharedPrefixLength).toBe(shard2.sharedPrefixLength);
+    expect(shard1.sharedPrefix).toContain("return check();");
+    expect(shard1.sharedPrefix).toContain("export function check()");
     expect(shard1.tail).toContain("Review shard 1/2");
-    expect(shard1.tail).toContain("return check();");
     expect(shard2.tail).toContain("Review shard 2/2");
-    expect(shard2.tail).toContain("export function check()");
+
+    // When the canonical PR diff exceeds inlineDiffMaxChars, sharded and
+    // unsharded siblings still share the exact same compact sharedPrefix, and
+    // each shard inlines only its assigned focus hunks in the tail.
+    const largeFiles: DiffFile[] = [
+      {
+        path: "src/service.ts",
+        patch: `@@ -1,1 +1,2 @@\n+export function service() { return check(); }\n+// ${"a".repeat(200)}\n`,
+      },
+      {
+        path: "src/helper.ts",
+        patch: `@@ -1,1 +1,2 @@\n+export function check() { return true; }\n+// ${"b".repeat(200)}\n`,
+      },
+    ];
+    const largeBase = {
+      ...sharedBase,
+      files: largeFiles,
+      inlineDiffMaxChars: 350,
+    };
+    const largeUnsharded = buildUserPromptParts({
+      ...largeBase,
+      scopedPaths: ["src/service.ts"],
+    });
+    const largeShard1 = buildUserPromptParts({
+      ...largeBase,
+      focusPaths: ["src/service.ts"],
+      shard: {
+        index: 1,
+        total: 2,
+        otherChangedExports: "- src/helper.ts: `check`",
+      },
+    });
+    const largeShard2 = buildUserPromptParts({
+      ...largeBase,
+      focusPaths: ["src/helper.ts"],
+      shard: {
+        index: 2,
+        total: 2,
+        otherChangedExports: "- src/service.ts: `service`",
+      },
+    });
+
+    expect(largeShard1.sharedPrefix).toBe(largeShard2.sharedPrefix);
+    expect(largeShard1.sharedPrefix).toBe(largeUnsharded.sharedPrefix);
+    expect(largeShard1.sharedPrefix).not.toContain("return check();");
+    expect(largeShard1.tail).toContain("Review shard 1/2");
+    expect(largeShard1.tail).toContain("return check();");
+    expect(largeShard2.tail).toContain("Review shard 2/2");
+    expect(largeShard2.tail).toContain("export function check()");
   });
 
   it("strictly fences untrusted PR content and neutralizes reviewer-instructions breakout tags", () => {

@@ -14,6 +14,7 @@ import {
   type PromptLayout,
   type ReasoningEffort,
   type ShardingConfig,
+  type VerifyRouting,
 } from "@loupe/core";
 import {
   dotenvProvider,
@@ -68,6 +69,11 @@ const envSchema = z.object({
   LOUPE_VERIFY_MODEL: optionalInput,
   LOUPE_VERIFY_REASONING: optionalInput,
   LOUPE_VERIFY_MAX_TURNS: optionalInput,
+  LOUPE_VERIFY_ROUTING: optionalInput,
+  LOUPE_SKIP_UNANIMOUS_VERIFY_FOR_NON_BLOCKERS: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => (v === undefined ? undefined : v === "true")),
+  LOUPE_REPAIR_MODEL: optionalInput,
   LOUPE_PROMPT_FILE: z.string().optional(),
   LOUPE_CONVENTION_PATHS: z
     .string()
@@ -118,6 +124,7 @@ const envSchema = z.object({
   LOUPE_PREWARM_PREFIX: optionalInput
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
+  LOUPE_PREWARM_WAIT_TIMEOUT_MS: optionalInput,
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -165,6 +172,28 @@ const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
 const CACHE_RETENTIONS = ["none", "short", "long"] as const;
 const PATCH_ID_SKIP_MODES = ["off", "shadow", "on"] as const;
 const PROMPT_LAYOUTS = ["legacy", "shared-prefix"] as const;
+const VERIFY_ROUTINGS = ["default", "cross-family-non-blockers"] as const;
+
+function asVerifyRouting(v: string | undefined): VerifyRouting | undefined {
+  if (v === undefined) return undefined;
+  if ((VERIFY_ROUTINGS as readonly string[]).includes(v)) {
+    return v as VerifyRouting;
+  }
+  throw new Error(
+    `Invalid verify-routing "${v}". Use: ${VERIFY_ROUTINGS.join(", ")}`,
+  );
+}
+
+function asPrewarmWaitTimeoutMs(v: string | undefined): number | undefined {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(
+      `Invalid prewarm-wait-timeout-ms "${v}". Use a non-negative integer.`,
+    );
+  }
+  return n;
+}
 
 function asHarnessName(v: string | undefined): HarnessName | undefined {
   if (v === undefined) return undefined;
@@ -238,6 +267,9 @@ export type ExplicitConfigInputs = {
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly verifyMaxTurns?: number;
+  readonly verifyRouting?: VerifyRouting;
+  readonly skipUnanimousVerifyForNonBlockers?: boolean;
+  readonly repairModel?: string;
   readonly profile?: Profile;
   readonly ensembleModels?: readonly EnsembleLegSpec[];
   readonly maxTurns?: number;
@@ -251,6 +283,7 @@ export type ExplicitConfigInputs = {
   readonly cacheRetention?: PromptCacheRetention;
   readonly promptLayout?: PromptLayout;
   readonly prewarmPrefix?: boolean;
+  readonly prewarmWaitTimeoutMs?: number;
 };
 
 export type Config = {
@@ -275,6 +308,12 @@ export type Config = {
   readonly verifyReasoning?: ReasoningEffort;
   /** Optional max tool turns override for the verification pass (default 6). */
   readonly verifyMaxTurns?: number;
+  /** Verification routing mode ("default" | "cross-family-non-blockers"). */
+  readonly verifyRouting?: VerifyRouting;
+  /** Skip agentic verification for unanimous 2/2+ cross-family non-blocker findings. */
+  readonly skipUnanimousVerifyForNonBlockers?: boolean;
+  /** Optional model override for pure JSON syntax repair calls. */
+  readonly repairModel?: string;
   readonly guidance?: string;
   readonly configPath?: string;
   readonly reviewerFilter?: string;
@@ -319,6 +358,8 @@ export type Config = {
   readonly promptLayout?: PromptLayout;
   /** Pre-warm shared prompt prefixes before parallel fan-out (defaults to true for shared-prefix, false for legacy). */
   readonly prewarmPrefix?: boolean;
+  /** Max milliseconds to await a keyed/explicit-cache pre-warm before parallel fan-out (default 25000). */
+  readonly prewarmWaitTimeoutMs?: number;
   /** Explicit LOUPE_* overrides that outrank per-reviewer .loupe.json settings. */
   readonly explicitInputs?: ExplicitConfigInputs;
   /** Optional top-level precedents file path relative to `configPath`. */
@@ -402,6 +443,10 @@ export function loadConfig(
   const explicitVerifyModel = env.LOUPE_VERIFY_MODEL;
   const explicitVerifyReasoning = asReasoning(env.LOUPE_VERIFY_REASONING);
   const explicitVerifyMaxTurns = asVerifyMaxTurns(env.LOUPE_VERIFY_MAX_TURNS);
+  const explicitVerifyRouting = asVerifyRouting(env.LOUPE_VERIFY_ROUTING);
+  const explicitSkipUnanimousVerifyForNonBlockers =
+    env.LOUPE_SKIP_UNANIMOUS_VERIFY_FOR_NON_BLOCKERS;
+  const explicitRepairModel = env.LOUPE_REPAIR_MODEL;
   const explicitProfile = asProfile(env.LOUPE_PROFILE);
   const explicitEnsembleModels = (() => {
     const fromEnv = env.LOUPE_ENSEMBLE.split(",")
@@ -442,6 +487,9 @@ export function loadConfig(
       : undefined;
   const explicitPromptLayout = asPromptLayout(env.LOUPE_PROMPT_LAYOUT);
   const explicitPrewarmPrefix = env.LOUPE_PREWARM_PREFIX;
+  const explicitPrewarmWaitTimeoutMs = asPrewarmWaitTimeoutMs(
+    env.LOUPE_PREWARM_WAIT_TIMEOUT_MS,
+  );
   const explicitInputs: ExplicitConfigInputs = {
     ...(explicitHarnessName !== undefined
       ? { harnessName: explicitHarnessName }
@@ -462,6 +510,18 @@ export function loadConfig(
       : {}),
     ...(explicitVerifyMaxTurns !== undefined
       ? { verifyMaxTurns: explicitVerifyMaxTurns }
+      : {}),
+    ...(explicitVerifyRouting !== undefined
+      ? { verifyRouting: explicitVerifyRouting }
+      : {}),
+    ...(explicitSkipUnanimousVerifyForNonBlockers !== undefined
+      ? {
+          skipUnanimousVerifyForNonBlockers:
+            explicitSkipUnanimousVerifyForNonBlockers,
+        }
+      : {}),
+    ...(explicitRepairModel !== undefined
+      ? { repairModel: explicitRepairModel }
       : {}),
     ...(explicitProfile !== undefined ? { profile: explicitProfile } : {}),
     ...(explicitEnsembleModels !== undefined
@@ -492,6 +552,9 @@ export function loadConfig(
     ...(explicitPrewarmPrefix !== undefined
       ? { prewarmPrefix: explicitPrewarmPrefix }
       : {}),
+    ...(explicitPrewarmWaitTimeoutMs !== undefined
+      ? { prewarmWaitTimeoutMs: explicitPrewarmWaitTimeoutMs }
+      : {}),
   };
 
   return {
@@ -517,6 +580,11 @@ export function loadConfig(
     verifyModel: explicitVerifyModel ?? file.verifyModel,
     verifyReasoning: explicitVerifyReasoning ?? file.verifyReasoning,
     verifyMaxTurns: explicitVerifyMaxTurns ?? file.verifyMaxTurns,
+    verifyRouting: explicitVerifyRouting ?? file.verifyRouting,
+    skipUnanimousVerifyForNonBlockers:
+      explicitSkipUnanimousVerifyForNonBlockers ??
+      file.skipUnanimousVerifyForNonBlockers,
+    repairModel: explicitRepairModel ?? file.repairModel,
     guidance: env.LOUPE_PROMPT_FILE
       ? readFileSync(inWorkspace(env.LOUPE_PROMPT_FILE), "utf8")
       : undefined,
@@ -565,6 +633,8 @@ export function loadConfig(
     cacheRetentionOverride: explicitCacheRetention,
     promptLayout: explicitPromptLayout ?? file.promptLayout,
     prewarmPrefix: explicitPrewarmPrefix ?? file.prewarmPrefix,
+    prewarmWaitTimeoutMs:
+      explicitPrewarmWaitTimeoutMs ?? file.prewarmWaitTimeoutMs,
     explicitInputs,
     precedentsFile: file.precedentsFile,
     precedentsText: file.precedentsText,

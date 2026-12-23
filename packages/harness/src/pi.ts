@@ -2443,19 +2443,52 @@ function applyPiCacheKeyCompat(
   };
 }
 
-function isPrewarmBlockedByCacheKeyMode(model: Model<Api>): boolean {
-  if (model.api !== "openai-completions") return false;
-  const openaiModel = model as Model<"openai-completions">;
-  if (openaiModel.compat?.promptCacheKeyMode !== "disabled") {
+function readPromptCacheKeyMode(model: Model<Api>): string | undefined {
+  const compat = (
+    model as { readonly compat?: { readonly promptCacheKeyMode?: string } }
+  ).compat;
+  return compat?.promptCacheKeyMode;
+}
+
+function supportsKeyedOrExplicitPromptCache(
+  model: Model<Api>,
+  cacheRetention: CacheRetention = "short",
+): boolean {
+  if (model.api === "anthropic-messages") return true;
+  if (
+    model.api === "openai-responses" ||
+    model.api === "openai-codex-responses" ||
+    model.api === "azure-openai-responses"
+  ) {
+    return readPromptCacheKeyMode(model) !== "disabled";
+  }
+  if (model.api === "openai-completions") {
+    const openaiModel = model as Model<"openai-completions">;
+    if (supportsAnthropicCacheControl(model)) return true;
+    const mode = openaiModel.compat?.promptCacheKeyMode;
+    if (mode === "enabled") return true;
+    if (mode === "auto" && cacheRetention === "long") return true;
+    if (openaiModel.compat?.sendSessionAffinityHeaders === true) return true;
+    // Direct OpenAI completions endpoints support prompt_cache_key unless disabled.
+    if (model.provider === "openai" && mode !== "disabled") {
+      return true;
+    }
     return false;
   }
-  // Backends using Anthropic cache_control breakpoints or explicit session
-  // affinity routing headers still reuse warmed prefixes without
-  // `prompt_cache_key`.
-  return (
-    !supportsAnthropicCacheControl(model) &&
-    openaiModel.compat?.sendSessionAffinityHeaders !== true
-  );
+  return false;
+}
+
+function prewarmSkipReasonForModel(
+  model: Model<Api>,
+  cacheRetention: CacheRetention = "short",
+): string | undefined {
+  if (supportsKeyedOrExplicitPromptCache(model, cacheRetention)) {
+    return undefined;
+  }
+  if (readPromptCacheKeyMode(model) === "disabled") {
+    return "prompt-cache-key-disabled";
+  }
+  return "unkeyed-prompt-cache";
 }
 
 /**
@@ -2513,7 +2546,10 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           ),
           true,
         );
-        if (isPrewarmBlockedByCacheKeyMode(resolved.model)) {
+        if (
+          prewarmSkipReasonForModel(resolved.model, cacheRetention) !==
+          undefined
+        ) {
           return false;
         }
         const prewarmThinking: ThinkingLevel = ctx.reasoning
@@ -2562,15 +2598,20 @@ export function piHarness(options?: PiHarnessOptions): Harness {
           options?.modelOverrides,
         );
         const capabilityResolved = applyPiCacheKeyCompat(rawResolved, true);
-        if (isPrewarmBlockedByCacheKeyMode(capabilityResolved.model)) {
+        const skipReason = prewarmSkipReasonForModel(
+          capabilityResolved.model,
+          cacheRetention,
+        );
+        if (skipReason !== undefined) {
           ctx.logger.debug(
-            "Skipping shared-prefix pre-warm for promptCacheKeyMode=disabled model",
+            "Skipping shared-prefix pre-warm for unkeyed prompt-cache model",
             {
               provider: capabilityResolved.model.provider,
               model: capabilityResolved.model.id,
+              reason: skipReason,
             },
           );
-          return { skipped: true, reason: "prompt-cache-key-disabled" };
+          return { skipped: true, reason: skipReason };
         }
         const resolved = applyPiCacheKeyCompat(
           rawResolved,

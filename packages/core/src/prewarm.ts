@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 
-import {
-  DEFAULT_PREWARM_TIMEOUT_MS,
-  HarnessError,
-  type HarnessPrewarmResult,
-} from "@loupe/harness";
+import { HarnessError, type HarnessPrewarmResult } from "@loupe/harness";
 import type { Logger } from "@loupe/logger";
 
 const DEFAULT_BARRIER_TIMEOUT_MS = 5_000;
+/**
+ * Default bounded wait budget (ms) for a shared-prefix pre-warm to finish
+ * writing the KV cache before parallel sibling legs/shards fan out.
+ */
+export const DEFAULT_PREWARM_WAIT_TIMEOUT_MS = 25_000;
 
 /**
  * Deterministic SHA-256 digest of the cache-shared prompt prefix (`agentic`
@@ -64,10 +65,14 @@ export type PrewarmSessionPlan = {
   readonly targetKey?: string;
   readonly sharedPrefixHash: string;
   /**
-   * Optional provider prompt-cache-key mode. Sessions with `"disabled"` are
-   * skipped immediately without waiting on the pre-warm barrier.
+   * Optional provider prompt-cache-key mode. When cache metadata is supplied,
+   * only sessions with `promptCacheKeyMode === "enabled"` or an explicit
+   * `cacheControlFormat` (e.g. `"anthropic"`) are warmed; unkeyed sessions
+   * skip pre-warm immediately without waiting on the barrier.
    */
   readonly promptCacheKeyMode?: "auto" | "enabled" | "disabled";
+  /** Optional explicit cache-control format (for example `"anthropic"`). */
+  readonly cacheControlFormat?: string;
   readonly prewarm: (
     signal: AbortSignal,
   ) => Promise<HarnessPrewarmResult | void>;
@@ -82,7 +87,10 @@ export type PrefixPrewarmCoordinator = {
   register(
     participantId: string,
     sessions: readonly PrewarmSessionPlan[],
-    opts?: { readonly signal?: AbortSignal },
+    opts?: {
+      readonly signal?: AbortSignal;
+      readonly waitTimeoutMs?: number;
+    },
   ): Promise<void>;
   /**
    * Mark a participant as finished/exited without registering (for example
@@ -93,8 +101,14 @@ export type PrefixPrewarmCoordinator = {
 
 export type PrefixPrewarmCoordinatorOptions = {
   readonly logger: Logger;
-  /** Max duration (ms) for a single pre-warm call (default 15_000). */
+  /** Max duration (ms) for a single pre-warm call (defaults to `prewarmWaitTimeoutMs`, 25_000). */
   readonly prewarmTimeoutMs?: number;
+  /**
+   * Bounded max duration (ms) to await a qualifying pre-warm promise before
+   * launching parallel fan-out legs (default 25_000). Falls through cleanly
+   * without failing if the timeout fires.
+   */
+  readonly prewarmWaitTimeoutMs?: number;
   /**
    * Max duration (ms) to wait for sibling participants to reach detector launch
    * after the first participant arrives (default 5_000).
@@ -179,26 +193,41 @@ async function runSinglePrewarm(
   }
 }
 
-async function awaitWithSignal(
+async function awaitWithSignalAndTimeout(
   promise: Promise<void>,
   signal: AbortSignal | undefined,
-): Promise<void> {
-  if (!signal) {
-    await promise;
-    return;
-  }
-  if (signal.aborted) return;
+  timeoutMs: number,
+): Promise<boolean> {
+  if (signal?.aborted) return false;
   const ABORTED = Symbol("aborted");
-  const { promise: abortPromise, resolve: resolveAbort } =
-    Promise.withResolvers<typeof ABORTED>();
-  const onAbort = (): void => {
-    resolveAbort(ABORTED);
-  };
-  signal.addEventListener("abort", onAbort, { once: true });
+  const TIMED_OUT = Symbol("timedOut");
+  const racers: Promise<unknown>[] = [promise];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const { promise: timeoutPromise, resolve: resolveTimeout } =
+    Promise.withResolvers<typeof TIMED_OUT>();
+  timer = setTimeout(() => {
+    resolveTimeout(TIMED_OUT);
+  }, timeoutMs);
+  racers.push(timeoutPromise);
+
+  let onAbort: (() => void) | undefined;
+  if (signal) {
+    const { promise: abortPromise, resolve: resolveAbort } =
+      Promise.withResolvers<typeof ABORTED>();
+    onAbort = () => {
+      resolveAbort(ABORTED);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    racers.push(abortPromise);
+  }
   try {
-    await Promise.race([promise, abortPromise]);
+    const outcome = await Promise.race(racers);
+    return outcome === TIMED_OUT;
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
@@ -209,8 +238,17 @@ async function awaitWithSignal(
  * `(harnessName, normalizedModel, sharedPrefixHash)` shared by `>= 2` sessions
  * before letting sibling legs fan out in parallel.
  */
-function isEligiblePrewarmSession(session: PrewarmSessionPlan): boolean {
-  return session.promptCacheKeyMode !== "disabled";
+export function isEligiblePrewarmSession(session: PrewarmSessionPlan): boolean {
+  if (
+    session.promptCacheKeyMode !== undefined ||
+    session.cacheControlFormat !== undefined
+  ) {
+    return (
+      session.promptCacheKeyMode === "enabled" ||
+      Boolean(session.cacheControlFormat)
+    );
+  }
+  return true;
 }
 
 export function createPrefixPrewarmCoordinator(
@@ -229,9 +267,16 @@ export function createPrefixPrewarmCoordinator(
     readonly keys: readonly string[];
     readonly wake: () => void;
   }>();
+  const prewarmWaitTimeoutMs = Math.max(
+    0,
+    opts.prewarmWaitTimeoutMs ?? DEFAULT_PREWARM_WAIT_TIMEOUT_MS,
+  );
   const prewarmTimeoutMs = Math.max(
     1,
-    opts.prewarmTimeoutMs ?? DEFAULT_PREWARM_TIMEOUT_MS,
+    opts.prewarmTimeoutMs ??
+      (prewarmWaitTimeoutMs > 0
+        ? prewarmWaitTimeoutMs
+        : DEFAULT_PREWARM_WAIT_TIMEOUT_MS),
   );
   const barrierTimeoutMs = Math.max(
     1,
@@ -340,6 +385,7 @@ export function createPrefixPrewarmCoordinator(
   const awaitOwnedGroups = async (
     sessions: readonly PrewarmSessionPlan[],
     signal: AbortSignal | undefined,
+    waitTimeoutMsOverride?: number,
   ): Promise<void> => {
     const groupPromises = new Set<Promise<void>>();
     for (const session of sessions) {
@@ -347,10 +393,29 @@ export function createPrefixPrewarmCoordinator(
       if (p) groupPromises.add(p);
     }
     if (groupPromises.size === 0) return;
-    await awaitWithSignal(
-      Promise.all([...groupPromises]).then(() => {}),
-      signal,
+    const effectiveWaitTimeoutMs =
+      waitTimeoutMsOverride !== undefined
+        ? Math.max(0, waitTimeoutMsOverride)
+        : prewarmWaitTimeoutMs;
+    if (effectiveWaitTimeoutMs === 0) return;
+    const allSettled = Promise.all([...groupPromises]).then(
+      () => {},
+      () => {},
     );
+    const timedOut = await awaitWithSignalAndTimeout(
+      allSettled,
+      signal,
+      effectiveWaitTimeoutMs,
+    );
+    if (timedOut) {
+      opts.logger.warn(
+        "Shared-prefix pre-warm wait budget elapsed; launching legs without waiting further",
+        {
+          prewarmWaitTimeoutMs: effectiveWaitTimeoutMs,
+          groups: groupPromises.size,
+        },
+      );
+    }
   };
 
   return {
@@ -364,13 +429,23 @@ export function createPrefixPrewarmCoordinator(
         return;
       }
 
+      const effectiveWaitTimeoutMs =
+        regOpts?.waitTimeoutMs !== undefined
+          ? Math.max(0, regOpts.waitTimeoutMs)
+          : prewarmWaitTimeoutMs;
+
       if (!expected.has(participantId) || barrierOpened) {
         if (expected.has(participantId) && !arrived.has(participantId)) {
           left.delete(participantId);
           arrived.set(participantId, sessions);
         }
         startQualifiedStandaloneGroups(sessions);
-        await awaitOwnedGroups(sessions, regOpts?.signal);
+        if (effectiveWaitTimeoutMs === 0) return;
+        await awaitOwnedGroups(
+          sessions,
+          regOpts?.signal,
+          effectiveWaitTimeoutMs,
+        );
         return;
       }
 
@@ -382,23 +457,38 @@ export function createPrefixPrewarmCoordinator(
 
       maybeOpenBarrier();
 
-      if (sessions.length === 0) {
-        // No eligible pre-warm sessions (for example promptCacheKeyMode=disabled):
-        // release immediately without waiting on sibling participants.
+      if (sessions.length === 0 || effectiveWaitTimeoutMs === 0) {
+        // No eligible pre-warm sessions (for example promptCacheKeyMode=disabled)
+        // or caller opted out of blocking (`waitTimeoutMs: 0`): release
+        // immediately without waiting on sibling participants or warm-up I/O.
         return;
       }
 
+      const deadline = Date.now() + effectiveWaitTimeoutMs;
       const requiredKeys = [...new Set(sessions.map(prewarmGroupKey))];
       const allGroupsStarted = requiredKeys.every((k) => startedGroups.has(k));
 
       if (!barrierOpened && !allGroupsStarted) {
+        const barrierRemaining = Math.max(0, deadline - Date.now());
+        if (barrierRemaining === 0) return;
         const { promise: waitPromise, resolve: wake } =
           Promise.withResolvers<void>();
         const waiter = { keys: requiredKeys, wake };
         waiters.add(waiter);
         armBarrierTimer();
         try {
-          await awaitWithSignal(waitPromise, regOpts?.signal);
+          const barrierTimedOut = await awaitWithSignalAndTimeout(
+            waitPromise,
+            regOpts?.signal,
+            barrierRemaining,
+          );
+          if (barrierTimedOut) {
+            opts.logger.warn(
+              "Shared-prefix pre-warm wait budget elapsed while awaiting siblings; launching legs",
+              { prewarmWaitTimeoutMs: effectiveWaitTimeoutMs },
+            );
+            return;
+          }
         } finally {
           waiters.delete(waiter);
           if (waiters.size === 0) {
@@ -407,7 +497,20 @@ export function createPrefixPrewarmCoordinator(
         }
       }
 
-      await awaitOwnedGroups(sessions, regOpts?.signal);
+      const remainingWaitMs = Math.max(0, deadline - Date.now());
+      if (remainingWaitMs === 0) {
+        const hasOwnedGroup = sessions.some((s) =>
+          startedGroups.has(prewarmGroupKey(s)),
+        );
+        if (hasOwnedGroup) {
+          opts.logger.warn(
+            "Shared-prefix pre-warm wait budget elapsed; launching legs without waiting further",
+            { prewarmWaitTimeoutMs: effectiveWaitTimeoutMs },
+          );
+        }
+        return;
+      }
+      await awaitOwnedGroups(sessions, regOpts?.signal, remainingWaitMs);
     },
     leave: (participantId) => {
       if (!expected.has(participantId) || arrived.has(participantId)) return;
@@ -428,6 +531,7 @@ export async function prewarmSharedPrefixes(
   opts: {
     readonly logger: Logger;
     readonly prewarmTimeoutMs?: number;
+    readonly prewarmWaitTimeoutMs?: number;
     readonly signal?: AbortSignal;
   },
 ): Promise<void> {
@@ -436,6 +540,7 @@ export async function prewarmSharedPrefixes(
   const coordinator = createPrefixPrewarmCoordinator(["single"], {
     logger: opts.logger,
     prewarmTimeoutMs: opts.prewarmTimeoutMs,
+    prewarmWaitTimeoutMs: opts.prewarmWaitTimeoutMs,
   });
   await coordinator.register("single", eligible, { signal: opts.signal });
 }

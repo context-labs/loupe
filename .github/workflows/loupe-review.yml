@@ -1,9 +1,9 @@
 name: "loupe self-review"
 
 # loupe dogfooding loupe: reviews its own PRs with the config in .loupe/config.json
-# (pi harness via LiteLLM: tiered code ensemble gpt-6.2-sol + claude-sonnet-5-5
+# (pi harness via LiteLLM: tiered code ensemble gpt-6.2-sol + claude-opus-5-6
 # verified by gemini-helium; docs single detector gemini-helium verified by
-# claude-sonnet-5-5; maxTurns 15, streamingPublication true). Advisory and
+# gpt-6.2-sol; maxTurns 15, streamingPublication true). Advisory and
 # non-blocking: the required check is CI (ci.yml); this never gates a merge.
 # @loupe chat lives in loupe-chat.yml.
 #
@@ -34,8 +34,13 @@ jobs:
     continue-on-error: true
     if: >-
       github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'renovate[bot]'
     steps:
+      - name: Debounce rapid pushes (90s)
+        if: github.event.action == 'synchronize'
+        run: sleep 90
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

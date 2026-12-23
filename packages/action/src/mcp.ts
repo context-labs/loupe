@@ -8,6 +8,7 @@ import {
   collectChurnHotspots,
   collectLocalDiff,
   createPrefixPrewarmCoordinator,
+  DEFAULT_PREWARM_WAIT_TIMEOUT_MS,
   createReviewRunCache,
   dedupeFindings,
   DEFAULT_HOTSPOTS_SINCE_DAYS,
@@ -1204,178 +1205,208 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           })
           .filter((id): id is string => id !== undefined);
         const prewarmParticipantSet = new Set(prewarmParticipantIds);
+        const prewarmTimeoutMs = activeTargets
+          .slice(0, MAX_CONCURRENT_MCP_REVIEWERS)
+          .reduce<number | undefined>((acc, reviewerProfile, idx) => {
+            if (!prewarmParticipantSet.has(String(idx))) return acc;
+            const v =
+              reviewerProfile?.prewarmWaitTimeoutMs ??
+              settings.prewarmWaitTimeoutMs;
+            const effective =
+              v === undefined || v <= 0 ? DEFAULT_PREWARM_WAIT_TIMEOUT_MS : v;
+            return acc === undefined ? effective : Math.max(acc, effective);
+          }, undefined);
         const prewarmCoordinator =
           prewarmParticipantIds.length >= 2
-            ? createPrefixPrewarmCoordinator(prewarmParticipantIds, { logger })
+            ? createPrefixPrewarmCoordinator(prewarmParticipantIds, {
+                logger,
+                ...(prewarmTimeoutMs !== undefined ? { prewarmTimeoutMs } : {}),
+              })
             : undefined;
         const coordinatedRunCache = prewarmCoordinator
           ? { ...runCache, prewarmCoordinator }
           : runCache;
 
-        const rawSettled = await mapWithConcurrency(
-          activeTargets,
-          MAX_CONCURRENT_MCP_REVIEWERS,
-          async (reviewerProfile, idx): Promise<SettledMcpReviewer> => {
-            const label = reviewerProfile?.name ?? "default";
-            const participantId = prewarmParticipantSet.has(String(idx))
-              ? String(idx)
-              : undefined;
-            try {
-              if (signal?.aborted) {
-                return { name: label, ok: false, error: "Review aborted" };
-              }
-              const guidance =
-                reviewerProfile?.guidance ??
-                (configPath && reviewerProfile?.promptFile
-                  ? readReviewerPromptFile(
-                      configPath,
-                      reviewerProfile.promptFile,
-                    )
-                  : undefined);
-              const harnessName =
-                input.harness ??
-                reviewerProfile?.harness ??
-                settings.harness ??
-                DEFAULT_HARNESS;
-              const verify =
-                input.verify ??
-                reviewerProfile?.verify ??
-                settings.verify ??
-                true;
-              const resolved = await resolveEnsembleAndVerifyHarnesses({
-                defaultHarnessName: harnessName,
-                verify,
-                verifyHarnessName:
-                  reviewerProfile?.verifyHarness ?? settings.verifyHarness,
-                ensembleModels:
-                  input.model === undefined
-                    ? (reviewerProfile?.ensemble ?? settings.ensemble)
-                    : undefined,
-                cacheRetentionOverride: input.cacheRetention,
-                resolveOne: getResolvedHarness,
-              });
-              if (signal?.aborted) {
-                return { name: label, ok: false, error: "Review aborted" };
-              }
+        let rawSettled: Array<SettledMcpReviewer | undefined>;
+        try {
+          rawSettled = await mapWithConcurrency(
+            activeTargets,
+            MAX_CONCURRENT_MCP_REVIEWERS,
+            async (reviewerProfile, idx): Promise<SettledMcpReviewer> => {
+              const label = reviewerProfile?.name ?? "default";
+              const participantId = prewarmParticipantSet.has(String(idx))
+                ? String(idx)
+                : undefined;
+              try {
+                if (signal?.aborted) {
+                  return { name: label, ok: false, error: "Review aborted" };
+                }
+                const guidance =
+                  reviewerProfile?.guidance ??
+                  (configPath && reviewerProfile?.promptFile
+                    ? readReviewerPromptFile(
+                        configPath,
+                        reviewerProfile.promptFile,
+                      )
+                    : undefined);
+                const harnessName =
+                  input.harness ??
+                  reviewerProfile?.harness ??
+                  settings.harness ??
+                  DEFAULT_HARNESS;
+                const verify =
+                  input.verify ??
+                  reviewerProfile?.verify ??
+                  settings.verify ??
+                  true;
+                const resolved = await resolveEnsembleAndVerifyHarnesses({
+                  defaultHarnessName: harnessName,
+                  verify,
+                  verifyHarnessName:
+                    reviewerProfile?.verifyHarness ?? settings.verifyHarness,
+                  ensembleModels:
+                    input.model === undefined
+                      ? (reviewerProfile?.ensemble ?? settings.ensemble)
+                      : undefined,
+                  cacheRetentionOverride: input.cacheRetention,
+                  resolveOne: getResolvedHarness,
+                });
+                if (signal?.aborted) {
+                  return { name: label, ok: false, error: "Review aborted" };
+                }
 
-              const localReq: LocalReviewRequest = {
-                diff,
-                harness: resolved.harness,
-                harnessEnv: resolved.harnessEnv,
-                workdir,
-                whipConfig: settings.whip,
-                conventionPaths: DEFAULT_CONVENTION_PATHS,
-                dirs: reviewerProfile?.dirs ?? settings.dirs,
-                reviewerName: reviewerProfile?.name,
-                guidance,
-                include: reviewerProfile?.include,
-                exclude: reviewerProfile?.exclude,
-                whenChanged: reviewerProfile?.whenChanged,
-                agentic: reviewerProfile?.agentic ?? true,
-                model:
-                  input.model ??
-                  reviewerProfile?.model ??
-                  settings.model ??
-                  settings.whip?.defaultModel ??
-                  settings.whip?.models[0] ??
-                  DEFAULT_MODEL,
-                reasoning:
-                  input.reasoning ??
-                  reviewerProfile?.reasoning ??
-                  settings.reasoning,
-                profile:
-                  reviewerProfile?.profile ?? settings.profile ?? "chill",
-                verify,
-                verifyHarness: resolved.verifyHarness,
-                verifyHarnessEnv: resolved.verifyHarnessEnv,
-                verifyModel:
-                  reviewerProfile?.verifyModel ?? settings.verifyModel,
-                verifyReasoning:
-                  reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
-                verifyMaxTurns:
-                  reviewerProfile?.verifyMaxTurns ?? settings.verifyMaxTurns,
-                // Boolean opt-out only: the command string never comes from config.
-                verifyCommand:
-                  reviewerProfile?.verifyCommand === false
-                    ? undefined
-                    : startupVerifyCommand,
-                pathInstructions: reviewerProfile?.pathInstructions,
-                precedentsText:
-                  reviewerProfile?.precedentsText ?? settings.precedentsText,
-                hotspots: reviewerProfile?.hotspots ?? settings.hotspots,
-                incidentMemoryText:
-                  reviewerProfile?.incidentMemoryText ??
-                  settings.incidentMemoryText,
-                ensembleModels: resolved.ensembleModels,
-                skills: reviewerProfile?.skills,
-                timezone: settings.timezone ?? "UTC",
-                maxTurns: reviewerProfile?.maxTurns ?? settings.maxTurns,
-                compactionMaxTokens:
-                  reviewerProfile?.compactionMaxTokens ??
-                  settings.compactionMaxTokens,
-                maxComments:
-                  reviewerProfile?.maxComments ?? settings.maxComments,
-                inlineDiffMaxChars:
-                  reviewerProfile?.inlineDiffMaxChars ??
-                  settings.inlineDiffMaxChars,
-                sharding: reviewerProfile?.sharding ?? settings.sharding,
-                procedure: reviewerProfile?.procedure ?? settings.procedure,
-                promptCache:
-                  reviewerProfile?.promptCache ?? settings.promptCache,
-                cacheRetention:
-                  input.cacheRetention ??
-                  reviewerProfile?.cacheRetention ??
-                  settings.cacheRetention,
-                promptLayout:
-                  reviewerProfile?.promptLayout ?? settings.promptLayout,
-                prewarmPrefix:
-                  reviewerProfile?.prewarmPrefix ?? settings.prewarmPrefix,
-                ...(participantId
-                  ? { prewarmParticipantId: participantId }
-                  : {}),
-                signal,
-                runCache: participantId ? coordinatedRunCache : runCache,
-                logger,
-              };
+                const localReq: LocalReviewRequest = {
+                  diff,
+                  harness: resolved.harness,
+                  harnessEnv: resolved.harnessEnv,
+                  workdir,
+                  whipConfig: settings.whip,
+                  conventionPaths: DEFAULT_CONVENTION_PATHS,
+                  dirs: reviewerProfile?.dirs ?? settings.dirs,
+                  reviewerName: reviewerProfile?.name,
+                  guidance,
+                  include: reviewerProfile?.include,
+                  exclude: reviewerProfile?.exclude,
+                  whenChanged: reviewerProfile?.whenChanged,
+                  agentic: reviewerProfile?.agentic ?? true,
+                  model:
+                    input.model ??
+                    reviewerProfile?.model ??
+                    settings.model ??
+                    settings.whip?.defaultModel ??
+                    settings.whip?.models[0] ??
+                    DEFAULT_MODEL,
+                  reasoning:
+                    input.reasoning ??
+                    reviewerProfile?.reasoning ??
+                    settings.reasoning,
+                  profile:
+                    reviewerProfile?.profile ?? settings.profile ?? "chill",
+                  verify,
+                  verifyHarness: resolved.verifyHarness,
+                  verifyHarnessEnv: resolved.verifyHarnessEnv,
+                  verifyModel:
+                    reviewerProfile?.verifyModel ?? settings.verifyModel,
+                  verifyReasoning:
+                    reviewerProfile?.verifyReasoning ??
+                    settings.verifyReasoning,
+                  verifyMaxTurns:
+                    reviewerProfile?.verifyMaxTurns ?? settings.verifyMaxTurns,
+                  verifyRouting:
+                    reviewerProfile?.verifyRouting ?? settings.verifyRouting,
+                  skipUnanimousVerifyForNonBlockers:
+                    reviewerProfile?.skipUnanimousVerifyForNonBlockers ??
+                    settings.skipUnanimousVerifyForNonBlockers,
+                  repairModel:
+                    reviewerProfile?.repairModel ?? settings.repairModel,
+                  // Boolean opt-out only: the command string never comes from config.
+                  verifyCommand:
+                    reviewerProfile?.verifyCommand === false
+                      ? undefined
+                      : startupVerifyCommand,
+                  pathInstructions: reviewerProfile?.pathInstructions,
+                  precedentsText:
+                    reviewerProfile?.precedentsText ?? settings.precedentsText,
+                  hotspots: reviewerProfile?.hotspots ?? settings.hotspots,
+                  incidentMemoryText:
+                    reviewerProfile?.incidentMemoryText ??
+                    settings.incidentMemoryText,
+                  ensembleModels: resolved.ensembleModels,
+                  skills: reviewerProfile?.skills,
+                  timezone: settings.timezone ?? "UTC",
+                  maxTurns: reviewerProfile?.maxTurns ?? settings.maxTurns,
+                  compactionMaxTokens:
+                    reviewerProfile?.compactionMaxTokens ??
+                    settings.compactionMaxTokens,
+                  maxComments:
+                    reviewerProfile?.maxComments ?? settings.maxComments,
+                  inlineDiffMaxChars:
+                    reviewerProfile?.inlineDiffMaxChars ??
+                    settings.inlineDiffMaxChars,
+                  sharding: reviewerProfile?.sharding ?? settings.sharding,
+                  procedure: reviewerProfile?.procedure ?? settings.procedure,
+                  promptCache:
+                    reviewerProfile?.promptCache ?? settings.promptCache,
+                  cacheRetention:
+                    input.cacheRetention ??
+                    reviewerProfile?.cacheRetention ??
+                    settings.cacheRetention,
+                  promptLayout:
+                    reviewerProfile?.promptLayout ?? settings.promptLayout,
+                  prewarmPrefix:
+                    reviewerProfile?.prewarmPrefix ?? settings.prewarmPrefix,
+                  prewarmWaitTimeoutMs:
+                    reviewerProfile?.prewarmWaitTimeoutMs ??
+                    settings.prewarmWaitTimeoutMs,
+                  ...(participantId
+                    ? { prewarmParticipantId: participantId }
+                    : {}),
+                  signal,
+                  runCache: participantId ? coordinatedRunCache : runCache,
+                  logger,
+                };
 
-              if (deps.runLocalReview) {
-                const result = await deps.runLocalReview(localReq);
-                const concerns =
-                  (
-                    result as ReviewResult & {
-                      readonly concerns?: readonly Concern[];
-                    }
-                  ).concerns ?? [];
+                if (deps.runLocalReview) {
+                  const result = await deps.runLocalReview(localReq);
+                  const concerns =
+                    (
+                      result as ReviewResult & {
+                        readonly concerns?: readonly Concern[];
+                      }
+                    ).concerns ?? [];
+                  return {
+                    name: label,
+                    ok: true,
+                    empty: false,
+                    result,
+                    concerns,
+                  };
+                }
+                const produced = await produceLocalReviewFn(localReq);
                 return {
                   name: label,
                   ok: true,
-                  empty: false,
-                  result,
-                  concerns,
+                  empty: Boolean(produced.empty),
+                  produced,
+                  concerns: produced.review.concerns,
                 };
+              } catch (err: unknown) {
+                return {
+                  name: label,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              } finally {
+                if (participantId) {
+                  prewarmCoordinator?.leave(participantId);
+                }
               }
-              const produced = await produceLocalReviewFn(localReq);
-              return {
-                name: label,
-                ok: true,
-                empty: Boolean(produced.empty),
-                produced,
-                concerns: produced.review.concerns,
-              };
-            } catch (err: unknown) {
-              return {
-                name: label,
-                ok: false,
-                error: err instanceof Error ? err.message : String(err),
-              };
-            } finally {
-              if (participantId) {
-                prewarmCoordinator?.leave(participantId);
-              }
-            }
-          },
-          signal,
-        );
+            },
+            signal,
+          );
+        } finally {
+          runCache.dispose?.();
+        }
 
         if (signal?.aborted) {
           throw new Error("Review aborted");

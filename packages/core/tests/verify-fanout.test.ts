@@ -636,21 +636,21 @@ describe("verify fanout optimizations", () => {
           const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
             Number(m[1]),
           );
-          // Shard 0 has [0, 1, 2] (3 majority warnings on svc/a.ts).
-          // Shard 1 has [3, 4] (2 minority blockers on svc/a.ts).
-          // #3 emits an invalid out-of-shard duplicateOf: 0 (must be IGNORED
-          // so blocker #3 is NOT erased); #4 emits a valid in-shard
-          // duplicateOf: 3 (merges into #3).
+          // Shard 0 has [0..5] (6 majority warnings on svc/a.ts).
+          // Shard 1 has [6, 7] (2 minority blockers on svc/a.ts).
+          // #6 emits an invalid out-of-shard duplicateOf: 0 (must be IGNORED
+          // so blocker #6 is NOT erased); #7 emits a valid in-shard
+          // duplicateOf: 6 (merges into #6).
           return JSON.stringify({
             verdicts: ids.map((index) => ({
               index,
               real: true,
-              ...(index === 3 ? { duplicateOf: 0 } : {}),
-              ...(index === 4 ? { duplicateOf: 3 } : {}),
+              ...(index === 6 ? { duplicateOf: 0 } : {}),
+              ...(index === 7 ? { duplicateOf: 6 } : {}),
             })),
           });
         }
-        const threeMajority = [
+        const sixMajority = [
           {
             path: "svc/a.ts",
             line: 2,
@@ -672,10 +672,31 @@ describe("verify fanout optimizations", () => {
             title: "Leaked file descriptor",
             body: "Temporary socket stays open after timeout cancellation.",
           },
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Stale cursor pagination",
+            body: "Page cursor skips records inserted between fetches.",
+          },
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Race on shared map",
+            body: "Concurrent eviction deletes an active entry mid-flight.",
+          },
+          {
+            path: "svc/a.ts",
+            line: 2,
+            severity: "warning",
+            title: "Missing abort cleanup",
+            body: "Listener stays attached when parent signal aborts early.",
+          },
         ];
         if (ctx.model === "openai/gpt-5.4") {
           return reviewJson([
-            ...threeMajority,
+            ...sixMajority,
             {
               path: "svc/a.ts",
               line: 2,
@@ -687,7 +708,7 @@ describe("verify fanout optimizations", () => {
         }
         if (ctx.model === "anthropic/claude-opus-4-6") {
           return reviewJson([
-            ...threeMajority,
+            ...sixMajority,
             {
               path: "svc/a.ts",
               line: 2,
@@ -697,7 +718,7 @@ describe("verify fanout optimizations", () => {
             },
           ]);
         }
-        return reviewJson(threeMajority);
+        return reviewJson(sixMajority);
       },
     };
 
@@ -713,17 +734,20 @@ describe("verify fanout optimizations", () => {
       }),
     );
 
-    // 3 majority warnings + 1 promoted minority blocker (#3 preserved despite
-    // out-of-shard duplicateOf: 0, #4 merged into #3 via in-shard duplicateOf: 3).
-    expect(produced.inline).toHaveLength(4);
-    expect(produced.inline.slice(0, 3).map((f) => f.severity)).toEqual([
+    // 6 majority warnings + 1 promoted minority blocker (#6 preserved despite
+    // out-of-shard duplicateOf: 0, #7 merged into #6 via in-shard duplicateOf: 6).
+    expect(produced.inline).toHaveLength(7);
+    expect(produced.inline.slice(0, 6).map((f) => f.severity)).toEqual([
+      "warning",
+      "warning",
+      "warning",
       "warning",
       "warning",
       "warning",
     ]);
-    expect(produced.inline[3]?.severity).toBe("blocker");
-    expect(produced.inline[3]?.title).toBe("Auth bypass blocker");
-    expect(produced.inline[3]?.consensus?.agreedModels).toEqual([
+    expect(produced.inline[6]?.severity).toBe("blocker");
+    expect(produced.inline[6]?.title).toBe("Auth bypass blocker");
+    expect(produced.inline[6]?.consensus?.agreedModels).toEqual([
       "openai/gpt-5.4",
       "anthropic/claude-opus-4-6",
     ]);

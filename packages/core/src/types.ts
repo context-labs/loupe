@@ -18,6 +18,17 @@ export type PromptLayout = "legacy" | "shared-prefix";
 export const DEFAULT_PROMPT_LAYOUT: PromptLayout = "legacy";
 
 /**
+ * Verification model routing mode.
+ * - `"default"` (default): route verifiable findings through the configured verifier (`verifyModel` or non-author peer).
+ * - `"cross-family-non-blockers"`: keep all `blocker` findings on the configured `verifyModel`,
+ *   and route non-blocker (`warning`/`nit`) minority findings from a multi-family ensemble
+ *   to an independent surviving ensemble leg from a different model family (never self-grading).
+ */
+export type VerifyRouting = "default" | "cross-family-non-blockers";
+
+export const DEFAULT_VERIFY_ROUTING: VerifyRouting = "default";
+
+/**
  * Resolve whether shared-prefix cache pre-warming is enabled.
  * Requires `promptLayout === "shared-prefix"`; defaults to `true` there and
  * returns `false` under `promptLayout: "legacy"`.

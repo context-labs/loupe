@@ -5,6 +5,9 @@
   "verifyModel": "anthropic/claude-sonnet-4-6",
   "verifyReasoning": "high",
   "verifyMaxTurns": 8,
+  "verifyRouting": "default",
+  "skipUnanimousVerifyForNonBlockers": false,
+  "repairModel": "moonshotai/kimi-k3.1-pro",
   "compactionMaxTokens": 128000,
   "timezone": "PST",
   "dir": "inference",
@@ -13,6 +16,7 @@
   "cacheRetention": "short",
   "promptLayout": "legacy",
   "prewarmPrefix": false,
+  "prewarmWaitTimeoutMs": 25000,
   "inlineDiffMaxChars": 60000,
   "sharding": {
     "maxFiles": 12,
