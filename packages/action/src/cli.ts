@@ -778,7 +778,7 @@ function isLinuxProcFdPipeLink(entry: string, target: string): boolean {
   );
 }
 
-function canonicalizeWorkdir(workdir: string): string {
+function canonicalizeWorkdir(workdir: string): string | undefined {
   const realpathFn =
     typeof realpathSync.native === "function"
       ? realpathSync.native
@@ -786,7 +786,7 @@ function canonicalizeWorkdir(workdir: string): string {
   try {
     return realpathFn(workdir);
   } catch {
-    return resolve(workdir);
+    return undefined;
   }
 }
 
@@ -1492,7 +1492,8 @@ program
           : undefined;
         const token = resolveToken(opts.token);
         const octokit = makeOctokit(token, logger);
-        const workdirAbs = canonicalizeWorkdir(opts.workdir);
+        const canonicalWorkdir = canonicalizeWorkdir(opts.workdir);
+        const effectiveWorkdir = canonicalWorkdir ?? opts.workdir;
         const base = {
           token,
           octokit,
@@ -1500,7 +1501,7 @@ program
           repo,
           pullNumber,
           harnessName,
-          workdir: workdirAbs,
+          workdir: effectiveWorkdir,
           conventionPaths: opts.conventions
             .split(",")
             .map((p) => p.trim())
@@ -1537,19 +1538,27 @@ program
 
         // Resolve Git repository top-level once against canonical `--workdir`,
         // stripping only the terminating newline so trailing spaces are preserved.
-        const topLevelRes = spawnSync(
-          "git",
-          ["-C", workdirAbs, "rev-parse", "--show-toplevel"],
-          { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-        );
+        // If `realpath` failed (for example `/repo/file/..`), treat the checkout
+        // as unavailable rather than lexically collapsing `..`.
+        const topLevelRes = canonicalWorkdir
+          ? spawnSync(
+              "git",
+              ["-C", canonicalWorkdir, "rev-parse", "--show-toplevel"],
+              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+            )
+          : undefined;
         const rawTopLevel =
-          topLevelRes.status === 0
+          topLevelRes?.status === 0
             ? topLevelRes.stdout.replace(/\r?\n$/, "")
             : "";
-        const repoRootUsable = Boolean(rawTopLevel && existsSync(rawTopLevel));
-        const repoRootAbs = repoRootUsable
+        const canonicalTopLevel = rawTopLevel
           ? canonicalizeWorkdir(rawTopLevel)
-          : workdirAbs;
+          : undefined;
+        const repoRootUsable = Boolean(
+          canonicalTopLevel && existsSync(canonicalTopLevel),
+        );
+        const repoRootAbs =
+          canonicalTopLevel ?? canonicalWorkdir ?? resolve(opts.workdir);
         const hasUnverifiedTraversal = (
           parents: readonly string[] | undefined,
         ) =>
@@ -1908,7 +1917,7 @@ program
             owner,
             repo,
             pullNumber,
-            workdir: workdirAbs,
+            workdir: effectiveWorkdir,
             fetchPull: () =>
               fetchPullContext(octokit, {
                 owner,
@@ -2041,7 +2050,7 @@ program
           owner,
           repo,
           pullNumber,
-          workdir: workdirAbs,
+          workdir: effectiveWorkdir,
           ...(singlePromptNeedsPullCheck
             ? {
                 fetchPull: () =>

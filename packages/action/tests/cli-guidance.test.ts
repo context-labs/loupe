@@ -123,6 +123,18 @@ describe("review CLI guidance provenance", () => {
     expect(input.untrustedGuidance).toBe(true);
   });
 
+  it("does not collapse an invalid --workdir like /repo/README.md/..", async () => {
+    const readme = join(repo, "README.md");
+    writeFileSync(readme, "hello");
+    const externalPrompt = join(policy, "prompt.md");
+    writeFileSync(externalPrompt, "policy");
+    const invalidWorkdir = `${readme}/..`;
+
+    const input = await review("--prompt-file", externalPrompt, invalidWorkdir);
+    expect(input.workdir).toBe(invalidWorkdir);
+    expect(input.untrustedGuidance).toBe(true);
+  });
+
   it.skipIf(process.platform !== "linux")(
     "keeps piped /dev/stdin --prompt-file guidance trusted on Linux even when cwd is inside the repo",
     () => {
