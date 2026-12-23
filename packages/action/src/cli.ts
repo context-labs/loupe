@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   statSync,
   writeFileSync,
@@ -768,23 +769,36 @@ function checkoutDefinesAllowedProviderHosts(dirs: readonly string[]): boolean {
   return false;
 }
 
-export function hasUnverifiedTraversal(path: string): boolean {
-  // Check each component before a later ".." can erase it, even when the
-  // canonical and lexically normalized paths happen to agree.
-  const { root } = parse(path);
-  let cur = root || ".";
-  for (const part of path
-    .slice(root.length)
-    .split(sep === "\\" ? /[\\/]+/ : /\/+/)) {
-    if (!part || part === ".") continue;
-    cur = join(cur, part);
-    try {
-      if (lstatSync(cur).isSymbolicLink()) return true;
-    } catch {
-      return true;
+/** Directories controlling each traversed link, or undefined on inspection failure. */
+export function symlinkParents(path: string): readonly string[] | undefined {
+  const parts = (p: string) =>
+    p.slice(parse(p).root.length).split(sep === "\\" ? /[\\/]+/ : /\/+/);
+  const pending = parts(path);
+  let dir = parse(path).root || process.cwd();
+  const parents: string[] = [];
+  try {
+    while (pending.length) {
+      const part = pending.shift();
+      if (!part || part === ".") continue;
+      const entry = join(dir, part);
+      const stat = lstatSync(entry);
+      if (!stat.isSymbolicLink()) {
+        if (pending.length && !stat.isDirectory()) return undefined;
+        dir = entry;
+        continue;
+      }
+      // Expand one hop at a time so neither a chain nor a later ".." can
+      // hide a link in the checkout. Bound cycles as on Linux.
+      if (parents.length >= 40) return undefined;
+      parents.push(dir);
+      const target = readlinkSync(entry);
+      dir = parse(target).root || dir;
+      pending.unshift(...parts(target));
     }
+  } catch {
+    return undefined;
   }
-  return false;
+  return parents;
 }
 
 export function isPathInsideDir(
@@ -1209,7 +1223,7 @@ export function formatLocalReviewText(input: {
   return lines.join("\n");
 }
 
-const program = new Command();
+export const program = new Command();
 
 program
   .name("loupe")
@@ -1370,10 +1384,10 @@ program
           opts.promptCache === false;
         const prewarmPrefixExplicit =
           cmd.getOptionValueSource("prewarmPrefix") === "cli";
+        const guidancePath = opts.config || opts.promptFile;
+        const guidanceLinks = guidancePath ? symlinkParents(guidancePath) : [];
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
-        const configTraversalUnverified =
-          opts.config !== undefined && hasUnverifiedTraversal(opts.config);
         const settings = opts.config ? loadSettings(opts.config) : {};
         const harnessName = opts.harness ?? settings.harness ?? "whip";
         const model =
@@ -1482,6 +1496,11 @@ program
             : "";
         const repoRootUsable = Boolean(rawTopLevel && existsSync(rawTopLevel));
         const repoRootAbs = repoRootUsable ? resolve(rawTopLevel) : workdirAbs;
+        const hasUnverifiedTraversal = (
+          parents: readonly string[] | undefined,
+        ) =>
+          parents === undefined ||
+          parents.some((dir) => isPathInsideDir(repoRootAbs, dir));
         const toGitRelPath = (abs: string): string =>
           relative(repoRootAbs, abs).split(sep).join("/");
         // Compare in-memory loaded bytes against the committed blob at
@@ -1603,11 +1622,11 @@ program
           if (!params.hasGuidance || params.files.length === 0) {
             return { untrusted: false };
           }
-          if (configTraversalUnverified) {
+          if (hasUnverifiedTraversal(guidanceLinks)) {
             return {
               untrusted: true,
               reason:
-                "config path traverses a symlink or could not be verified",
+                "guidance path traverses a repository symlink or could not be verified",
             };
           }
           const trackedTargets = params.files.map((f) => {
@@ -1667,9 +1686,9 @@ program
           for (const t of trackedTargets) {
             if (!t.inRepo) continue;
             if (
-              hasUnverifiedTraversal(t.absPath) ||
+              hasUnverifiedTraversal(symlinkParents(t.absPath)) ||
               (t.lexicalPath !== undefined &&
-                hasUnverifiedTraversal(t.lexicalPath))
+                hasUnverifiedTraversal(symlinkParents(t.lexicalPath)))
             ) {
               return {
                 untrusted: true,
@@ -1948,11 +1967,11 @@ program
           return;
         }
 
-        const singlePromptAbs = opts.promptFile
-          ? resolve(opts.promptFile)
+        const singlePromptBytes = opts.promptFile
+          ? readFileSync(opts.promptFile)
           : undefined;
-        const singlePromptBytes = singlePromptAbs
-          ? readFileSync(singlePromptAbs)
+        const singlePromptAbs = opts.promptFile
+          ? realpathSync.native(opts.promptFile)
           : undefined;
         const singleGuidanceText = singlePromptBytes
           ? singlePromptBytes.toString("utf8")

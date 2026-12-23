@@ -25,7 +25,6 @@ import {
   cliStaleDismissalPlan,
   executeCliReview,
   formatLocalReviewText,
-  hasUnverifiedTraversal,
   isPathInsideDir,
   loadCliSettings,
   parseCliEnsemble,
@@ -36,6 +35,7 @@ import {
   resolveEvalConfigPath,
   resolveToken,
   runCliAggregateStaleDismissal,
+  symlinkParents,
 } from "../src/cli";
 import type { LoupeSettings, Reviewer } from "../src/reviewers";
 
@@ -44,7 +44,7 @@ describe("CLI helpers", () => {
     vi.unstubAllEnvs();
   });
 
-  it("fences config paths with symlinks or unverifiable components before ..", () => {
+  it("records symlinks and inspection failures before ..", () => {
     const dir = realpathSync.native(
       mkdtempSync(join(tmpdir(), "loupe-traversal-")),
     );
@@ -53,9 +53,9 @@ describe("CLI helpers", () => {
       symlinkSync("sub", join(dir, "link"));
       writeFileSync(join(dir, "config.json"), "{}");
       const path = (part: string) => `${dir}/${part}/../config.json`;
-      expect(hasUnverifiedTraversal(path("sub"))).toBe(false);
-      expect(hasUnverifiedTraversal(path("link"))).toBe(true);
-      expect(hasUnverifiedTraversal(path("missing"))).toBe(true);
+      expect(symlinkParents(path("sub"))).toEqual([]);
+      expect(symlinkParents(path("link"))).toEqual([dir]);
+      expect(symlinkParents(path("missing"))).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
