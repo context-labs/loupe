@@ -920,4 +920,38 @@ describe("superseded termination & graceful drain", () => {
       }),
     );
   });
+
+  it("blocks normal final summary via pre-write admitMutation when head moves during comment discovery", async () => {
+    produceHandler = async (_input, name) => makeProduced(name);
+    publishHandler = async () => undefined;
+    // Simulate head moving during upsertCombinedSummary's comment discovery
+    // (after the pre-upsert freshness check passed, before the write).
+    mockUpsertCombinedSummary.mockImplementationOnce(
+      async (_octokit, _ref, _body, opts) => {
+        mockPullHead = HEAD_2;
+        if (opts?.admitMutation && !(await opts.admitMutation("summary"))) {
+          throw new Error("Review superseded: mutation rejected");
+        }
+        summaryCalls.push({ body: _body, opts });
+        return { body: _body, truncated: false };
+      },
+    );
+    makeOctokit();
+    const skippedReasons: string[] = [];
+    const outcomes = await runReviews(
+      baseConfig({
+        serializedPrLock: false,
+        streamingPublication: false,
+        pollIntervalSeconds: 0,
+      }),
+      makeLogger(),
+      {
+        pollIntervalMs: 0,
+        onSummarySkipped: (reason) => skippedReasons.push(reason),
+      },
+    );
+    expect(outcomes).toHaveLength(2);
+    expect(summaryCalls).toHaveLength(0);
+    expect(skippedReasons).toEqual(["head-moved"]);
+  });
 });

@@ -89,6 +89,7 @@ type ReplySink = {
     commentId: number,
     body: string,
     signal?: AbortSignal,
+    opts?: { readonly noRetry?: boolean },
   ) => Promise<void>;
 };
 
@@ -104,20 +105,28 @@ function makeReplySink(
     return {
       post: (body) =>
         replyToReviewComment(octokit, ref, replyRootCommentId, body),
-      update: async (commentId, body, signal) => {
+      update: async (commentId, body, signal, opts) => {
         if (typeof octokit.pulls?.updateReviewComment === "function") {
-          if (signal) {
-            await updateReviewComment(octokit, ref, commentId, body, signal);
+          if (signal || opts) {
+            await updateReviewComment(
+              octokit,
+              ref,
+              commentId,
+              body,
+              signal,
+              opts,
+            );
           } else {
             await updateReviewComment(octokit, ref, commentId, body);
           }
-        } else if (signal) {
+        } else if (signal || opts) {
           await replyToReviewComment(
             octokit,
             ref,
             replyRootCommentId,
             body,
             signal,
+            opts,
           );
         } else {
           await replyToReviewComment(octokit, ref, replyRootCommentId, body);
@@ -127,9 +136,9 @@ function makeReplySink(
   }
   return {
     post: (body) => postIssueComment(octokit, ref, body),
-    update: (commentId, body, signal) =>
-      signal
-        ? updateIssueComment(octokit, ref, commentId, body, signal)
+    update: (commentId, body, signal, opts) =>
+      signal || opts
+        ? updateIssueComment(octokit, ref, commentId, body, signal, opts)
         : updateIssueComment(octokit, ref, commentId, body),
   };
 }
@@ -3180,9 +3189,12 @@ export async function handleComment(
               ? "⏸️ Re-review superseded: a newer commit was pushed while this review was running."
               : "⏹️ Re-review cancelled: this pull request was closed or merged.";
           try {
-            // Bound the cancellation acknowledgement write strictly so a slow
-            // or rate-limited edit cannot hold a serialized PR lock open.
-            await reply.update(ackId, message, AbortSignal.timeout(3_000));
+            // Bound the cancellation acknowledgement write strictly with no
+            // transport or throttle retries so a slow/rate-limited edit cannot
+            // hold a serialized PR lock open past 3s.
+            await reply.update(ackId, message, AbortSignal.timeout(3_000), {
+              noRetry: true,
+            });
           } catch (ackErr: unknown) {
             logger.warn(
               "Could not update superseded re-review acknowledgement",

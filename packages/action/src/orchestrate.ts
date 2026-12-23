@@ -3234,9 +3234,12 @@ async function runReviewsInner(
         signal: writeSignal,
         createdReviewIds: createdRequestChangesReviewIds,
         ...(config.commentScope ? { scope: config.commentScope } : {}),
-        admitMutation: async () => {
+        admitMutation: async (stage) => {
           if (ctx.terminatedReason !== "head-moved" || writeSignal.aborted) {
             return false;
+          }
+          if (stage === "cleanup") {
+            return true;
           }
           const openNow = await checkPrOpenFailClosed(
             sharedOctokit,
@@ -3718,6 +3721,8 @@ async function runReviewsInner(
                       },
                       config.commentScope,
                       writeSignal,
+                      () =>
+                        ctx.terminatedReason === null && !writeSignal.aborted,
                     );
                     if (sent) {
                       dedupState.requestedChangesSubmitted = true;
@@ -4002,12 +4007,16 @@ async function runReviewsInner(
           outcomeSlots.includes(undefined)
         ) {
           summaryDirty = false;
+          const progressiveAnchors = summaryAnchorShas(
+            outcomeSlots,
+            prefetchedPull?.headSha,
+          );
           const fresh = await checkSummaryFreshness(
             sharedOctokit,
             ref,
             logger,
             `progressive summary (${label})`,
-            summaryAnchorShas(outcomeSlots, prefetchedPull?.headSha),
+            progressiveAnchors,
             shouldFailClosedPublishability(config, ctx),
             ctx.terminatedReason,
           );
@@ -4018,11 +4027,30 @@ async function runReviewsInner(
             });
           } else if (ctx.terminatedReason === null && !writeSignal.aborted) {
             const flushedSnapshot = new Set(completedPublishedIndices);
+            let progressiveRejectedReason: string | undefined;
             try {
               const progressiveOpts = {
                 signal: writeSignal,
-                admitMutation: () =>
-                  ctx.terminatedReason === null && !writeSignal.aborted,
+                admitMutation: async (stage?: "summary" | "cleanup") => {
+                  if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                    return false;
+                  }
+                  if (stage === "cleanup") return true;
+                  const stillFresh = await checkSummaryFreshness(
+                    sharedOctokit,
+                    ref,
+                    logger,
+                    `progressive summary pre-write (${label})`,
+                    progressiveAnchors,
+                    shouldFailClosedPublishability(config, ctx),
+                    ctx.terminatedReason,
+                  );
+                  if (!stillFresh.fresh) {
+                    progressiveRejectedReason = stillFresh.reason;
+                    return false;
+                  }
+                  return ctx.terminatedReason === null && !writeSignal.aborted;
+                },
                 ...(createdRequestChangesReviewIds.length > 0
                   ? { createdReviewIds: createdRequestChangesReviewIds }
                   : {}),
@@ -4047,10 +4075,17 @@ async function runReviewsInner(
               progressiveSummaryHasRunning = true;
             } catch (err: unknown) {
               writeSignal.throwIfAborted();
-              logger.warn("Progressive combined summary upsert failed", {
-                reviewer: label,
-                error: err instanceof Error ? err.message : String(err),
-              });
+              if (progressiveRejectedReason) {
+                logger.warn(
+                  "Skipping progressive combined summary - PR moved during discovery",
+                  { reviewer: label, reason: progressiveRejectedReason },
+                );
+              } else {
+                logger.warn("Progressive combined summary upsert failed", {
+                  reviewer: label,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
             }
           }
         }
@@ -4920,6 +4955,7 @@ async function runReviewsInner(
                     },
                     config.commentScope,
                     writeSignal,
+                    () => ctx.terminatedReason === null && !writeSignal.aborted,
                   ),
                 );
                 if (sent) {
@@ -5058,9 +5094,11 @@ async function runReviewsInner(
     shouldFailClosedPublishability(config, ctx),
     ctx.terminatedReason,
   );
-  if (!fresh.fresh) {
+  const handleStaleFinalSummary = async (
+    staleReason: string,
+  ): Promise<ReviewerOutcome[]> => {
     if (
-      fresh.reason === "head-moved" &&
+      staleReason === "head-moved" &&
       config.serializedPrLock === true &&
       (completedPublishedIndices.size > 0 || progressiveSummaryHasRunning) &&
       ctx.terminatedReason === null &&
@@ -5105,14 +5143,17 @@ async function runReviewsInner(
         );
       }
     }
-    if (fresh.reason === "merged" || fresh.reason === "closed") {
+    if (staleReason === "merged" || staleReason === "closed") {
       ctx.prOpen = false;
     }
-    opts.onSummarySkipped?.(fresh.reason);
+    opts.onSummarySkipped?.(staleReason);
     logger.warn("Skipping combined summary - PR is no longer open or fresh", {
-      reason: fresh.reason,
+      reason: staleReason,
     });
     return outcomes;
+  };
+  if (!fresh.fresh) {
+    return await handleStaleFinalSummary(fresh.reason);
   }
 
   if (ctx.terminatedReason !== null || writeSignal.aborted) {
@@ -5122,6 +5163,7 @@ async function runReviewsInner(
   }
   let combinedSummaryBody: string | undefined;
   let summaryScanTruncated = false;
+  let preWriteStaleReason: string | undefined;
   try {
     const flushedSnapshot = new Set(completedPublishedIndices);
     const upserted = await trackWrite(
@@ -5136,8 +5178,26 @@ async function runReviewsInner(
           ),
           {
             signal: writeSignal,
-            admitMutation: () =>
-              ctx.terminatedReason === null && !writeSignal.aborted,
+            admitMutation: async (stage) => {
+              if (ctx.terminatedReason !== null || writeSignal.aborted) {
+                return false;
+              }
+              if (stage === "cleanup") return true;
+              const stillFresh = await checkSummaryFreshness(
+                sharedOctokit,
+                ref,
+                logger,
+                "final combined summary pre-write",
+                anchorShas,
+                shouldFailClosedPublishability(config, ctx),
+                ctx.terminatedReason,
+              );
+              if (!stillFresh.fresh) {
+                preWriteStaleReason = stillFresh.reason;
+                return false;
+              }
+              return ctx.terminatedReason === null && !writeSignal.aborted;
+            },
             createdReviewIds: createdRequestChangesReviewIds,
             ...(config.commentScope ? { scope: config.commentScope } : {}),
             onPreparedBody: (body) => {
@@ -5162,6 +5222,9 @@ async function runReviewsInner(
     writeSignal.throwIfAborted();
     if (ctx.terminatedReason !== null) {
       throw abortReasonAsError(signal.reason);
+    }
+    if (preWriteStaleReason) {
+      return await handleStaleFinalSummary(preWriteStaleReason);
     }
     // The reviewers already finished; carry their outcomes so a caller can
     // still surface the run's status even when the summary failed to post.

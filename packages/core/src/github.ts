@@ -179,8 +179,17 @@ const ResilientOctokit = Octokit.plugin(
   throttling,
 );
 
-function requestSignal(signal?: AbortSignal) {
-  return signal ? { request: { signal } } : {};
+function requestSignal(
+  signal?: AbortSignal,
+  opts?: { readonly noRetry?: boolean },
+) {
+  if (!signal && !opts?.noRetry) return {};
+  return {
+    request: {
+      ...(signal ? { signal } : {}),
+      ...(opts?.noRetry ? { retries: 0, noThrottleRetry: true } : {}),
+    },
+  };
 }
 
 const MAX_THROTTLE_RETRIES = 3;
@@ -212,8 +221,12 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
     },
     throttle: {
       onRateLimit: (retryAfter, options, _octokit, retryCount) => {
+        const reqOpts = options.request as
+          | { signal?: AbortSignal; noThrottleRetry?: boolean }
+          | undefined;
         const shouldRetry =
-          !options.request?.signal?.aborted &&
+          !reqOpts?.signal?.aborted &&
+          !reqOpts?.noThrottleRetry &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub primary rate limit hit", {
@@ -226,8 +239,12 @@ export function makeOctokit(token: string, logger: Logger): Octokit {
         return shouldRetry;
       },
       onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
+        const reqOpts = options.request as
+          | { signal?: AbortSignal; noThrottleRetry?: boolean }
+          | undefined;
         const shouldRetry =
-          !options.request?.signal?.aborted &&
+          !reqOpts?.signal?.aborted &&
+          !reqOpts?.noThrottleRetry &&
           retryCount < MAX_THROTTLE_RETRIES &&
           retryAfter <= MAX_THROTTLE_WAIT_SECONDS;
         logger.warn("GitHub secondary rate limit hit", {
@@ -656,9 +673,10 @@ export async function updateIssueComment(
   commentId: number,
   body: string,
   signal?: AbortSignal,
+  opts?: { readonly noRetry?: boolean },
 ): Promise<void> {
   await octokit.issues.updateComment({
-    ...requestSignal(signal),
+    ...requestSignal(signal, opts),
     owner: ref.owner,
     repo: ref.repo,
     comment_id: commentId,
@@ -3661,9 +3679,10 @@ export async function replyToReviewComment(
   rootCommentId: number,
   body: string,
   signal?: AbortSignal,
+  opts?: { readonly noRetry?: boolean },
 ): Promise<number> {
   const { data } = await octokit.pulls.createReplyForReviewComment({
-    ...requestSignal(signal),
+    ...requestSignal(signal, opts),
     owner: ref.owner,
     repo: ref.repo,
     pull_number: ref.pull_number,
@@ -3680,9 +3699,10 @@ export async function updateReviewComment(
   commentId: number,
   body: string,
   signal?: AbortSignal,
+  opts?: { readonly noRetry?: boolean },
 ): Promise<void> {
   await octokit.pulls.updateReviewComment({
-    ...requestSignal(signal),
+    ...requestSignal(signal, opts),
     owner: ref.owner,
     repo: ref.repo,
     comment_id: commentId,
@@ -3775,6 +3795,7 @@ export async function submitRequestChangesReview(
   onReviewCreated?: (reviewId: number) => void,
   scope?: string,
   signal?: AbortSignal,
+  admitMutation?: () => boolean,
 ): Promise<boolean> {
   const normalizedScope = normalizeCommentScope(scope);
   const trimmed = body.trim();
@@ -3857,6 +3878,13 @@ export async function submitRequestChangesReview(
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     signal?.throwIfAborted();
+    if (admitMutation && !admitMutation()) {
+      logger.debug(
+        "Skipping REQUEST_CHANGES createReview: run superseded before POST",
+        { attempt, headSha: headSha.slice(0, 7) },
+      );
+      return false;
+    }
     try {
       const created = await octokit.pulls.createReview({
         ...ref,
@@ -9302,7 +9330,9 @@ export type UpsertCombinedSummaryOptions = {
    * mutation. When it returns `false`, the write is rejected so a superseded
    * or closed run cannot overwrite a newer summary after comment discovery.
    */
-  readonly admitMutation?: () => boolean | Promise<boolean>;
+  readonly admitMutation?: (
+    stage?: "summary" | "cleanup",
+  ) => boolean | Promise<boolean>;
 };
 
 export type UpsertCombinedSummaryResult = {
@@ -10355,7 +10385,7 @@ export async function upsertCombinedSummary(
   }
   const assertSummaryMutationAdmitted = async (): Promise<void> => {
     opts?.signal?.throwIfAborted();
-    if (opts?.admitMutation && !(await opts.admitMutation())) {
+    if (opts?.admitMutation && !(await opts.admitMutation("summary"))) {
       throw new Error("Review superseded: mutation rejected");
     }
   };
@@ -10405,7 +10435,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
           : "> ℹ️ This legacy reviewer summary is stale. Loupe now publishes a single combined summary.";
       if (
         opts?.signal?.aborted ||
-        (opts?.admitMutation && !(await opts.admitMutation()))
+        (opts?.admitMutation && !(await opts.admitMutation("cleanup")))
       ) {
         break;
       }

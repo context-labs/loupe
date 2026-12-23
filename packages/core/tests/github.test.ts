@@ -12277,5 +12277,29 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
     ).rejects.toThrow("Review superseded: mutation rejected");
     expect(api.issues.createComment).not.toHaveBeenCalled();
     expect(api.issues.updateComment).not.toHaveBeenCalled();
+
+    // submitRequestChangesReview skips retry POST when admitMutation flips false during reconciliation.
+    let admitRetry = true;
+    api = octokit({ login: "loupe[bot]", reviews: [] });
+    api.pulls.createReview.mockRejectedValueOnce(
+      Object.assign(new Error("Bad Gateway"), { status: 502 }),
+    );
+    api.paginate.mockImplementationOnce(async () => {
+      admitRetry = false;
+      return [];
+    });
+    const sentAfterLatch = await submitRequestChangesReview(
+      api as never,
+      ref,
+      shaNew,
+      `<!-- loupe:blocker-upgrade -->`,
+      logger,
+      undefined,
+      undefined,
+      undefined,
+      () => admitRetry,
+    );
+    expect(sentAfterLatch).toBe(false);
+    expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
   });
 });
