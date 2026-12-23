@@ -1700,3 +1700,135 @@ describe("promptLayout and prewarmPrefix config", () => {
     }
   });
 });
+
+describe("canonical pi provider block with backwards-compatible whip alias", () => {
+  const piBlock = (provider: object) => ({
+    reviewers: [{ name: "code", prompt: "x" }],
+    pi: {
+      provider: { name: "p", ...provider },
+      models: ["moonshotai/kimi-k3.1-pro"],
+    },
+  });
+
+  it("resolves pi and legacy whip blocks identically into settings.pi and settings.whip", () => {
+    const provider = {
+      name: "litellm",
+      baseUrl: "https://gw.example.com/v1",
+      apiKeyEnv: "LITELLM_API_KEY",
+    };
+    const piSettings = loadSettings(
+      config({
+        reviewers: [{ name: "code", prompt: "x" }],
+        pi: { provider, models: ["claude-opus-5-6"] },
+      }),
+      { allowedProviderHosts: ["gw.example.com"], logger },
+    );
+    const whipSettings = loadSettings(
+      config({
+        reviewers: [{ name: "code", prompt: "x" }],
+        whip: { provider, models: ["claude-opus-5-6"] },
+      }),
+      { allowedProviderHosts: ["gw.example.com"], logger },
+    );
+
+    expect(piSettings.pi).toEqual(whipSettings.pi);
+    expect(piSettings.whip).toEqual(whipSettings.whip);
+    expect(piSettings.pi).toEqual(piSettings.whip);
+    expect(piSettings.pi?.provider.baseUrl).toBe("https://gw.example.com/v1");
+  });
+
+  it("enforces ProviderGuard on canonical pi blocks (empty allow-list, unlisted host, private IP, embedded creds, blocked apiKeyEnv)", () => {
+    const validPath = config(
+      piBlock({ baseUrl: "https://api.inference.net/v1", apiKeyEnv: "KEY" }),
+    );
+    expect(() =>
+      loadSettings(validPath, { allowedProviderHosts: [], logger }),
+    ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+    expect(() =>
+      loadSettings(validPath, {
+        allowedProviderHosts: ["other.example.com"],
+        logger,
+      }),
+    ).toThrow(/not in the allowed provider hosts/);
+
+    const privatePath = config(
+      piBlock({ baseUrl: "https://127.0.0.1/v1", apiKeyEnv: "KEY" }),
+    );
+    expect(() =>
+      loadSettings(privatePath, {
+        allowedProviderHosts: ["127.0.0.1"],
+        logger,
+      }),
+    ).toThrow(/private or local network address/);
+
+    const credsPath = config(
+      piBlock({
+        baseUrl: "https://user:pass@api.inference.net/v1",
+        apiKeyEnv: "KEY",
+      }),
+    );
+    expect(() =>
+      loadSettings(credsPath, {
+        allowedProviderHosts: ["api.inference.net"],
+        logger,
+      }),
+    ).toThrow(/embedded credentials/);
+
+    const blockedEnvPath = config(
+      piBlock({
+        baseUrl: "https://api.inference.net/v1",
+        apiKeyEnv: "GITHUB_TOKEN",
+      }),
+    );
+    expect(() =>
+      loadSettings(blockedEnvPath, {
+        allowedProviderHosts: ["api.inference.net"],
+        logger,
+      }),
+    ).toThrow(/job-infrastructure secret/);
+  });
+
+  it("rejects setting both pi and whip simultaneously in both loadSettings and loadReviewers", () => {
+    const bothPath = config({
+      reviewers: [{ name: "code", prompt: "x" }],
+      pi: {
+        provider: {
+          name: "a",
+          baseUrl: "https://a.example.com/v1",
+          apiKeyEnv: "KEY_A",
+        },
+        models: ["m1"],
+      },
+      whip: {
+        provider: {
+          name: "b",
+          baseUrl: "https://b.example.com/v1",
+          apiKeyEnv: "KEY_B",
+        },
+        models: ["m2"],
+      },
+    });
+    expect(() => loadSettings(bothPath)).toThrow(
+      /cannot specify both pi and whip/i,
+    );
+    expect(() => loadReviewers(bothPath)).toThrow(
+      /cannot specify both pi and whip/i,
+    );
+  });
+
+  it("parses this repository's own .loupe/config.json", () => {
+    const repoRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../..",
+    );
+    const repoConfigPath = join(repoRoot, ".loupe", "config.json");
+    const settings = loadSettings(repoConfigPath, {
+      allowedProviderHosts: ["lllm.inference.net"],
+      logger,
+    });
+    expect(settings.harness).toBe("pi");
+    expect(settings.pi?.provider.name).toBe("litellm");
+    expect(settings.whip).toEqual(settings.pi);
+    expect(loadReviewers(repoConfigPath).length).toBeGreaterThan(0);
+  });
+});

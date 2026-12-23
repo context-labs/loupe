@@ -10,13 +10,13 @@ inputs:
     default: ${{ github.token }}
   # harness/model/reasoning/profile/timezone/dir default to empty so a value in
   # .loupe.json wins; set an input here only to override the file. Built-in
-  # fallbacks (whip / moonshotai/kimi-k3.1-pro / harness-default effort / chill / UTC) apply when neither is set.
+  # fallbacks (pi / moonshotai/kimi-k3.1-pro / harness-default effort / chill / UTC) apply when neither is set.
   harness:
-    description: "Which agent harness to review with (whip, pi, claude, codex). Overrides per-reviewer and top-level .loupe.json; default whip."
+    description: "Which agent harness to review with (pi, whip, claude, codex). Overrides per-reviewer and top-level .loupe.json; default pi."
     required: false
     default: ""
   model:
-    description: "Model id for the harness (e.g. moonshotai/kimi-k3.1-pro, claude-opus-4-8). Overrides per-reviewer and top-level .loupe.json (and suppresses configured ensemble when ensemble input is unset). Precedence: input -> .loupe.json reviewer -> top-level model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro."
+    description: "Model id for the harness (e.g. moonshotai/kimi-k3.1-pro, claude-opus-4-8). Overrides per-reviewer and top-level .loupe.json (and suppresses configured ensemble when ensemble input is unset). Precedence: input -> .loupe.json reviewer -> top-level model -> pi.defaultModel -> pi.models[0] -> moonshotai/kimi-k3.1-pro (legacy whip.* alias also supported)."
     required: false
     default: ""
   reasoning:
@@ -60,7 +60,7 @@ inputs:
     required: false
     default: ""
   verify-harness:
-    description: "Optional harness override for the verification pass (whip, pi, claude, codex). Overrides per-reviewer and top-level .loupe.json; unset = same as harness."
+    description: "Optional harness override for the verification pass (pi, whip, claude, codex). Overrides per-reviewer and top-level .loupe.json; unset = same as harness."
     required: false
     default: ""
   verify-model:

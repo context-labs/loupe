@@ -64,10 +64,10 @@ The Action surfaces the outcome as its `status` output; see [GitHub Action](../g
 | `maxTurns` | 20 (`whip`/`pi` agentic) | Agentic tool-loop cap, per reviewer or top level (default 20 for `whip`/`pi`; headless safety cap is 10) |
 | `maxComments` | 10 | Inline comment cap; ranked-out extras go to the summary (failed severity-escalation fallbacks stay inline ahead of cap ranking and can exceed `maxComments`) |
 | headless cap | 10, fixed | Safety net for the one-shot retry |
-| `compactionMaxTokens` | `64000` | Discretionary context-compaction token trigger for built-in `pi` sessions (overridable via `LOUPE_COMPACTION_MAX_TOKENS`, per leg, per reviewer, top-level, or `whip.modelOverrides`; mandatory context-window protection still compacts near the model ceiling) |
+| `compactionMaxTokens` | `64000` | Discretionary context-compaction token trigger for built-in `pi` sessions (overridable via `LOUPE_COMPACTION_MAX_TOKENS`, per leg, per reviewer, top-level, or `pi.modelOverrides` / legacy `whip.modelOverrides`; mandatory context-window protection still compacts near the model ceiling) |
 | verify turn cap | `verifyMaxTurns` or `min(maxTurns, 6)` (default 6) | Independent turn cap for verification (`DEFAULT_VERIFY_MAX_TURNS = 6`); explicit `verifyMaxTurns` / `LOUPE_VERIFY_MAX_TURNS` overrides the default cap without clamping to 6 |
 | type-check follow-up turn cap | `min(maxTurns ?? 20, 8)` (default 8) | Turn cap for the focused single-leg `typecheck` follow-up pass when overlapped `verify-command` reports real diagnostics |
-| `maxTokens` (custom `pi` models) | `32768` | Default output token cap for custom OpenAI-compatible `pi` models (overridable via `whip.maxTokens`, `provider.maxTokens`, or `modelOverrides`) |
+| `maxTokens` (custom `pi` models) | `32768` | Default output token cap for custom OpenAI-compatible `pi` models (overridable via `pi.maxTokens`, legacy `whip.maxTokens`, `provider.maxTokens`, or `modelOverrides`) |
 | `reasoning` | harness default | Native effort setting on the harness plus one sentence in the prompt |
 | `LOUPE_HARNESS_TIMEOUT_MS` | 15m (`900000`) | Hard wall-clock cap on a single harness run (CLI subprocess or in-process `pi`) |
 | `LOUPE_HARNESS_IDLE_TIMEOUT_MS` | 5m (`300000`) | Continuous-silence cap on `whip` streaming and in-process `pi`: for `whip`, reset by any stdout/stderr output, paused while any `subagent` call is active, and re-armed after the last `subagent` finishes; for `pi`, reset by any agent event |

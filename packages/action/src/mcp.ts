@@ -95,7 +95,7 @@ const DEFAULT_CONVENTION_PATHS = [
   ".loupe.md",
   "CONTRIBUTING.md",
 ] as const;
-const DEFAULT_HARNESS = "whip";
+const DEFAULT_HARNESS = "pi";
 const DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro";
 const DEFAULT_SCORECARD_LIMIT = 50;
 const MAX_CONCURRENT_MCP_REVIEWERS = 4;
@@ -170,8 +170,9 @@ export type LoupeMcpDeps = {
   readonly rootDir?: string;
   /**
    * Operator-controlled allow-list of hostnames (or host:port) permitted in a
-   * repo `.loupe.json` or `.loupe/config.json` `whip` provider block. Defaults
-   * to `LOUPE_ALLOWED_PROVIDER_HOSTS` (unset/empty fails closed).
+   * repo `.loupe.json` or `.loupe/config.json` `pi` (or legacy `whip`)
+   * provider block. Defaults to `LOUPE_ALLOWED_PROVIDER_HOSTS` (unset/empty
+   * fails closed).
    */
   readonly allowedProviderHosts?: readonly string[];
   /**
@@ -240,8 +241,8 @@ export function resolveMcpRootDir(
 }
 
 /**
- * Resolve the operator-controlled allow-list of whip provider hosts for the MCP
- * server (CLI flag first, then `LOUPE_ALLOWED_PROVIDER_HOSTS`). Empty fails closed.
+ * Resolve the operator-controlled allow-list of pi/whip provider hosts for the
+ * MCP server (CLI flag first, then `LOUPE_ALLOWED_PROVIDER_HOSTS`). Empty fails closed.
  */
 export function resolveMcpAllowedProviderHosts(
   cliFlag?: string,
@@ -725,7 +726,7 @@ const reviewLocalInputSchema = z
       .string()
       .min(1)
       .optional()
-      .describe("Agent harness name (defaults to config or whip)."),
+      .describe("Agent harness name (defaults to config or pi)."),
     model: z
       .string()
       .min(1)
@@ -1149,7 +1150,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
             pending = resolveHarnessFn({
               harnessName: name,
               providers,
-              whipConfig: settings.whip,
+              whipConfig: settings.pi ?? settings.whip,
               logger,
             });
             resolvedHarnesses.set(name, pending);
@@ -1280,7 +1281,7 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   harness: resolved.harness,
                   harnessEnv: resolved.harnessEnv,
                   workdir,
-                  whipConfig: settings.whip,
+                  whipConfig: settings.pi ?? settings.whip,
                   conventionPaths: DEFAULT_CONVENTION_PATHS,
                   dirs: reviewerProfile?.dirs ?? settings.dirs,
                   reviewerName: reviewerProfile?.name,
@@ -1293,8 +1294,8 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                     input.model ??
                     reviewerProfile?.model ??
                     settings.model ??
-                    settings.whip?.defaultModel ??
-                    settings.whip?.models[0] ??
+                    (settings.pi ?? settings.whip)?.defaultModel ??
+                    (settings.pi ?? settings.whip)?.models[0] ??
                     DEFAULT_MODEL,
                   reasoning:
                     input.reasoning ??

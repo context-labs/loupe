@@ -42,7 +42,7 @@ const regexPatternSchema = z
  */
 export type ReviewerHarness = HarnessName;
 
-const reviewerHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
+const reviewerHarnessSchema = z.enum(["pi", "whip", "claude", "codex"]);
 const cacheRetentionSchema = z.enum(["none", "short", "long"]);
 const promptLayoutSchema = z.enum(["legacy", "shared-prefix"]);
 const verifyRoutingSchema = z.enum(["default", "cross-family-non-blockers"]);
@@ -240,10 +240,10 @@ const whipModelOverrideSchema = z.object({
 /**
  * Job-infrastructure and workstation secrets that may be present in the parent
  * process env (the harness inherits `process.env`) but are never a legitimate
- * model-provider key. `apiKeyEnv` is the variable whose VALUE whip sends to
+ * model-provider key. `apiKeyEnv` is the variable whose VALUE pi/whip sends to
  * `baseUrl` as the credential, so a config that names one of these would
  * exfiltrate tokens or cloud/infra credentials to the provider host. Enforced
- * unconditionally in the schema and in `enforceWhipGuard` regardless of the
+ * unconditionally in the schema and in `enforceProviderGuard` regardless of the
  * host allow-list.
  */
 const BLOCKED_API_KEY_ENVS: readonly RegExp[] = [
@@ -367,12 +367,15 @@ export function parseAllowedProviderHosts(raw?: string): readonly string[] {
     .filter(Boolean);
 }
 
-/** Operator-controlled constraints for a repo-supplied whip provider block. */
-export type WhipGuard = {
-  /** Permitted provider hosts; empty/unset refuses any repo-supplied whip block. */
+/** Operator-controlled constraints for a repo-supplied pi/whip provider block. */
+export type ProviderGuard = {
+  /** Permitted provider hosts; empty/unset refuses any repo-supplied pi/whip block. */
   readonly allowedProviderHosts: readonly string[];
   readonly logger: Logger;
 };
+
+/** Backwards-compatible alias for {@link ProviderGuard}. */
+export type WhipGuard = ProviderGuard;
 
 function isPrivateIpv4(a: number, b: number, c: number): boolean {
   return (
@@ -521,22 +524,24 @@ function isPrivateOrLocalHost(hostname: string): boolean {
 }
 
 /**
- * Enforce operator constraints on every repo-supplied whip provider entry
- * (`whip.provider` and `whip.providers[]`). `apiKeyEnv` may never name an
- * infrastructure or workstation secret (also enforced in schema), `baseUrl`
- * may never carry embedded credentials or target private/local addresses, and
- * every host must appear in a non-empty operator allow-list (fail closed when
- * empty). `baseUrl` is already validated as an `https:` URL by
- * `whipConfigSchema`.
+ * Enforce operator constraints on every repo-supplied pi/whip provider entry
+ * (`provider` and `providers[]`). `apiKeyEnv` may never name an infrastructure
+ * or workstation secret (also enforced in schema), `baseUrl` may never carry
+ * embedded credentials or target private/local addresses, and every host must
+ * appear in a non-empty operator allow-list (fail closed when empty). `baseUrl`
+ * is already validated as an `https:` URL by `whipConfigSchema`.
  */
-export function enforceWhipGuard(
-  whip: z.infer<typeof whipConfigSchema>,
-  guard: WhipGuard,
+export function enforceProviderGuard(
+  providerConfig: z.infer<typeof whipConfigSchema>,
+  guard: ProviderGuard,
 ): void {
   const allowedHosts = guard.allowedProviderHosts
     .map((h) => h.trim().toLowerCase())
     .filter(Boolean);
-  const allProviders = [whip.provider, ...(whip.providers ?? [])];
+  const allProviders = [
+    providerConfig.provider,
+    ...(providerConfig.providers ?? []),
+  ];
   for (const prov of allProviders) {
     const apiKeyEnv = prov.apiKeyEnv;
     if (BLOCKED_API_KEY_ENVS.some((re) => re.test(apiKeyEnv))) {
@@ -558,7 +563,7 @@ export function enforceWhipGuard(
     }
     if (allowedHosts.length === 0) {
       throw new Error(
-        `a repo-supplied whip provider block requires LOUPE_ALLOWED_PROVIDER_HOSTS to be set; refusing to route a provider credential to unvalidated host "${host}"`,
+        `a repo-supplied pi/whip provider block requires LOUPE_ALLOWED_PROVIDER_HOSTS to be set; refusing to route a provider credential to unvalidated host "${host}"`,
       );
     }
     if (!allowedHosts.includes(host)) {
@@ -568,6 +573,9 @@ export function enforceWhipGuard(
     }
   }
 }
+
+/** Backwards-compatible alias for {@link enforceProviderGuard}. */
+export const enforceWhipGuard = enforceProviderGuard;
 
 /**
  * Resolve an optional precedents file relative to the config directory.
@@ -641,9 +649,18 @@ const configSchema = z
     promptLayout: promptLayoutSchema.optional(),
     prewarmPrefix: z.boolean().optional(),
     prewarmWaitTimeoutMs: z.number().int().nonnegative().optional(),
+    pi: whipConfigSchema.optional(),
     whip: whipConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
+    if (cfg.pi && cfg.whip) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["whip"],
+        message:
+          "cannot specify both pi and whip provider config blocks; use pi (canonical) or whip (legacy alias)",
+      });
+    }
     if (cfg.ensemble && !findDuplicateEnsembleLeg(cfg.ensemble)) {
       const dup = findDuplicateEnsembleLeg(cfg.ensemble, {
         harness: cfg.harness,
@@ -723,12 +740,13 @@ export type LoupeSettings = {
   readonly incidentMemoryFile?: string;
   readonly incidentMemoryText?: string;
   readonly skipTitlePatterns?: readonly string[];
+  readonly pi?: z.infer<typeof whipConfigSchema>;
   readonly whip?: z.infer<typeof whipConfigSchema>;
 };
 
 /**
  * Read only the top-level settings from a config file (not the reviewers).
- * `guard`, when supplied, validates every repo-supplied whip provider
+ * `guard`, when supplied, validates every repo-supplied pi/whip provider
  * (rejecting embedded credentials and private/local addresses, and checking
  * every host fail-closed against `LOUPE_ALLOWED_PROVIDER_HOSTS`). Callers that
  * load config from a PR checkout, MCP workspace, or auto-discovered
@@ -739,11 +757,12 @@ export type LoupeSettings = {
  */
 export function loadSettings(
   configPath: string,
-  guard?: WhipGuard,
+  guard?: ProviderGuard,
 ): LoupeSettings {
   const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
   const c = configSchema.parse(raw);
-  if (c.whip && guard) enforceWhipGuard(c.whip, guard);
+  const providerConfig = c.pi ?? c.whip;
+  if (providerConfig && guard) enforceProviderGuard(providerConfig, guard);
   const topPrecedents = c.precedentsFile
     ? readPrecedentsFromConfigDir(dirname(configPath), c.precedentsFile)
     : undefined;
@@ -792,7 +811,8 @@ export function loadSettings(
       ? mergePrecedentsTexts([topIncidentMemory.text])
       : undefined,
     skipTitlePatterns: c.skipTitlePatterns,
-    whip: c.whip,
+    pi: providerConfig,
+    whip: providerConfig,
   };
 }
 
