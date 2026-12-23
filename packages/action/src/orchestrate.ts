@@ -78,6 +78,7 @@ import {
   type PullRef,
   type ReviewDiagnostics,
   type ReviewResult,
+  type ReviewThreadsSnapshot,
   type ReviewerFindings,
   type SkipReason,
   type StreamingUpgradeAction,
@@ -2644,6 +2645,35 @@ async function runReviewsInner(
                 producedReview.refreshPaths?.size !== 0 &&
                 typeof sharedOctokit.graphql === "function" &&
                 typeof fetchReviewThreadsSnapshot === "function";
+              const readPublishResolved = async (
+                snapshot: ReviewThreadsSnapshot | undefined,
+                fallback: typeof prefetchedResolved,
+              ) =>
+                hasDismissableItems &&
+                typeof listResolvedLoupeFindings === "function"
+                  ? await listResolvedLoupeFindings(
+                      sharedOctokit,
+                      ref,
+                      undefined,
+                      {
+                        ...(config.commentScope
+                          ? { scope: config.commentScope }
+                          : {}),
+                        matchScopeExactly: true,
+                        ...(snapshot ? { prefetchedThreads: snapshot } : {}),
+                      },
+                    ).catch((err: unknown) => {
+                      logger.debug(
+                        "Publish-time resolved-thread refresh failed; using initial snapshot",
+                        {
+                          error:
+                            err instanceof Error ? err.message : String(err),
+                        },
+                      );
+                      return fallback;
+                    })
+                  : fallback;
+
               let publishReviewThreadsSnapshot = shouldPrefetchPublishThreads
                 ? await fetchReviewThreadsSnapshot(sharedOctokit, ref).catch(
                     () => undefined,
@@ -2657,40 +2687,36 @@ async function runReviewsInner(
                 publishReviewThreadsSnapshot?.threads.some(
                   (t) => t !== null && !t.isResolved,
                 ) ?? false;
-              const publishResolved =
-                hasDismissableItems &&
-                typeof listResolvedLoupeFindings === "function"
-                  ? await listResolvedLoupeFindings(
-                      sharedOctokit,
-                      ref,
-                      undefined,
-                      {
-                        ...(config.commentScope
-                          ? { scope: config.commentScope }
-                          : {}),
-                        matchScopeExactly: true,
-                        ...(publishReviewThreadsSnapshot
-                          ? { prefetchedThreads: publishReviewThreadsSnapshot }
-                          : {}),
-                      },
-                    ).catch((err: unknown) => {
-                      logger.debug(
-                        "Publish-time resolved-thread refresh failed; using initial snapshot",
-                        {
-                          error:
-                            err instanceof Error ? err.message : String(err),
-                        },
-                      );
-                      return prefetchedResolved;
-                    })
-                  : prefetchedResolved;
-              // If the snapshot contained both resolved threads (which can
-              // trigger async collaborator permission lookups) and open
-              // threads, drop the snapshot so postReview fetches fresh open
-              // thread state right before clearance mutations and cannot
-              // overwrite a concurrent `@loupe dismiss`.
+              let publishResolved = await readPublishResolved(
+                publishReviewThreadsSnapshot,
+                prefetchedResolved,
+              );
+              const refreshCoherentPublishSnapshot =
+                async (): Promise<void> => {
+                  if (!shouldPrefetchPublishThreads) return;
+                  const refreshed = await fetchReviewThreadsSnapshot(
+                    sharedOctokit,
+                    ref,
+                  ).catch(() => undefined);
+                  if (!refreshed) {
+                    publishReviewThreadsSnapshot = undefined;
+                    return;
+                  }
+                  publishReviewThreadsSnapshot = refreshed;
+                  publishResolved = await readPublishResolved(
+                    refreshed,
+                    publishResolved,
+                  );
+                };
+              // If the initial snapshot contained both resolved threads (which
+              // can trigger async collaborator permission lookups) and open
+              // threads, refresh BOTH `publishResolved` and
+              // `publishReviewThreadsSnapshot` from a single post-lookup
+              // snapshot so dismissal filtering and prior-thread reconciliation
+              // stay coherent without reposting or overwriting a concurrent
+              // `@loupe dismiss`.
               if (snapshotHasResolved && snapshotHasOpen) {
-                publishReviewThreadsSnapshot = undefined;
+                await refreshCoherentPublishSnapshot();
               }
 
               const singleReviewerModel =
@@ -2813,6 +2839,7 @@ async function runReviewsInner(
               };
 
               let anyUpgradedToBlocker = false;
+              let anyStreamingUpgradeAttempted = false;
               const upgradedToBlockerOwnerSlots = new Set<number>();
               const knownPaths = [...producedReview.headPaths];
               for (const upgrade of upgrades) {
@@ -2875,6 +2902,7 @@ async function runReviewsInner(
                   },
                 );
                 signal.throwIfAborted();
+                anyStreamingUpgradeAttempted = true;
                 try {
                   await updateReviewComment(
                     sharedOctokit,
@@ -2883,10 +2911,6 @@ async function runReviewsInner(
                     upgradedBody,
                     signal,
                   );
-                  // Any streaming upgrade performs intervening network I/O
-                  // before postReview, so refresh the prior-thread snapshot
-                  // rather than reusing pre-upgrade open thread state.
-                  publishReviewThreadsSnapshot = undefined;
                   const idx = dedupState.entries.findIndex(
                     (entry) =>
                       entry === upgrade.existing ||
@@ -2945,6 +2969,9 @@ async function runReviewsInner(
                   );
                   restoreFailedUpgrade(upgrade);
                 }
+              }
+              if (anyStreamingUpgradeAttempted) {
+                await refreshCoherentPublishSnapshot();
               }
 
               const ensureUpgradeRequestChanges =
@@ -3075,10 +3102,11 @@ async function runReviewsInner(
                     dedupState.requestedChangesSubmitted = true;
                   }
                 } else {
+                  const resolvedForFilter = publishResolved;
                   const afterDismissal =
-                    publishResolved && publishResolved.length > 0
+                    resolvedForFilter && resolvedForFilter.length > 0
                       ? mutableInline.filter(
-                          (f) => !isDismissedFinding(f, publishResolved),
+                          (f) => !isDismissedFinding(f, resolvedForFilter),
                         )
                       : mutableInline;
                   const postedInline = resultFromProduced(
