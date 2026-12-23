@@ -956,6 +956,11 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     return { configPath: undefined, settings: {} };
   }
   const cwd = opts.cwd ?? process.cwd();
+  const configPath = resolveEvalConfigPath(
+    opts.explicitConfig,
+    opts.repoDir,
+    cwd,
+  );
   const rawFromCwd = isAbsolute(opts.explicitConfig)
     ? opts.explicitConfig
     : `${resolve(cwd)}${sep}${opts.explicitConfig}`;
@@ -967,14 +972,10 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     typeof realpathSync.native === "function"
       ? realpathSync.native
       : realpathSync;
-  let configPath = resolveEvalConfigPath(
-    opts.explicitConfig,
-    opts.repoDir,
-    cwd,
-  );
+  let canonicalConfigPath = configPath;
   let canonicalizationFailed = false;
   try {
-    configPath = realpathFn(rawConfigPath);
+    canonicalConfigPath = realpathFn(rawConfigPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code !== "ENOENT" && code !== "ENOTDIR") {
@@ -994,11 +995,16 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
   const inCheckout =
     gitDiscoveryFailed ||
     canonicalizationFailed ||
-    checkoutDirs.some((dir) => isPathInsideDir(dir, configPath));
+    checkoutDirs.some(
+      (dir) =>
+        isPathInsideDir(dir, rawConfigPath) ||
+        isPathInsideDir(dir, configPath) ||
+        isPathInsideDir(dir, canonicalConfigPath),
+    );
   const requireProviderGuard =
     inCheckout || opts.allowedProviderHosts !== undefined;
   if (!requireProviderGuard) {
-    return { configPath, settings: loadSettings(configPath) };
+    return { configPath, settings: loadSettings(canonicalConfigPath) };
   }
 
   let allowedProviderHosts: readonly string[];
@@ -1022,7 +1028,7 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
   }
   return {
     configPath,
-    settings: loadSettings(configPath, {
+    settings: loadSettings(canonicalConfigPath, {
       allowedProviderHosts,
       logger: opts.logger,
     }),

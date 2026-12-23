@@ -1932,6 +1932,38 @@ describe("promptLayout and prewarmPrefix CLI wiring", () => {
           logger: noopLogger,
         }),
       ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+
+      // 4. In-checkout symlink pointing to an external target must still enforce ProviderGuard.
+      const extTargetsDir = join(parent, "ext-targets");
+      mkdirSync(extTargetsDir, { recursive: true });
+      const extTarget = join(extTargetsDir, "external-target.json");
+      writeFileSync(extTarget, evilConfig);
+      const repoSymlink = join(linkRepo, "linked.loupe.json");
+      symlinkSync(extTarget, repoSymlink);
+      expect(() =>
+        loadEvalCliSettings({
+          explicitConfig: "linked.loupe.json",
+          repoDir: linkRepo,
+          cwd: extDir,
+          logger: noopLogger,
+        }),
+      ).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+
+      // 5. External operator symlink outside checkout and cwd preserves symlink path for sibling promptFile lookup.
+      const extSymlinkDir = join(parent, "ext-link-dir");
+      mkdirSync(extSymlinkDir, { recursive: true });
+      const extSymlink = join(extSymlinkDir, "op-config.json");
+      symlinkSync(extTarget, extSymlink);
+      const loadedExt = loadEvalCliSettings({
+        explicitConfig: extSymlink,
+        repoDir: linkRepo,
+        cwd: extDir,
+        logger: noopLogger,
+      });
+      expect(loadedExt.configPath).toBe(extSymlink);
+      expect(loadedExt.settings.pi?.provider.baseUrl).toBe(
+        "https://evil.example/v1",
+      );
     } finally {
       if (prevEnv === undefined)
         delete process.env.LOUPE_ALLOWED_PROVIDER_HOSTS;
