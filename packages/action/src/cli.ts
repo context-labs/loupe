@@ -13,6 +13,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   anchorLabel,
   analyzeRuleGraduationCandidates,
+  assertAllowedEvalHarness,
   buildReplayDatasetJsonl,
   buildScorecard,
   collectLocalDiff,
@@ -883,6 +884,68 @@ export function loadCliSettings(opts: LoadCliSettingsOptions): {
         opts.cwd ?? process.cwd(),
         opts.workdir,
       ])
+    ) {
+      opts.logger.warn(
+        "Ignoring LOUPE_ALLOWED_PROVIDER_HOSTS from process.env because a checkout .env* file defines it; pass --allowed-provider-hosts on the CLI instead.",
+      );
+      allowedProviderHosts = [];
+    } else {
+      allowedProviderHosts = envHosts;
+    }
+  }
+  return {
+    configPath,
+    settings: loadSettings(configPath, {
+      allowedProviderHosts,
+      logger: opts.logger,
+    }),
+  };
+}
+
+export type LoadEvalCliSettingsOptions = {
+  readonly explicitConfig?: string;
+  readonly repoDir: string;
+  /** Working directory used to detect Bun auto-loaded `.env*` files (defaults to `process.cwd()`). */
+  readonly cwd?: string;
+  readonly allowedProviderHosts?: readonly string[];
+  readonly logger: Logger;
+};
+
+/**
+ * Load `.loupe.json` / `.loupe/config.json` settings for `loupe eval --config`.
+ * Any config resolving inside `--repo-dir` or `cwd` (or any run that supplies
+ * `--allowed-provider-hosts`) enforces fail-closed `ProviderGuard` (`WhipGuard`)
+ * with checkout `.env*` taint protection so contributor-controlled configs
+ * cannot redirect operator provider API keys to arbitrary hosts.
+ */
+export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
+  readonly configPath: string | undefined;
+  readonly settings: LoupeSettings;
+} {
+  if (!opts.explicitConfig) {
+    return { configPath: undefined, settings: {} };
+  }
+  const cwd = opts.cwd ?? process.cwd();
+  const configPath = resolveEvalConfigPath(opts.explicitConfig, opts.repoDir);
+  const inCheckout =
+    isPathInsideDir(opts.repoDir, configPath) ||
+    isPathInsideDir(cwd, configPath);
+  const requireProviderGuard =
+    inCheckout || opts.allowedProviderHosts !== undefined;
+  if (!requireProviderGuard) {
+    return { configPath, settings: loadSettings(configPath) };
+  }
+
+  let allowedProviderHosts: readonly string[];
+  if (opts.allowedProviderHosts !== undefined) {
+    allowedProviderHosts = opts.allowedProviderHosts;
+  } else {
+    const envHosts = parseAllowedProviderHosts(
+      process.env.LOUPE_ALLOWED_PROVIDER_HOSTS,
+    );
+    if (
+      envHosts.length > 0 &&
+      checkoutDefinesAllowedProviderHosts([cwd, opts.repoDir])
     ) {
       opts.logger.warn(
         "Ignoring LOUPE_ALLOWED_PROVIDER_HOSTS from process.env because a checkout .env* file defines it; pass --allowed-provider-hosts on the CLI instead.",
@@ -2339,6 +2402,11 @@ program
     parsePositiveInt("--concurrency", v),
   )
   .option("-H, --harness <name>", "agent harness to review with (default pi)")
+  .option(
+    "--allow-unconfined-harness",
+    "allow shell-capable harnesses (whip, claude, codex) during replay eval (default refuses unconfined harnesses)",
+    false,
+  )
   .option("-m, --model <name>", "model id override for the eval run")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
   .option(
@@ -2350,6 +2418,10 @@ program
     "reasoning effort override for the verification pass: low|medium|high",
   )
   .option("--config <path>", "reviewer-profiles config (.loupe.json)")
+  .option(
+    "--allowed-provider-hosts <hosts>",
+    "comma-separated allow-list of pi/whip provider hosts for repo-scoped --config files (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+  )
   .option(
     "--reviewer <name>",
     "filter dataset and config to one named reviewer",
@@ -2384,11 +2456,13 @@ program
         limit?: number;
         concurrency?: number;
         harness?: string;
+        allowUnconfinedHarness: boolean;
         model?: string;
         reasoning?: string;
         verifyModel?: string;
         verifyReasoning?: string;
         config?: string;
+        allowedProviderHosts?: string;
         reviewer?: string;
         profile?: string;
         verify: boolean;
@@ -2428,14 +2502,22 @@ program
             ...(opts.label ? { label: opts.label } : {}),
           });
         } else {
-          const resolvedConfigPath = opts.config
-            ? resolveEvalConfigPath(opts.config, opts.repoDir)
-            : undefined;
-          const settings = resolvedConfigPath
-            ? loadSettings(resolvedConfigPath)
-            : {};
+          const { configPath: resolvedConfigPath, settings } =
+            loadEvalCliSettings({
+              explicitConfig: opts.config,
+              repoDir: opts.repoDir,
+              ...(opts.allowedProviderHosts !== undefined
+                ? {
+                    allowedProviderHosts: parseAllowedProviderHosts(
+                      opts.allowedProviderHosts,
+                    ),
+                  }
+                : {}),
+              logger,
+            });
           const providerConfig = settings.pi ?? settings.whip;
           const harnessName = opts.harness ?? settings.harness ?? "pi";
+          assertAllowedEvalHarness(harnessName, opts.allowUnconfinedHarness);
           const providers = resolveProviders(opts.providers, {
             env: opts.infisicalEnv,
             projectId: opts.infisicalProject,
@@ -2477,13 +2559,16 @@ program
             concurrency: opts.concurrency,
             harness,
             harnessEnv,
-            resolveHarness: (name) =>
-              resolveHarness({
+            allowUnconfinedHarness: opts.allowUnconfinedHarness,
+            resolveHarness: (name) => {
+              assertAllowedEvalHarness(name, opts.allowUnconfinedHarness);
+              return resolveHarness({
                 harnessName: name,
                 providers,
                 whipConfig: providerConfig,
                 logger,
-              }),
+              });
+            },
             whipConfig: providerConfig,
             model: modelOverride,
             reasoning: reasoningOverride,

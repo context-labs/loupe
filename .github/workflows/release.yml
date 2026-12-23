@@ -24,7 +24,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify tagged commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="$auth_header" \
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "::error::Refusing release: tagged commit ${GITHUB_SHA} (${GITHUB_REF_NAME}) is not an ancestor of origin/main."
+            exit 1
+          fi
+          echo "Verified ${GITHUB_SHA} is an ancestor of origin/main"
 
       # Gate: never publish a release that wouldn't pass a PR.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -70,6 +87,24 @@ jobs:
         with:
           fetch-depth: 0 # full history so the tag move is a real commit ref
           persist-credentials: false
+
+      # Defense in depth: re-verify main ancestry immediately before moving the
+      # major tag or publishing a GitHub Release so unmerged commits never ship.
+      - name: Verify tagged commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="$auth_header" \
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "::error::Refusing release: tagged commit ${GITHUB_SHA} (${GITHUB_REF_NAME}) is not an ancestor of origin/main."
+            exit 1
+          fi
+          echo "Verified ${GITHUB_SHA} is an ancestor of origin/main"
 
       # Move the major tag (e.g. v0.26.0 -> v0) only for the highest stable
       # semver release within its major series so backports/prereleases never

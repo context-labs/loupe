@@ -417,6 +417,28 @@ export type EvalComparison = {
   readonly reasons: readonly string[];
 };
 
+export const CONFINED_EVAL_HARNESSES: ReadonlySet<HarnessName> = new Set([
+  "pi",
+]);
+
+/**
+ * Enforce replay eval harness confinement fail-closed.
+ *
+ * Replay datasets include untrusted PR titles, descriptions, diffs, and checked-out
+ * files. Only `pi` confines file reads to the temporary worktree without shell access.
+ * Unconfined harnesses (`whip`, `claude`, `codex`) require an explicit opt-in.
+ */
+export function assertAllowedEvalHarness(
+  harnessName: string,
+  allowUnconfinedHarness = false,
+): void {
+  if (allowUnconfinedHarness) return;
+  if (CONFINED_EVAL_HARNESSES.has(harnessName as HarnessName)) return;
+  throw new Error(
+    `Replay eval refuses unconfined harness "${harnessName}" by default because its tools are not confined to the temporary worktree. Use the confined "pi" harness, or pass --allow-unconfined-harness (allowUnconfinedHarness: true) to explicitly opt in.`,
+  );
+}
+
 export type RunReplayEvalOptions = {
   readonly repoDir: string;
   readonly entries: readonly ReplayDatasetEntry[];
@@ -424,6 +446,11 @@ export type RunReplayEvalOptions = {
   readonly concurrency?: number;
   readonly harness: Harness;
   readonly harnessEnv?: Record<string, string>;
+  /**
+   * Explicitly allow shell-capable / unconfined harnesses (`whip`, `claude`, `codex`)
+   * during replay evaluation. Defaults to `false` (only confined `pi` is allowed).
+   */
+  readonly allowUnconfinedHarness?: boolean;
   readonly whipConfig?: WhipConfig;
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
@@ -1678,6 +1705,7 @@ async function resolveEvalReviewerHarnesses(
   const getHarness = (
     name: HarnessName,
   ): Promise<{ harness: Harness; harnessEnv: Record<string, string> }> => {
+    assertAllowedEvalHarness(name, opts.allowUnconfinedHarness);
     if (name === opts.harness.name) {
       return Promise.resolve({
         harness: opts.harness,
@@ -2128,6 +2156,13 @@ export async function runReplayEvalWithRunner(
   opts: RunReplayEvalOptions,
   runner: ReplayReviewRunner,
 ): Promise<EvalReport> {
+  assertAllowedEvalHarness(opts.harness.name, opts.allowUnconfinedHarness);
+  if (opts.verifyHarness) {
+    assertAllowedEvalHarness(
+      opts.verifyHarness.name,
+      opts.allowUnconfinedHarness,
+    );
+  }
   const logger = opts.logger ?? makeNoopLogger();
   const filteredEntries = opts.reviewerFilter
     ? opts.entries.filter((e) => e.reviewer === opts.reviewerFilter)
