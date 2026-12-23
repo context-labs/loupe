@@ -3862,6 +3862,12 @@ async function runGitInspect(
       rejectPromise(new Error("git_inspect aborted"));
       return;
     }
+    if (deadlineMs - Date.now() <= 0) {
+      rejectPromise(
+        new Error(`git ${subcommand} timed out after ${GIT_TIMEOUT_MS}ms`),
+      );
+      return;
+    }
 
     const child = spawn("git", gitArgs, {
       cwd: realBase,
@@ -3915,12 +3921,7 @@ async function runGitInspect(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    const remainingInspectMs = deadlineMs - Date.now();
-    if (remainingInspectMs <= 0) {
-      fail(new Error(`git ${subcommand} timed out after ${GIT_TIMEOUT_MS}ms`));
-      killChild();
-      return;
-    }
+    const remainingInspectMs = Math.max(1, deadlineMs - Date.now());
     const timer = setTimeout(() => {
       killChild();
       fail(new Error(`git ${subcommand} timed out after ${GIT_TIMEOUT_MS}ms`));

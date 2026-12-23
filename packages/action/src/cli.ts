@@ -1539,8 +1539,10 @@ program
                   ? relative(workdirAbs, configAbs).replace(/\\/g, "/")
                   : undefined;
                 const configInWorkdir = Boolean(
-                  configRel && !configRel.startsWith(".."),
+                  configAbs && isPathInsideDir(workdirAbs, configAbs),
                 );
+                const configPathUnverifiable =
+                  configInWorkdir && (!configRel || configRel.startsWith(".."));
                 const promptAbs =
                   configAbs && r.promptFile
                     ? resolve(dirname(configAbs), r.promptFile)
@@ -1548,6 +1550,11 @@ program
                 const promptRel = promptAbs
                   ? relative(workdirAbs, promptAbs).replace(/\\/g, "/")
                   : undefined;
+                const promptInWorkdir = Boolean(
+                  promptAbs && isPathInsideDir(workdirAbs, promptAbs),
+                );
+                const promptPathUnverifiable =
+                  promptInWorkdir && (!promptRel || promptRel.startsWith(".."));
                 const changedSet = new Set<string>();
                 for (const file of prefetchedPull?.files ?? []) {
                   changedSet.add(file.path);
@@ -1583,7 +1590,7 @@ program
                   return false;
                 };
                 const untrustedGuidance =
-                  configInWorkdir &&
+                  (configInWorkdir || promptInWorkdir) &&
                   (reviewerOpts.guidance !== undefined ||
                     (reviewerOpts.pathInstructions?.length ?? 0) > 0) &&
                   (prefetchedPull === undefined ||
@@ -1591,6 +1598,8 @@ program
                     !checkoutValid ||
                     (verifiedHeadSha !== undefined &&
                       prefetchedPull.headSha !== verifiedHeadSha) ||
+                    configPathUnverifiable ||
+                    promptPathUnverifiable ||
                     hasSymlinkAlong(configAbs) ||
                     hasSymlinkAlong(promptAbs) ||
                     matchesChanged(configRel) ||
