@@ -433,6 +433,39 @@ describe("resolvePiModel multi-provider resolution", () => {
     expect(undefinedAnthropicWins.model.provider).toBe("anthropic");
     expect(undefinedAnthropicWins.apiKey).toBe("sk-ant-direct");
 
+    // Undefined model spec with MOONSHOT_API_KEY (alone or alongside
+    // INFERENCE_API_KEY) resolves built-in moonshotai/kimi-k3.1-pro instead
+    // of falling through to unauthenticated Anthropic.
+    const undefinedMoonshotBoth = resolvePiModel(undefined, {
+      env: {
+        INFERENCE_API_KEY: "sk-inf-fallback",
+        MOONSHOT_API_KEY: "sk-moonshot-direct",
+      },
+    });
+    expect(undefinedMoonshotBoth.model.provider).toBe("moonshotai");
+    expect(undefinedMoonshotBoth.model.id).toBe("kimi-k3.1-pro");
+    expect(undefinedMoonshotBoth.apiKey).toBe("sk-moonshot-direct");
+
+    // Explicit config-less inference-net: and inference-net/ specs route to
+    // Inference.net using INFERENCE_API_KEY (matching legacy whip chat syntax).
+    const explicitInfColon = resolvePiModel(
+      "inference-net:moonshotai/kimi-k3.1-pro",
+      { env: { INFERENCE_API_KEY: "sk-inf-fallback" } },
+    );
+    expect(explicitInfColon.model.provider).toBe("inference-net");
+    expect(explicitInfColon.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(explicitInfColon.model.baseUrl).toBe("https://api.inference.net/v1");
+    expect(explicitInfColon.apiKey).toBe("sk-inf-fallback");
+
+    const explicitInfSlash = resolvePiModel(
+      "inference-net/moonshotai/kimi-k3.1-pro",
+      { env: { INFERENCE_API_KEY: "sk-inf-fallback" } },
+    );
+    expect(explicitInfSlash.model.provider).toBe("inference-net");
+    expect(explicitInfSlash.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(explicitInfSlash.model.baseUrl).toBe("https://api.inference.net/v1");
+    expect(explicitInfSlash.apiKey).toBe("sk-inf-fallback");
+
     // When a Moonshot key is set alongside INFERENCE_API_KEY, built-in moonshotai wins.
     const moonshotWins = resolvePiModel("moonshotai/kimi-k3.1-pro", {
       env: {

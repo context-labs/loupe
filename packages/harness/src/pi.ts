@@ -729,6 +729,12 @@ export function resolvePiModel(
       : undefined;
   const finish = (resolved: ResolvedPiModel): ResolvedPiModel =>
     applyModelOverrides(resolved, spec, whip, extraOverrides);
+  const defaultInferenceNetProvider: WhipProvider = {
+    name: "inference-net",
+    label: "Inference.net",
+    baseUrl: "https://api.inference.net/v1",
+    apiKeyEnv: "INFERENCE_API_KEY",
+  };
   const resolveMoonshotInferenceFallback = (
     rest: string,
   ): ResolvedPiModel | undefined => {
@@ -742,12 +748,7 @@ export function resolvePiModel(
       lookupEnvValue("INFERENCE_API_KEY", ctx.env)
     ) {
       return resolveCustomModel(
-        {
-          name: "inference-net",
-          label: "Inference.net",
-          baseUrl: "https://api.inference.net/v1",
-          apiKeyEnv: "INFERENCE_API_KEY",
-        },
+        defaultInferenceNetProvider,
         `moonshotai/${rest}`,
         ctx.env,
         undefined,
@@ -773,6 +774,11 @@ export function resolvePiModel(
         ),
       );
     }
+    if (resolveProviderApiKey("moonshotai", ctx.env)) {
+      return finish(
+        resolveBuiltinModel("moonshotai", "kimi-k3.1-pro", ctx.env),
+      );
+    }
     const inferenceFallback = resolveMoonshotInferenceFallback("kimi-k3.1-pro");
     if (inferenceFallback) {
       return finish(inferenceFallback);
@@ -788,6 +794,16 @@ export function resolvePiModel(
     const customMatch = findCustomByName(rawPrefix);
     if (customMatch) {
       return finish(resolveCustomModel(customMatch, rest, ctx.env, whip));
+    }
+    if (!whip && rawPrefix.toLowerCase() === "inference-net" && rest.trim()) {
+      return finish(
+        resolveCustomModel(
+          defaultInferenceNetProvider,
+          rest.trim(),
+          ctx.env,
+          undefined,
+        ),
+      );
     }
     const normalized = normalizeProviderId(rawPrefix);
     if (catalog.getProvider(normalized)) {
@@ -815,6 +831,16 @@ export function resolvePiModel(
     if (whip && primaryCustomProvider && whip.defaultModel === spec) {
       return finish(
         resolveCustomModel(primaryCustomProvider, spec, ctx.env, whip),
+      );
+    }
+    if (!whip && rawPrefix.toLowerCase() === "inference-net" && rest.trim()) {
+      return finish(
+        resolveCustomModel(
+          defaultInferenceNetProvider,
+          rest.trim(),
+          ctx.env,
+          undefined,
+        ),
       );
     }
     const normalized = normalizeProviderId(rawPrefix);
