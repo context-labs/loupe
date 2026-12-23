@@ -3239,7 +3239,7 @@ async function runReviewsInner(
             return false;
           }
           if (stage === "cleanup") {
-            return true;
+            return false;
           }
           const openNow = await checkPrOpenFailClosed(
             sharedOctokit,

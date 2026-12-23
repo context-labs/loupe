@@ -9769,7 +9769,9 @@ describe("idempotent pulls.createReview on transient failures", () => {
     expect(ok).toBe(true);
     expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
     expect(api.pulls.createReview).toHaveBeenCalledWith(
-      expect.objectContaining({ request: { retries: 0 } }),
+      expect.objectContaining({
+        request: { retries: 0, noThrottleRetry: true },
+      }),
     );
     expect(createdIds).toEqual([777]);
   });
@@ -12301,5 +12303,53 @@ describe("shallow-aware async git helpers and publish tail optimizations", () =>
     );
     expect(sentAfterLatch).toBe(false);
     expect(api.pulls.createReview).toHaveBeenCalledTimes(1);
+    expect(api.pulls.createReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request: expect.objectContaining({
+          retries: 0,
+          noThrottleRetry: true,
+        }),
+      }),
+    );
+
+    // upsertCombinedSummary passes "cleanup" stage to admitMutation for both stale-tagging and minimizing.
+    const observedStages: Array<string | undefined> = [];
+    const existingCombinedBody = `${cleanSummaryBody}\n\n<!-- loupe:summary:combined -->`;
+    const dupComments = [
+      {
+        id: 777,
+        node_id: "IC_main",
+        user: { login: "loupe[bot]" },
+        body: existingCombinedBody,
+      },
+      {
+        id: 778,
+        node_id: "IC_dup",
+        user: { login: "loupe[bot]" },
+        body: existingCombinedBody,
+      },
+    ];
+    api = octokit({ login: "loupe[bot]" });
+    api.paginate.mockResolvedValueOnce(dupComments);
+    await upsertCombinedSummary(api as never, ref, cleanSummaryBody, {
+      admitMutation: (stage) => {
+        observedStages.push(stage);
+        return true;
+      },
+    });
+    expect(observedStages).toEqual(["summary", "cleanup", "cleanup"]);
+    expect(api.graphql).toHaveBeenCalledTimes(1);
+
+    // Rejecting "cleanup" stage allows the summary write while skipping legacy/duplicate cleanup mutations.
+    api = octokit({ login: "loupe[bot]" });
+    api.paginate.mockResolvedValueOnce(dupComments);
+    await upsertCombinedSummary(api as never, ref, cleanSummaryBody, {
+      admitMutation: (stage) => stage === "summary",
+    });
+    expect(api.issues.updateComment).toHaveBeenCalledTimes(1);
+    expect(api.issues.updateComment).toHaveBeenCalledWith(
+      expect.objectContaining({ comment_id: 778 }),
+    );
+    expect(api.graphql).not.toHaveBeenCalled();
   });
 });

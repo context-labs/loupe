@@ -3893,8 +3893,13 @@ export async function submitRequestChangesReview(
         event: "REQUEST_CHANGES",
         comments: [],
         // Review creation is not idempotent: disable Octokit automatic retries
-        // and reconcile against GitHub before deciding whether to retry.
-        request: { retries: 0, ...(signal ? { signal } : {}) },
+        // and throttling retries so retries only happen through this loop
+        // after reconciliation and re-checking admitMutation.
+        request: {
+          retries: 0,
+          noThrottleRetry: true,
+          ...(signal ? { signal } : {}),
+        },
       });
       const reviewId = (created as { data?: { id?: unknown } } | undefined)
         ?.data?.id;
@@ -10459,7 +10464,7 @@ mutation LoupeMinimizeStaleComment($subjectId: ID!) {
       ) {
         if (
           opts?.signal?.aborted ||
-          (opts?.admitMutation && !(await opts.admitMutation()))
+          (opts?.admitMutation && !(await opts.admitMutation("cleanup")))
         ) {
           break;
         }
