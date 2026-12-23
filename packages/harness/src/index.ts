@@ -37,6 +37,7 @@ export {
   DEFAULT_PI_MAX_TURN_THINKING_CHARS,
   DEFAULT_PI_MAX_TURN_THINKING_MS,
   PI_CREDENTIAL_KEYS,
+  applyOpenRouterThinkingBudgetPayload,
   applySharedPrefixCacheControl,
   clearPiPromptCacheKeyMemo,
   compactPiContext,
@@ -477,6 +478,19 @@ export type Harness = {
    * and pre-warm groups never conflate direct and gateway routes.
    */
   resolveCacheTarget?(ctx: HarnessCacheTargetContext): string;
+  /**
+   * Optional pure pre-flight check for whether shared-prefix pre-warming is
+   * supported for this `(model, env, whipConfig, reasoning, cacheRetention)`
+   * configuration. Returning `false` lets callers release sessions immediately
+   * without waiting on a pre-warm barrier (for example when
+   * `promptCacheKeyMode: "disabled"` or cache warming is non-replayable).
+   */
+  supportsPrewarm?(
+    ctx: HarnessCacheTargetContext & {
+      readonly reasoning?: ReasoningEffort;
+      readonly cacheRetention?: PromptCacheRetention;
+    },
+  ): boolean;
 };
 
 /**

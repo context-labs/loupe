@@ -28,6 +28,7 @@ import {
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  fetchReviewThreadsSnapshot,
   filterScopedPaths,
   findDuplicateEnsembleLeg,
   findingFingerprintMarker,
@@ -77,6 +78,7 @@ import {
   type PullRef,
   type ReviewDiagnostics,
   type ReviewResult,
+  type ReviewThreadsSnapshot,
   type ReviewerFindings,
   type SkipReason,
   type StreamingUpgradeAction,
@@ -2637,7 +2639,16 @@ async function runReviewsInner(
                 producedReview.inline.length > 0 ||
                 producedReview.uncertain.length > 0 ||
                 producedReview.dropped.length > 0;
-              const publishResolved =
+              const shouldPrefetchPublishThreads =
+                hasDismissableItems &&
+                (config.priorComments ?? "resolve") === "resolve" &&
+                producedReview.refreshPaths?.size !== 0 &&
+                typeof sharedOctokit.graphql === "function" &&
+                typeof fetchReviewThreadsSnapshot === "function";
+              const readPublishResolved = async (
+                snapshot: ReviewThreadsSnapshot | undefined,
+                fallback: typeof prefetchedResolved,
+              ) =>
                 hasDismissableItems &&
                 typeof listResolvedLoupeFindings === "function"
                   ? await listResolvedLoupeFindings(
@@ -2649,6 +2660,7 @@ async function runReviewsInner(
                           ? { scope: config.commentScope }
                           : {}),
                         matchScopeExactly: true,
+                        ...(snapshot ? { prefetchedThreads: snapshot } : {}),
                       },
                     ).catch((err: unknown) => {
                       logger.debug(
@@ -2658,9 +2670,54 @@ async function runReviewsInner(
                             err instanceof Error ? err.message : String(err),
                         },
                       );
-                      return prefetchedResolved;
+                      return fallback;
                     })
-                  : prefetchedResolved;
+                  : fallback;
+
+              let publishReviewThreadsSnapshot = shouldPrefetchPublishThreads
+                ? await fetchReviewThreadsSnapshot(sharedOctokit, ref).catch(
+                    () => undefined,
+                  )
+                : undefined;
+              const snapshotHasResolved =
+                publishReviewThreadsSnapshot?.threads.some(
+                  (t) => t?.isResolved === true,
+                ) ?? false;
+              const snapshotHasOpen =
+                publishReviewThreadsSnapshot?.threads.some(
+                  (t) => t !== null && !t.isResolved,
+                ) ?? false;
+              let publishResolved = await readPublishResolved(
+                publishReviewThreadsSnapshot,
+                prefetchedResolved,
+              );
+              const refreshCoherentPublishSnapshot =
+                async (): Promise<void> => {
+                  if (!shouldPrefetchPublishThreads) return;
+                  const refreshed = await fetchReviewThreadsSnapshot(
+                    sharedOctokit,
+                    ref,
+                  ).catch(() => undefined);
+                  if (!refreshed) {
+                    publishReviewThreadsSnapshot = undefined;
+                    return;
+                  }
+                  publishReviewThreadsSnapshot = refreshed;
+                  publishResolved = await readPublishResolved(
+                    refreshed,
+                    publishResolved,
+                  );
+                };
+              // If the initial snapshot contained both resolved threads (which
+              // can trigger async collaborator permission lookups) and open
+              // threads, refresh BOTH `publishResolved` and
+              // `publishReviewThreadsSnapshot` from a single post-lookup
+              // snapshot so dismissal filtering and prior-thread reconciliation
+              // stay coherent without reposting or overwriting a concurrent
+              // `@loupe dismiss`.
+              if (snapshotHasResolved && snapshotHasOpen) {
+                await refreshCoherentPublishSnapshot();
+              }
 
               const singleReviewerModel =
                 producedReview.diagnostics.model &&
@@ -2782,6 +2839,7 @@ async function runReviewsInner(
               };
 
               let anyUpgradedToBlocker = false;
+              let anyStreamingUpgradeAttempted = false;
               const upgradedToBlockerOwnerSlots = new Set<number>();
               const knownPaths = [...producedReview.headPaths];
               for (const upgrade of upgrades) {
@@ -2844,6 +2902,7 @@ async function runReviewsInner(
                   },
                 );
                 signal.throwIfAborted();
+                anyStreamingUpgradeAttempted = true;
                 try {
                   await updateReviewComment(
                     sharedOctokit,
@@ -2911,6 +2970,9 @@ async function runReviewsInner(
                   restoreFailedUpgrade(upgrade);
                 }
               }
+              if (anyStreamingUpgradeAttempted) {
+                await refreshCoherentPublishSnapshot();
+              }
 
               const ensureUpgradeRequestChanges =
                 async (): Promise<boolean> => {
@@ -2968,6 +3030,9 @@ async function runReviewsInner(
               const publishInput: RunInput = {
                 ...input,
                 prefetchedResolved: publishResolved,
+                ...(publishReviewThreadsSnapshot
+                  ? { prefetchedReviewThreads: publishReviewThreadsSnapshot }
+                  : {}),
                 ...(mutableSuppressedFindings.length > 0
                   ? { suppressedFindings: mutableSuppressedFindings }
                   : {}),
@@ -3037,10 +3102,11 @@ async function runReviewsInner(
                     dedupState.requestedChangesSubmitted = true;
                   }
                 } else {
+                  const resolvedForFilter = publishResolved;
                   const afterDismissal =
-                    publishResolved && publishResolved.length > 0
+                    resolvedForFilter && resolvedForFilter.length > 0
                       ? mutableInline.filter(
-                          (f) => !isDismissedFinding(f, publishResolved),
+                          (f) => !isDismissedFinding(f, resolvedForFilter),
                         )
                       : mutableInline;
                   const postedInline = resultFromProduced(

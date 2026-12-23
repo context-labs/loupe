@@ -304,6 +304,34 @@ describe("collectChurnHotspots", () => {
       }),
     ).toEqual([]);
   });
+
+  it("short-circuits depth-1 shallow checkouts when minRisk is elevated without losing normal callers", async () => {
+    const upstream = initRepo();
+    commitFile(upstream, "src/a.ts", "v1\n", "feat: initial");
+    commitFile(upstream, "src/a.ts", "v2\n", "fix: hotfix regression");
+
+    const shallow = makeTempDir("loupe-hotspots-shallow-");
+    git(shallow, ["clone", "--depth=1", `file://${upstream}`, "."]);
+
+    const elevated = await collectChurnHotspots({
+      workdir: shallow,
+      files: ["src/a.ts"],
+      minRisk: "elevated",
+    });
+    expect(elevated).toEqual([]);
+
+    const normal = await collectChurnHotspots({
+      workdir: shallow,
+      files: ["src/a.ts"],
+      minRisk: "normal",
+    });
+    expect(normal).toHaveLength(1);
+    expect(normal[0]).toMatchObject({
+      path: "src/a.ts",
+      commits: 1,
+      risk: "normal",
+    });
+  });
 });
 
 describe("formatHotspotsForPrompt", () => {

@@ -610,6 +610,15 @@ export type UserPromptInput = {
    * tail when `promptLayout === "shared-prefix"`. Ignored in `"legacy"` mode.
    */
   readonly reviewerReasoning?: ReasoningEffort;
+  /**
+   * Opt-in for unsharded incremental (`focusPaths`) runs in `"shared-prefix"`
+   * mode when multiple concurrent sessions share the exact same `focusPaths`
+   * and `deltaDiff` (for example ensemble legs of the same incremental
+   * reviewer). Appends the bounded, fenced focus-file list, delta diff, and
+   * focus-file hunks at the end of `sharedPrefix` (strictly extending the base
+   * prefix while keeping reviewer instructions and supplements in `tail`).
+   */
+  readonly shareIncrementalFocusInPrefix?: boolean;
 };
 
 export type UserPromptParts = {
@@ -825,7 +834,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         )
       : "";
 
-    const sharedPrefix = [
+    const baseSharedPrefixParts = [
       environmentLine(input.timezone),
       cwdNote,
       prMetadataNote,
@@ -838,9 +847,7 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       hotspotsNote,
       incidentMemoryNote,
       priorDiscussionsNote,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
+    ];
 
     const reviewerInstructionParts = [
       input.reviewerGuidance?.trim() || "",
@@ -982,15 +989,27 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
         )
       : "";
 
+    const shareFocusBlocksInPrefix = Boolean(
+      input.shareIncrementalFocusInPrefix && focusSet && !input.shard,
+    );
+
+    const sharedPrefix = [
+      ...baseSharedPrefixParts,
+      ...(shareFocusBlocksInPrefix
+        ? [sharedFocusNote, deltaNote, tailDiffSection]
+        : []),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
     const tail = [
-      sharedFocusNote,
+      ...(shareFocusBlocksInPrefix ? [] : [sharedFocusNote]),
       sharedOtherShardExportsNote,
       callSitesSupplementNote,
       precedentsSupplementNote,
       incidentMemorySupplementNote,
       priorDiscussionsSupplementNote,
-      deltaNote,
-      tailDiffSection,
+      ...(shareFocusBlocksInPrefix ? [] : [deltaNote, tailDiffSection]),
       largePrNote,
       reviewerInstructionsBlock,
       CLOSING_JSON_REMINDER,

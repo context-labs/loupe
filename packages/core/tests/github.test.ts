@@ -33,9 +33,11 @@ import {
   encodeModelMeta,
   encodeSummaryRow,
   ensureGitCommit,
+  ensureGitCommitAsync,
   fetchConventions,
   fetchPullContext,
   fetchPullHistory,
+  fetchReviewThreadsSnapshot,
   findingIdMarker,
   findingModelMarker,
   formatConsensusBadge,
@@ -50,6 +52,7 @@ import {
   isLoupeClearanceReply,
   isResolveForbiddenError,
   isSameActor,
+  isShallowGitRepo,
   listOpenLoupeFindings,
   listResolvedLoupeFindings,
   makeBaselineResetMarker,
@@ -66,6 +69,8 @@ import {
   postReview,
   reconcilePriorThreads,
   refreshCombinedOverview,
+  resolveGitFileModesAsync,
+  resolvePullMergeBaseSha,
   SCOPE_CLEARED_STUB_MARKER,
   STRANDED_CLEARED_MARKER,
   renderOverviewTable,
@@ -11636,5 +11641,406 @@ describe("degraded reviews do not advance incremental baseline", () => {
     expect(planRetainedProtection.kept).toHaveLength(0);
     expect(planRetainedProtection.toPost).toEqual([newInlineFinding]);
     expect(planRetainedProtection.toVerifyFixedAndResolve).toHaveLength(0);
+  });
+});
+
+describe("shallow-aware async git helpers and publish tail optimizations", () => {
+  it("detects shallow git repos and linked worktrees, prefers REST compareCommits on shallow repos, and resolves async git metadata", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "loupe-shallow-git-"));
+    const gitExec = (cwd: string, args: string[]): string => {
+      const res = spawnSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      }
+      return res.stdout.trim();
+    };
+    try {
+      const origin = join(tmp, "origin");
+      mkdirSync(origin, { recursive: true });
+      gitExec(origin, ["init", "-b", "main"]);
+      writeFileSync(join(origin, "a.ts"), "export const a = 1;\n", "utf8");
+      writeFileSync(join(origin, "run.sh"), "#!/bin/sh\necho hi\n", "utf8");
+      chmodSync(join(origin, "run.sh"), 0o755);
+      gitExec(origin, ["add", "."]);
+      gitExec(origin, ["commit", "-m", "base"]);
+      const baseSha = gitExec(origin, ["rev-parse", "HEAD"]);
+
+      writeFileSync(join(origin, "a.ts"), "export const a = 2;\n", "utf8");
+      gitExec(origin, ["add", "a.ts"]);
+      gitExec(origin, ["commit", "-m", "head"]);
+      const headSha = gitExec(origin, ["rev-parse", "HEAD"]);
+
+      expect(isShallowGitRepo(origin)).toBe(false);
+      expect(await ensureGitCommitAsync(origin, headSha)).toBe(true);
+      const modes = await resolveGitFileModesAsync(origin, headSha, [
+        "a.ts",
+        "run.sh",
+      ]);
+      expect(modes.get("a.ts")).toBe("100644");
+      expect(modes.get("run.sh")).toBe("100755");
+
+      // Non-shallow repo uses local git merge-base without calling REST compareCommits.
+      const nonShallowCompare = vi.fn(async () => ({
+        data: { merge_base_commit: { sha: "0".repeat(40) } },
+      }));
+      const localMb = await resolvePullMergeBaseSha(
+        { repos: { compareCommits: nonShallowCompare } } as never,
+        ref,
+        baseSha,
+        headSha,
+        { workdir: origin },
+      );
+      expect(localMb).toBe(baseSha);
+      expect(nonShallowCompare).not.toHaveBeenCalled();
+
+      // Shallow clone + linked worktree pointing to shallow common dir.
+      const shallow = join(tmp, "shallow");
+      gitExec(tmp, ["clone", "--depth=1", `file://${origin}`, shallow]);
+      expect(isShallowGitRepo(shallow)).toBe(true);
+
+      const wt = join(tmp, "shallow-wt");
+      gitExec(shallow, ["worktree", "add", "--detach", wt, "HEAD"]);
+      expect(isShallowGitRepo(wt)).toBe(true);
+
+      // On shallow repo, prefers REST compareCommits first.
+      const restMb = "c".repeat(40);
+      const shallowCompare = vi.fn(async () => ({
+        data: { merge_base_commit: { sha: restMb } },
+      }));
+      const resolvedShallow = await resolvePullMergeBaseSha(
+        { repos: { compareCommits: shallowCompare } } as never,
+        ref,
+        baseSha,
+        headSha,
+        { workdir: shallow },
+      );
+      expect(resolvedShallow).toBe(restMb);
+      expect(shallowCompare).toHaveBeenCalledTimes(1);
+
+      // When REST compareCommits fails on shallow repo, falls back to local git merge-base.
+      const failingCompare = vi.fn(async () => {
+        throw new Error("rate limited");
+      });
+      const fallbackMb = await resolvePullMergeBaseSha(
+        { repos: { compareCommits: failingCompare } } as never,
+        ref,
+        headSha,
+        headSha,
+        { workdir: shallow },
+      );
+      expect(fallbackMb).toBe(headSha);
+      expect(failingCompare).toHaveBeenCalledTimes(1);
+
+      // Concurrent shallow fetches of distinct missing SHAs serialize per git
+      // common dir so `.git/shallow.lock` never rejects a sibling fetch.
+      writeFileSync(join(origin, "a.ts"), "export const a = 3;\n", "utf8");
+      gitExec(origin, ["add", "a.ts"]);
+      gitExec(origin, ["commit", "-m", "head2"]);
+      const head2Sha = gitExec(origin, ["rev-parse", "HEAD"]);
+      const shallowLatest = join(tmp, "shallow-latest");
+      gitExec(tmp, ["clone", "--depth=1", `file://${origin}`, shallowLatest]);
+      const [fetchedBase, fetchedHead] = await Promise.all([
+        ensureGitCommitAsync(shallowLatest, baseSha),
+        ensureGitCommitAsync(shallowLatest, headSha),
+      ]);
+      expect(fetchedBase).toBe(true);
+      expect(fetchedHead).toBe(true);
+      expect(await ensureGitCommitAsync(shallowLatest, head2Sha)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shares the resolve-forbidden latch across calls on the same (octokit, pr) while still attempting viewerCanResolve=true threads", async () => {
+    const markerA =
+      "<!-- loupe:alpha sha=1111111111111111111111111111111111111111 -->";
+    const markerB =
+      "<!-- loupe:beta sha=1111111111111111111111111111111111111111 -->";
+    const api = octokit({
+      threadPages: [
+        [
+          {
+            id: "t-alpha-denied-1",
+            path: "src/a.ts",
+            viewerCanResolve: false,
+            root: {
+              id: 101,
+              body: `#### 🔴 Bug A1\n${markerA}`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-alpha-denied-2",
+            path: "src/a.ts",
+            viewerCanResolve: false,
+            root: {
+              id: 102,
+              body: `#### 🔴 Bug A2\n${markerA}`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-beta-denied",
+            path: "src/b.ts",
+            viewerCanResolve: false,
+            root: {
+              id: 103,
+              body: `#### 🔴 Bug B1\n${markerB}`,
+              login: bot.login,
+            },
+          },
+          {
+            id: "t-beta-allowed",
+            path: "src/b.ts",
+            viewerCanResolve: true,
+            root: {
+              id: 104,
+              body: `#### 🔴 Bug B2\n${markerB}`,
+              login: bot.login,
+            },
+          },
+        ],
+      ],
+    });
+    const emptyOutput = {
+      summary: "Clean.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    let cachedThreadsPage: Awaited<ReturnType<typeof baseGraphql>> | undefined;
+    const resolveAttempts: string[] = [];
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("resolveReviewThread")) {
+        const id = (vars as { threadId: string }).threadId;
+        resolveAttempts.push(id);
+        if (id.includes("denied")) {
+          throw Object.assign(new Error("Resource not accessible"), {
+            status: 403,
+            errors: [{ type: "FORBIDDEN", message: "forbidden" }],
+          });
+        }
+        return {};
+      }
+      if (query.includes("reviewThreads(")) {
+        cachedThreadsPage ??= await baseGraphql(query, vars);
+        return cachedThreadsPage;
+      }
+      return baseGraphql(query, vars);
+    });
+
+    await postReview(api as never, ref, emptyOutput, [], [], logger, {
+      reviewerName: "alpha",
+      headSha: "2".repeat(40),
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+    });
+    await postReview(api as never, ref, emptyOutput, [], [], logger, {
+      reviewerName: "beta",
+      headSha: "2".repeat(40),
+      fileCount: 1,
+      refreshPaths: new Set(["src/b.ts"]),
+    });
+
+    // Only 1 forbidden probe fires across both reviewers on the same (octokit, pr),
+    // while viewerCanResolve=true is still resolved.
+    expect(resolveAttempts).toEqual(["t-alpha-denied-1", "t-beta-allowed"]);
+  });
+
+  it("coalesces REVIEW_THREADS_QUERY via prefetchedReviewThreads and bounds reply+resolve concurrency to 3 while preserving reply-before-resolve", async () => {
+    const emptyOutput = {
+      summary: "Clean.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const marker = `<!-- loupe:code sha=${shaPrev} -->`;
+    const threads = Array.from({ length: 5 }, (_, idx) => ({
+      id: `PRRT_BATCH_${idx + 1}`,
+      path: "src/a.ts",
+      line: (idx + 1) * 10,
+      viewerCanResolve: true,
+      root: {
+        id: 800 + idx,
+        body: `#### 🔴 Issue ${idx + 1}\n<sub>**Blocker** · \`code\`</sub>\n\nBody ${idx + 1}\n\n${marker}`,
+        login: bot.login,
+      },
+    }));
+    const api = octokit({ threadPages: [threads] });
+
+    let inFlightReplies = 0;
+    let maxInFlightReplies = 0;
+    let inFlightResolves = 0;
+    let maxInFlightResolves = 0;
+    const events: string[] = [];
+
+    (
+      api.pulls.createReplyForReviewComment as ReturnType<typeof vi.fn>
+    ).mockImplementation(async (args: { comment_id: number }) => {
+      inFlightReplies += 1;
+      maxInFlightReplies = Math.max(maxInFlightReplies, inFlightReplies);
+      events.push(`reply-start:${args.comment_id}`);
+      await new Promise((r) => setTimeout(r, 15));
+      events.push(`reply-end:${args.comment_id}`);
+      inFlightReplies -= 1;
+      return { data: { id: args.comment_id + 1000 } };
+    });
+
+    const baseGraphql = api.graphql.getMockImplementation()!;
+    let listThreadQueries = 0;
+    api.graphql.mockImplementation(async (query: string, vars) => {
+      if (query.includes("reviewThreads(")) {
+        listThreadQueries += 1;
+        return baseGraphql(query, vars);
+      }
+      if (query.includes("resolveReviewThread")) {
+        const id = (vars as { threadId: string }).threadId;
+        inFlightResolves += 1;
+        maxInFlightResolves = Math.max(maxInFlightResolves, inFlightResolves);
+        events.push(`resolve-start:${id}`);
+        await new Promise((r) => setTimeout(r, 15));
+        events.push(`resolve-end:${id}`);
+        inFlightResolves -= 1;
+        return {};
+      }
+      return baseGraphql(query, vars);
+    });
+
+    const prefetched = await fetchReviewThreadsSnapshot(api as never, ref);
+    await listResolvedLoupeFindings(api as never, ref, undefined, {
+      prefetchedThreads: prefetched,
+    });
+    await postReview(api as never, ref, emptyOutput, [], [], logger, {
+      reviewerName: "code",
+      headSha: shaNext,
+      priorSha: shaPrev,
+      fileCount: 1,
+      refreshPaths: new Set(["src/a.ts"]),
+      touchedLinesByPath: new Map([
+        ["src/a.ts", new Set([10, 20, 30, 40, 50])],
+      ]),
+      prefetchedReviewThreads: prefetched,
+    });
+
+    expect(listThreadQueries).toBe(1);
+    expect(maxInFlightReplies).toBeGreaterThan(1);
+    expect(maxInFlightReplies).toBeLessThanOrEqual(3);
+    expect(maxInFlightResolves).toBeGreaterThan(1);
+    expect(maxInFlightResolves).toBeLessThanOrEqual(3);
+    // Every reply must finish before its corresponding resolve starts.
+    for (let idx = 0; idx < 5; idx += 1) {
+      const replyEnd = events.indexOf(`reply-end:${800 + idx}`);
+      const resolveStart = events.indexOf(
+        `resolve-start:PRRT_BATCH_${idx + 1}`,
+      );
+      expect(replyEnd).toBeGreaterThanOrEqual(0);
+      expect(resolveStart).toBeGreaterThan(replyEnd);
+    }
+  });
+
+  it("drains in-flight publish mutations and stops dequeuing new ones before rejecting on abort", async () => {
+    const emptyOutput = {
+      summary: "Clean.",
+      findings: [],
+      concerns: [],
+      highlights: [],
+    };
+    const shaPrev = "a".repeat(40);
+    const shaNext = "b".repeat(40);
+    const marker = `<!-- loupe:code sha=${shaPrev} -->`;
+    const threads = Array.from({ length: 5 }, (_, idx) => ({
+      id: `PRRT_DRAIN_${idx + 1}`,
+      path: "src/a.ts",
+      line: (idx + 1) * 10,
+      viewerCanResolve: true,
+      root: {
+        id: 900 + idx,
+        body: `#### 🔴 Issue ${idx + 1}\n<sub>**Blocker** · \`code\`</sub>\n\nBody ${idx + 1}\n\n${marker}`,
+        login: bot.login,
+      },
+    }));
+    const api = octokit({ threadPages: [threads] });
+    const controller = new AbortController();
+
+    const startedResolves: string[] = [];
+    let siblingResolveSettled = false;
+    let releaseSibling!: () => void;
+    const siblingStarted = new Promise<void>((resolve) => {
+      const baseGraphql = api.graphql.getMockImplementation()!;
+      api.graphql.mockImplementation(async (query: string, vars) => {
+        if (query.includes("resolveReviewThread")) {
+          const id = (vars as { threadId: string }).threadId;
+          startedResolves.push(id);
+          if (id === "PRRT_DRAIN_1") {
+            await siblingStarted;
+            controller.abort(new Error("publish cancelled"));
+            throw controller.signal.reason;
+          }
+          if (id === "PRRT_DRAIN_2") {
+            resolve();
+            await new Promise<void>((done) => {
+              releaseSibling = done;
+            });
+            siblingResolveSettled = true;
+            return {};
+          }
+          return {};
+        }
+        return baseGraphql(query, vars);
+      });
+    });
+
+    const postPromise = postReview(
+      api as never,
+      ref,
+      emptyOutput,
+      [],
+      [],
+      logger,
+      {
+        reviewerName: "code",
+        headSha: shaNext,
+        fileCount: 1,
+        refreshPaths: new Set(["src/a.ts"]),
+        signal: controller.signal,
+      },
+    );
+
+    // Wait until worker 1 has thrown and worker 2 is still in flight.
+    await siblingStarted;
+    await new Promise((r) => setTimeout(r, 20));
+    let settledEarly = false;
+    void postPromise.then(
+      () => {
+        settledEarly = true;
+      },
+      () => {
+        settledEarly = true;
+      },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settledEarly).toBe(false);
+    expect(siblingResolveSettled).toBe(false);
+
+    // Releasing the in-flight sibling allows postReview to reject cleanly
+    // without dequeuing remaining threads beyond the initial batch.
+    releaseSibling();
+    await expect(postPromise).rejects.toThrow("publish cancelled");
+    expect(siblingResolveSettled).toBe(true);
+    expect(startedResolves).not.toContain("PRRT_DRAIN_4");
+    expect(startedResolves).not.toContain("PRRT_DRAIN_5");
   });
 });
