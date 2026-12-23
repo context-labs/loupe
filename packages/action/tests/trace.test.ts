@@ -775,6 +775,28 @@ describe("safe GITHUB_STEP_SUMMARY trace output", () => {
       "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY----- after";
     expect(redactTraceText(pem)).toBe("before [REDACTED] after");
 
+    // Detailed opt-in rendering also scrubs secret values from tool names.
+    const detailed = renderReviewsTrace(
+      [
+        {
+          reviewer: "code",
+          harness: "pi",
+          events: [
+            {
+              type: "tool_start",
+              name: `tool_${rawSecret}`,
+              args: "{}",
+            },
+            { type: "tool_end", name: `tool_${rawSecret}`, result: "ok" },
+            { type: "done", text: "ok" },
+          ],
+        },
+      ],
+      { secrets: [rawSecret], includeDetails: true },
+    );
+    expect(detailed).not.toContain(rawSecret);
+    expect(detailed).toContain("<code>tool_[REDACTED]</code>");
+
     // Repeated unmatched BEGIN headers and many non-key BEGIN headers before a
     // real private key must both finish linearly without quadratic rescanning.
     const adversarial = "-----BEGIN RSA PRIVATE KEY-----\n".repeat(1000);

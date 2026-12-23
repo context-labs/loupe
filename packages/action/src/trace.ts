@@ -474,7 +474,7 @@ function renderPhase(phase: PhaseTrace, opts: TraceRenderOptions = {}): string {
     for (const [index, tool] of tools.entries()) {
       const scrubbedArgs = tool.args ? scrub(tool.args) : undefined;
       const scrubbedResult = tool.result ? scrub(tool.result) : undefined;
-      const summary = `${index + 1}. <code>${inline(tool.name)}</code>${scrubbedArgs ? ` · ${inline(truncate(scrubbedArgs, 180))}` : ""}`;
+      const summary = `${index + 1}. <code>${inline(scrub(tool.name))}</code>${scrubbedArgs ? ` · ${inline(truncate(scrubbedArgs, 180))}` : ""}`;
       const body = [
         scrubbedArgs ? `**Input**\n\n${code(scrubbedArgs, "json")}` : undefined,
         scrubbedResult

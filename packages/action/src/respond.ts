@@ -3064,13 +3064,33 @@ export async function handleComment(
         return false;
       }
     }
-    // Reject uncommitted local edits to the config file.
-    const dirty = spawnSync(
+    // Require the config file to be a regular tracked blob in HEAD and match
+    // the committed blob bytes verbatim (so ignored untracked files, symlinks,
+    // or uncommitted local edits can never pass as trusted base config).
+    const lsTree = spawnSync(
       "git",
-      ["-C", baseDir, "status", "--porcelain", "--", relConfig],
+      ["-C", baseDir, "ls-tree", "HEAD", "--", relConfig],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
     );
-    if (dirty.status !== 0 || dirty.stdout.trim().length > 0) return false;
+    if (lsTree.status !== 0) return false;
+    const treeMatch = /^(100644|100755) blob ([0-9a-f]{40,64})\t/.exec(
+      lsTree.stdout.trim(),
+    );
+    if (!treeMatch?.[2]) return false;
+    const committedBlob = spawnSync(
+      "git",
+      ["-C", baseDir, "cat-file", "blob", treeMatch[2]],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (committedBlob.status !== 0 || !Buffer.isBuffer(committedBlob.stdout)) {
+      return false;
+    }
+    try {
+      const diskBytes = readFileSync(absConfig);
+      if (!diskBytes.equals(committedBlob.stdout)) return false;
+    } catch {
+      return false;
+    }
     const headRes = spawnSync(
       "git",
       ["-C", baseDir, "rev-parse", "--verify", "HEAD"],

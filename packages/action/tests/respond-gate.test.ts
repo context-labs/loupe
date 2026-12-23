@@ -5382,6 +5382,35 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
         (runReviews.mock.calls[0]?.[2] as { trustedConfig?: boolean })
           ?.trustedConfig,
       ).toBe(true);
+
+      // 3) Ignored/untracked config file on disk at verified base.sha ->
+      //    must NOT be trusted because it is not a committed blob in HEAD.
+      runReviews.mockReset();
+      runReviews.mockResolvedValue([]);
+      spawnSync("git", ["checkout", commitSha], { cwd: workDir });
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(join(workDir, ".gitignore"), ".loupe/ignored.json\n");
+      const ignoredCfgPath = join(cfgDir, "ignored.json");
+      writeFileSync(
+        ignoredCfgPath,
+        JSON.stringify({
+          harness: "whip",
+          reviewers: [{ name: "code", prompt: "Review." }],
+        }),
+      );
+      await handleComment(
+        {
+          ...eventConfig("@loupe review", "OWNER", "alice"),
+          workdir: workDir,
+          configPath: ignoredCfgPath,
+        },
+        logger,
+      );
+      expect(runReviews).toHaveBeenCalledTimes(1);
+      expect(
+        (runReviews.mock.calls[0]?.[2] as { trustedConfig?: boolean })
+          ?.trustedConfig,
+      ).toBe(false);
     } finally {
       pullsGet.mockImplementation(async () => defaultPr());
       runReviews.mockReset();
