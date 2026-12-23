@@ -1439,7 +1439,211 @@ program
             : {}),
         };
 
+        const workdirAbs = resolve(opts.workdir);
+        // Resolve Git repository top-level once against `--workdir`, stripping
+        // only the terminating newline so trailing spaces are preserved.
+        const topLevelRes = spawnSync(
+          "git",
+          ["-C", workdirAbs, "rev-parse", "--show-toplevel"],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+        );
+        const rawTopLevel =
+          topLevelRes.status === 0
+            ? topLevelRes.stdout.replace(/\r?\n$/, "")
+            : "";
+        const repoRootUsable = Boolean(rawTopLevel && existsSync(rawTopLevel));
+        const repoRootAbs = repoRootUsable ? resolve(rawTopLevel) : workdirAbs;
+        const toGitRelPath = (abs: string): string =>
+          relative(repoRootAbs, abs).split(sep).join("/");
+        // Compare in-memory loaded bytes against the committed blob at
+        // `verifiedHeadSha` (never a fresh disk read or mutable `HEAD`),
+        // allowing clean `core.autocrlf` CRLF/LF conversion on text files
+        // without running repository-defined filters.
+        const textBlobMatches = (
+          loaded: Buffer,
+          committed: Buffer,
+        ): boolean => {
+          if (loaded.equals(committed)) return true;
+          if (loaded.includes(0) || committed.includes(0)) return false;
+          return (
+            loaded.toString("utf8").replace(/\r\n/g, "\n") ===
+            committed.toString("utf8").replace(/\r\n/g, "\n")
+          );
+        };
+        const verifyLoadedBytesAtCommit = (
+          commitSha: string | undefined,
+          relGitPath: string | undefined,
+          loadedBytes: Buffer | undefined,
+        ): boolean => {
+          if (
+            !repoRootUsable ||
+            !commitSha ||
+            !relGitPath ||
+            !loadedBytes ||
+            relGitPath === ".." ||
+            relGitPath.startsWith("../")
+          ) {
+            return false;
+          }
+          const lsTree = spawnSync(
+            "git",
+            ["-C", repoRootAbs, "ls-tree", commitSha, "--", relGitPath],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+          );
+          if (lsTree.status !== 0) return false;
+          const treeMatch = /^(100644|100755) blob ([0-9a-f]{40,64})\t/.exec(
+            lsTree.stdout.replace(/\r?\n$/, ""),
+          );
+          if (!treeMatch?.[2]) return false;
+          const committedBlob = spawnSync(
+            "git",
+            ["-C", repoRootAbs, "cat-file", "blob", treeMatch[2]],
+            { stdio: ["ignore", "pipe", "ignore"] },
+          );
+          if (
+            committedBlob.status !== 0 ||
+            !Buffer.isBuffer(committedBlob.stdout)
+          ) {
+            return false;
+          }
+          return textBlobMatches(loadedBytes, committedBlob.stdout);
+        };
+        const hasSymlinkAlongRepo = (
+          targetAbs: string | undefined,
+        ): boolean => {
+          if (!targetAbs || !repoRootUsable) return false;
+          const rel = relative(repoRootAbs, targetAbs);
+          if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) return false;
+          let cur = repoRootAbs;
+          for (const part of rel.split(sep).filter(Boolean)) {
+            cur = join(cur, part);
+            try {
+              if (lstatSync(cur).isSymbolicLink()) return true;
+            } catch {
+              return true;
+            }
+          }
+          return false;
+        };
+        const matchesPathInSet = (
+          p: string | undefined,
+          fileSet: ReadonlySet<string>,
+        ): boolean => {
+          if (!p || p === ".." || p.startsWith("../")) return false;
+          if (fileSet.has(p)) return true;
+          const segs = p.split("/").filter(Boolean);
+          for (let i = 1; i < segs.length; i++) {
+            if (fileSet.has(segs.slice(0, i).join("/"))) return true;
+          }
+          return false;
+        };
+        let immutableComparePromise:
+          | Promise<ReadonlySet<string> | undefined>
+          | undefined;
+        const fetchImmutableChangedSet = (
+          baseSha: string | undefined,
+          headSha: string | undefined,
+        ): Promise<ReadonlySet<string> | undefined> => {
+          if (!immutableComparePromise) {
+            immutableComparePromise = (async () => {
+              const compareApi = octokit.repos?.compareCommitsWithBasehead;
+              if (!baseSha || !headSha || typeof compareApi !== "function") {
+                return undefined;
+              }
+              try {
+                const { data: cmp } = await compareApi({
+                  owner,
+                  repo,
+                  basehead: `${baseSha}...${headSha}`,
+                });
+                if (!Array.isArray(cmp.files) || cmp.files.length >= 300) {
+                  return undefined;
+                }
+                const set = new Set<string>();
+                for (const f of cmp.files) {
+                  set.add(f.filename);
+                  if (f.previous_filename) set.add(f.previous_filename);
+                }
+                return set;
+              } catch {
+                return undefined;
+              }
+            })();
+          }
+          return immutableComparePromise;
+        };
+        const evaluateCliGuidanceUntrusted = async (params: {
+          readonly hasGuidance: boolean;
+          readonly files: readonly {
+            readonly absPath: string;
+            readonly loadedBytes: Buffer | undefined;
+          }[];
+          readonly checkoutValid: boolean;
+          readonly verifiedHeadSha: string | undefined;
+          readonly prefetchedPull:
+            | Awaited<ReturnType<typeof fetchPullContext>>
+            | undefined;
+        }): Promise<boolean> => {
+          if (!params.hasGuidance || params.files.length === 0) return false;
+          const trackedTargets = params.files.map((f) => {
+            const inRepo = isPathInsideDir(repoRootAbs, f.absPath);
+            const rel = toGitRelPath(f.absPath);
+            return { ...f, inRepo, rel };
+          });
+          // Explicit files outside a usable repo checkout stay trusted.
+          if (repoRootUsable && trackedTargets.every((t) => !t.inRepo)) {
+            return false;
+          }
+          if (
+            !repoRootUsable ||
+            !params.checkoutValid ||
+            !params.verifiedHeadSha ||
+            params.prefetchedPull === undefined ||
+            params.prefetchedPull.filesTruncated === true ||
+            params.prefetchedPull.headSha !== params.verifiedHeadSha
+          ) {
+            return true;
+          }
+          const changedSet = new Set<string>();
+          for (const file of params.prefetchedPull.files) {
+            changedSet.add(file.path);
+            if (file.previousPath) changedSet.add(file.previousPath);
+          }
+          for (const t of trackedTargets) {
+            if (!t.inRepo) continue;
+            if (
+              !t.rel ||
+              t.rel === ".." ||
+              t.rel.startsWith("../") ||
+              hasSymlinkAlongRepo(t.absPath) ||
+              !verifyLoadedBytesAtCommit(
+                params.verifiedHeadSha,
+                t.rel,
+                t.loadedBytes,
+              ) ||
+              matchesPathInSet(t.rel, changedSet)
+            ) {
+              return true;
+            }
+          }
+          const immutableSet = await fetchImmutableChangedSet(
+            params.prefetchedPull.baseSha,
+            params.prefetchedPull.headSha,
+          );
+          if (immutableSet === undefined) return true;
+          return trackedTargets.some(
+            (t) => t.inRepo && matchesPathInSet(t.rel, immutableSet),
+          );
+        };
+
         if (opts.config) {
+          const configAbs = resolve(opts.config);
+          let capturedConfigBytes: Buffer | undefined;
+          try {
+            capturedConfigBytes = readFileSync(configAbs);
+          } catch {
+            capturedConfigBytes = undefined;
+          }
           let reviewers = loadReviewers(opts.config);
           const configuredReviewers = reviewers.length;
           const results: ReviewResult[] = [];
@@ -1455,95 +1659,71 @@ program
             scopeFiltered,
           });
           const skipStaleReviewDismissal = dismissalPlan.skipPerReviewer;
-          const resolvedReviewers = reviewers.map((r) => ({
-            reviewer: r,
-            reviewerOpts: resolveCliReviewerOptions({
+          const resolvedReviewers = reviewers.map((r) => {
+            const promptAbs = r.promptFile
+              ? resolve(dirname(configAbs), r.promptFile)
+              : undefined;
+            let capturedPromptBytes: Buffer | undefined;
+            if (promptAbs) {
+              try {
+                capturedPromptBytes = readFileSync(promptAbs);
+              } catch {
+                capturedPromptBytes = undefined;
+              }
+            }
+            return {
               reviewer: r,
-              settings,
-              cli: {
-                harness: opts.harness,
-                model: opts.model,
-                reasoning: opts.reasoning,
-                profile: opts.profile,
-                dir: opts.dir,
-                maxTurns: opts.maxTurns,
-                maxComments: opts.maxComments,
-                priorComments: opts.priorComments,
-                verify: opts.verify,
-                verifyExplicit,
-                agentic: opts.agentic,
-                agenticExplicit,
-                promptCache: opts.promptCache,
-                promptCacheExplicit,
-                cacheRetention: opts.cacheRetention,
-                promptLayout: opts.promptLayout,
-                prewarmPrefix: opts.prewarmPrefix,
-                prewarmPrefixExplicit,
-                explicitEnsemble,
-                skills,
-              },
-              base: {
-                harnessName: base.harnessName,
-                model,
-                reasoning,
-                profile,
-                dirs,
-                maxTurns,
-                maxComments,
-                priorComments,
-                cacheRetention,
-                promptLayout,
-                prewarmPrefix,
-                prewarmWaitTimeoutMs: settings.prewarmWaitTimeoutMs,
-                ensembleModels,
-              },
-            }),
-          }));
+              promptAbs,
+              capturedPromptBytes,
+              reviewerOpts: resolveCliReviewerOptions({
+                reviewer: r,
+                settings,
+                cli: {
+                  harness: opts.harness,
+                  model: opts.model,
+                  reasoning: opts.reasoning,
+                  profile: opts.profile,
+                  dir: opts.dir,
+                  maxTurns: opts.maxTurns,
+                  maxComments: opts.maxComments,
+                  priorComments: opts.priorComments,
+                  verify: opts.verify,
+                  verifyExplicit,
+                  agentic: opts.agentic,
+                  agenticExplicit,
+                  promptCache: opts.promptCache,
+                  promptCacheExplicit,
+                  cacheRetention: opts.cacheRetention,
+                  promptLayout: opts.promptLayout,
+                  prewarmPrefix: opts.prewarmPrefix,
+                  prewarmPrefixExplicit,
+                  explicitEnsemble,
+                  skills,
+                },
+                base: {
+                  harnessName: base.harnessName,
+                  model,
+                  reasoning,
+                  profile,
+                  dirs,
+                  maxTurns,
+                  maxComments,
+                  priorComments,
+                  cacheRetention,
+                  promptLayout,
+                  prewarmPrefix,
+                  prewarmWaitTimeoutMs: settings.prewarmWaitTimeoutMs,
+                  ensembleModels,
+                },
+              }),
+            };
+          });
           logger.info("Running reviewers", {
             reviewers: reviewers.map((r) => r.name),
           });
           // Fetch one shared PullContext so every sequential reviewer evaluates
           // and sweeps against the same PR head SHA (preventing split-head
           // suppression in aggregate stale-review dismissal).
-          // Memoize immutable base/head changed-file comparison across
-          // reviewers so guidance provenance never trusts a revision-raced
-          // `pulls.listFiles` list.
-          let immutableComparePromise:
-            | Promise<ReadonlySet<string> | undefined>
-            | undefined;
-          const fetchImmutableChangedSet = (
-            baseSha: string | undefined,
-            headSha: string | undefined,
-          ): Promise<ReadonlySet<string> | undefined> => {
-            if (!immutableComparePromise) {
-              immutableComparePromise = (async () => {
-                const compareApi = octokit.repos?.compareCommitsWithBasehead;
-                if (!baseSha || !headSha || typeof compareApi !== "function") {
-                  return undefined;
-                }
-                try {
-                  const { data: cmp } = await compareApi({
-                    owner,
-                    repo,
-                    basehead: `${baseSha}...${headSha}`,
-                  });
-                  // GitHub compare API caps `files` at 300 without file pagination.
-                  if (!Array.isArray(cmp.files) || cmp.files.length >= 300) {
-                    return undefined;
-                  }
-                  const set = new Set<string>();
-                  for (const f of cmp.files) {
-                    set.add(f.filename);
-                    if (f.previous_filename) set.add(f.previous_filename);
-                  }
-                  return set;
-                } catch {
-                  return undefined;
-                }
-              })();
-            }
-            return immutableComparePromise;
-          };
           const { failed } = await executeCliReview({
             octokit,
             owner,
@@ -1564,201 +1744,51 @@ program
                 );
                 return undefined;
               }),
-            entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
-              label: r.name,
-              agentic: reviewerOpts.agentic,
-              run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
-                // Match `loadSettings` / `loadReviewers`, which resolve `--config`
-                // relative to process cwd (not `--workdir`).
-                const configAbs = opts.config
-                  ? resolve(opts.config)
-                  : undefined;
-                const workdirAbs = resolve(opts.workdir);
-                // Resolve guidance containment and PR-relative paths against
-                // the Git repository top-level (not a scoped `--workdir`
-                // subdirectory). Strip only the terminating line ending so
-                // directories ending with spaces are preserved verbatim.
-                const topLevelRes = spawnSync(
-                  "git",
-                  ["-C", workdirAbs, "rev-parse", "--show-toplevel"],
-                  { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-                );
-                const rawTopLevel =
-                  topLevelRes.status === 0
-                    ? topLevelRes.stdout.replace(/\r?\n$/, "")
-                    : "";
-                const repoRootUsable = Boolean(
-                  rawTopLevel && existsSync(rawTopLevel),
-                );
-                const repoRootAbs = repoRootUsable
-                  ? resolve(rawTopLevel)
-                  : workdirAbs;
-                // Preserve literal POSIX backslashes by splitting strictly on
-                // the platform separator when building GitHub path keys.
-                const toGitRelPath = (abs: string): string =>
-                  relative(repoRootAbs, abs).split(sep).join("/");
-                const verifyTrackedBlobMatchesDisk = (
-                  relGitPath: string | undefined,
-                  absPath: string | undefined,
-                ): boolean => {
-                  if (
-                    !repoRootUsable ||
-                    !relGitPath ||
-                    !absPath ||
-                    relGitPath === ".." ||
-                    relGitPath.startsWith("../")
-                  ) {
-                    return false;
-                  }
-                  const lsTree = spawnSync(
-                    "git",
-                    ["-C", repoRootAbs, "ls-tree", "HEAD", "--", relGitPath],
-                    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-                  );
-                  if (lsTree.status !== 0) return false;
-                  const treeMatch =
-                    /^(100644|100755) blob ([0-9a-f]{40,64})\t/.exec(
-                      lsTree.stdout.replace(/\r?\n$/, ""),
-                    );
-                  if (!treeMatch?.[2]) return false;
-                  const committedBlob = spawnSync(
-                    "git",
-                    ["-C", repoRootAbs, "cat-file", "blob", treeMatch[2]],
-                    { stdio: ["ignore", "pipe", "ignore"] },
-                  );
-                  if (
-                    committedBlob.status !== 0 ||
-                    !Buffer.isBuffer(committedBlob.stdout)
-                  ) {
-                    return false;
-                  }
-                  try {
-                    return readFileSync(absPath).equals(committedBlob.stdout);
-                  } catch {
-                    return false;
-                  }
-                };
-                const configRel = configAbs
-                  ? toGitRelPath(configAbs)
-                  : undefined;
-                const configInWorkdir = Boolean(
-                  configAbs && isPathInsideDir(repoRootAbs, configAbs),
-                );
-                const configPathUnverifiable =
-                  !repoRootUsable ||
-                  (configInWorkdir &&
-                    (!configRel ||
-                      configRel === ".." ||
-                      configRel.startsWith("../") ||
-                      !verifyTrackedBlobMatchesDisk(configRel, configAbs)));
-                const promptAbs =
-                  configAbs && r.promptFile
-                    ? resolve(dirname(configAbs), r.promptFile)
-                    : undefined;
-                const promptRel = promptAbs
-                  ? toGitRelPath(promptAbs)
-                  : undefined;
-                const promptInWorkdir = Boolean(
-                  promptAbs && isPathInsideDir(repoRootAbs, promptAbs),
-                );
-                const promptPathUnverifiable =
-                  !repoRootUsable ||
-                  (promptInWorkdir &&
-                    (!promptRel ||
-                      promptRel === ".." ||
-                      promptRel.startsWith("../") ||
-                      !verifyTrackedBlobMatchesDisk(promptRel, promptAbs)));
-                const changedSet = new Set<string>();
-                for (const file of prefetchedPull?.files ?? []) {
-                  changedSet.add(file.path);
-                  if (file.previousPath) changedSet.add(file.previousPath);
-                }
-                const matchesInSet = (
-                  p: string | undefined,
-                  fileSet: ReadonlySet<string>,
-                ): boolean => {
-                  if (!p || p === ".." || p.startsWith("../")) return false;
-                  if (fileSet.has(p)) return true;
-                  const segs = p.split("/").filter(Boolean);
-                  for (let i = 1; i < segs.length; i++) {
-                    if (fileSet.has(segs.slice(0, i).join("/"))) return true;
-                  }
-                  return false;
-                };
-                const hasSymlinkAlong = (
-                  targetAbs: string | undefined,
-                ): boolean => {
-                  if (!targetAbs) return false;
-                  const rel = relative(repoRootAbs, targetAbs);
-                  if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) {
-                    return false;
-                  }
-                  let cur = repoRootAbs;
-                  for (const part of rel.split(sep).filter(Boolean)) {
-                    cur = join(cur, part);
-                    try {
-                      if (lstatSync(cur).isSymbolicLink()) return true;
-                    } catch {
-                      return true;
-                    }
-                  }
-                  return false;
-                };
-                const hasGuidance =
-                  reviewerOpts.guidance !== undefined ||
-                  (reviewerOpts.pathInstructions?.length ?? 0) > 0;
-                const mayBeRepoGuidance =
-                  !repoRootUsable || configInWorkdir || promptInWorkdir;
-                let untrustedGuidance =
-                  mayBeRepoGuidance &&
-                  hasGuidance &&
-                  (prefetchedPull === undefined ||
-                    prefetchedPull.filesTruncated === true ||
-                    !checkoutValid ||
-                    (verifiedHeadSha !== undefined &&
-                      prefetchedPull.headSha !== verifiedHeadSha) ||
-                    configPathUnverifiable ||
-                    promptPathUnverifiable ||
-                    hasSymlinkAlong(configAbs) ||
-                    hasSymlinkAlong(promptAbs) ||
-                    matchesInSet(configRel, changedSet) ||
-                    matchesInSet(promptRel, changedSet));
-                // Bind guidance paths against an immutable `baseSha...headSha`
-                // comparison so a push between `pulls.get` and `pulls.listFiles`
-                // cannot mask a guidance modification in the verified checkout.
-                if (
-                  !untrustedGuidance &&
-                  mayBeRepoGuidance &&
-                  hasGuidance &&
-                  prefetchedPull
-                ) {
-                  const immutableSet = await fetchImmutableChangedSet(
-                    prefetchedPull.baseSha,
-                    prefetchedPull.headSha,
-                  );
-                  if (
-                    immutableSet === undefined ||
-                    matchesInSet(configRel, immutableSet) ||
-                    matchesInSet(promptRel, immutableSet)
-                  ) {
-                    untrustedGuidance = true;
-                  }
-                }
-                return reviewPullRequest({
-                  ...base,
-                  ...reviewerOpts,
-                  ...(untrustedGuidance ? { untrustedGuidance: true } : {}),
-                  checkoutValid,
-                  verifiedHeadSha,
-                  ...(prefetchedPull ? { prefetchedPull } : {}),
-                  ...(skipStaleReviewDismissal
-                    ? { skipStaleReviewDismissal: true }
-                    : {}),
-                  ...(scopeFiltered ? { scopeFiltered: true } : {}),
-                  logger,
-                });
-              },
-            })),
+            entries: resolvedReviewers.map(
+              ({
+                reviewer: r,
+                promptAbs,
+                capturedPromptBytes,
+                reviewerOpts,
+              }) => ({
+                label: r.name,
+                agentic: reviewerOpts.agentic,
+                run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+                  const untrustedGuidance = await evaluateCliGuidanceUntrusted({
+                    hasGuidance:
+                      reviewerOpts.guidance !== undefined ||
+                      (reviewerOpts.pathInstructions?.length ?? 0) > 0,
+                    files: [
+                      { absPath: configAbs, loadedBytes: capturedConfigBytes },
+                      ...(promptAbs
+                        ? [
+                            {
+                              absPath: promptAbs,
+                              loadedBytes: capturedPromptBytes,
+                            },
+                          ]
+                        : []),
+                    ],
+                    checkoutValid,
+                    verifiedHeadSha,
+                    prefetchedPull,
+                  });
+                  return reviewPullRequest({
+                    ...base,
+                    ...reviewerOpts,
+                    ...(untrustedGuidance ? { untrustedGuidance: true } : {}),
+                    checkoutValid,
+                    verifiedHeadSha,
+                    ...(prefetchedPull ? { prefetchedPull } : {}),
+                    ...(skipStaleReviewDismissal
+                      ? { skipStaleReviewDismissal: true }
+                      : {}),
+                    ...(scopeFiltered ? { scopeFiltered: true } : {}),
+                    logger,
+                  });
+                },
+              }),
+            ),
             onResult: (result, label) => {
               results.push(result);
               logger.info(`[${label}] ${formatResult(result)}`);
@@ -1791,27 +1821,64 @@ program
           return;
         }
 
+        const singlePromptAbs = opts.promptFile
+          ? resolve(opts.promptFile)
+          : undefined;
+        const singlePromptBytes = singlePromptAbs
+          ? readFileSync(singlePromptAbs)
+          : undefined;
+        const singleGuidanceText = singlePromptBytes
+          ? singlePromptBytes.toString("utf8")
+          : undefined;
+        const singlePromptNeedsPullCheck = Boolean(
+          singlePromptAbs &&
+          (!repoRootUsable || isPathInsideDir(repoRootAbs, singlePromptAbs)),
+        );
         await executeCliReview({
           octokit,
           owner,
           repo,
           pullNumber,
           workdir: opts.workdir,
+          ...(singlePromptNeedsPullCheck
+            ? {
+                fetchPull: () =>
+                  fetchPullContext(octokit, {
+                    owner,
+                    repo,
+                    pull_number: pullNumber,
+                  }).catch(() => undefined),
+              }
+            : {}),
           entries: [
             {
               agentic: opts.agentic,
-              run: (checkoutValid, verifiedHeadSha) =>
-                reviewPullRequest({
+              run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+                const untrustedGuidance = singlePromptAbs
+                  ? await evaluateCliGuidanceUntrusted({
+                      hasGuidance: singleGuidanceText !== undefined,
+                      files: [
+                        {
+                          absPath: singlePromptAbs,
+                          loadedBytes: singlePromptBytes,
+                        },
+                      ],
+                      checkoutValid,
+                      verifiedHeadSha,
+                      prefetchedPull,
+                    })
+                  : false;
+                return reviewPullRequest({
                   ...base,
                   checkoutValid,
                   verifiedHeadSha,
+                  ...(prefetchedPull ? { prefetchedPull } : {}),
                   agentic: opts.agentic,
                   model,
                   reasoning,
                   profile,
-                  guidance: opts.promptFile
-                    ? readFileSync(opts.promptFile, "utf8")
-                    : undefined,
+                  guidance: singleGuidanceText,
+                  ...(untrustedGuidance ? { untrustedGuidance: true } : {}),
                   precedentsText: settings.precedentsText,
                   hotspots: settings.hotspots,
                   incidentMemoryText: settings.incidentMemoryText,
@@ -1834,7 +1901,8 @@ program
                   })(),
                   ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
-                }),
+                });
+              },
             },
           ],
           onResult: (result) => {
