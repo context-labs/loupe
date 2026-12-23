@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -1764,6 +1765,47 @@ describe("promptLayout and prewarmPrefix config", () => {
       expect(reviewers[0]?.guidance).toBe(v1);
       expect(reviewers[1]?.guidance).toBe(v1);
       expect(seen.get(promptPath)?.toString("utf8")).toBe(v1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches loadSettings path semantics when configPath traverses .. after a symlinked directory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-symlink-parent-"));
+    try {
+      const targetParent = join(dir, "real-parent");
+      const targetSub = join(targetParent, "sub");
+      mkdirSync(targetSub, { recursive: true });
+      const realCfg = join(targetParent, "target.json");
+      writeFileSync(
+        realCfg,
+        JSON.stringify({
+          model: "openai/gpt-5.4",
+          reviewers: [{ name: "from-real-parent", prompt: "Real guidance" }],
+        }),
+      );
+      // Put a decoy file at the lexically normalized path `<dir>/target.json`.
+      writeFileSync(
+        join(dir, "target.json"),
+        JSON.stringify({
+          model: "anthropic/claude-opus-4-6",
+          reviewers: [{ name: "from-lexical-dir", prompt: "Decoy guidance" }],
+        }),
+      );
+      symlinkSync(targetSub, join(dir, "link-sub"));
+
+      const symlinkTraversalPath = `${join(dir, "link-sub")}/../target.json`;
+      const settings = loadSettings(symlinkTraversalPath);
+      const seenPaths: string[] = [];
+      const reviewers = loadReviewers(symlinkTraversalPath, {
+        onFileRead: (absPath) => {
+          seenPaths.push(absPath);
+        },
+      });
+
+      expect(settings.model).toBe("openai/gpt-5.4");
+      expect(reviewers.map((r) => r.name)).toEqual(["from-real-parent"]);
+      expect(seenPaths).toEqual([realpathSync.native(realCfg)]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

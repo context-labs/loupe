@@ -1576,6 +1576,7 @@ program
           readonly hasGuidance: boolean;
           readonly files: readonly {
             readonly absPath: string;
+            readonly lexicalPath?: string;
             readonly loadedBytes: Buffer | undefined;
           }[];
           readonly checkoutValid: boolean;
@@ -1591,7 +1592,10 @@ program
             return { untrusted: false };
           }
           const trackedTargets = params.files.map((f) => {
-            const inRepo = isPathInsideDir(repoRootAbs, f.absPath);
+            const inRepo =
+              isPathInsideDir(repoRootAbs, f.absPath) ||
+              (f.lexicalPath !== undefined &&
+                isPathInsideDir(repoRootAbs, f.lexicalPath));
             const rel = toGitRelPath(f.absPath);
             return { ...f, inRepo, rel };
           });
@@ -1643,16 +1647,20 @@ program
           }
           for (const t of trackedTargets) {
             if (!t.inRepo) continue;
+            if (
+              hasSymlinkAlongRepo(t.absPath) ||
+              (t.lexicalPath !== undefined &&
+                hasSymlinkAlongRepo(t.lexicalPath))
+            ) {
+              return {
+                untrusted: true,
+                reason: "guidance file path traverses a symlink",
+              };
+            }
             if (!t.rel || t.rel === ".." || t.rel.startsWith("../")) {
               return {
                 untrusted: true,
                 reason: "guidance file path is outside the git repository root",
-              };
-            }
-            if (hasSymlinkAlongRepo(t.absPath)) {
-              return {
-                untrusted: true,
-                reason: "guidance file path traverses a symlink",
               };
             }
             if (
@@ -1701,15 +1709,30 @@ program
         };
 
         if (opts.config) {
-          const configAbs = resolve(opts.config);
-          const loadedGuidanceBytes = new Map<string, Buffer>();
-          let reviewers = loadReviewers(configAbs, {
+          const configDirRaw = dirname(opts.config);
+          type CapturedGuidanceFile = {
+            readonly absPath: string;
+            readonly lexicalPath: string;
+            readonly loadedBytes: Buffer;
+          };
+          let capturedConfigFile: CapturedGuidanceFile | undefined;
+          const loadedGuidanceFiles = new Map<string, CapturedGuidanceFile>();
+          let reviewers = loadReviewers(opts.config, {
             onFileRead: (absPath, bytes, lexicalPath) => {
-              loadedGuidanceBytes.set(absPath, bytes);
-              if (lexicalPath) loadedGuidanceBytes.set(lexicalPath, bytes);
+              const entry: CapturedGuidanceFile = {
+                absPath,
+                lexicalPath: lexicalPath ?? absPath,
+                loadedBytes: bytes,
+              };
+              if (!capturedConfigFile) capturedConfigFile = entry;
+              loadedGuidanceFiles.set(absPath, entry);
+              if (lexicalPath) loadedGuidanceFiles.set(lexicalPath, entry);
             },
           });
-          const capturedConfigBytes = loadedGuidanceBytes.get(configAbs);
+          const configAbs = capturedConfigFile?.absPath ?? resolve(opts.config);
+          const configLexicalAbs =
+            capturedConfigFile?.lexicalPath ?? resolve(opts.config);
+          const capturedConfigBytes = capturedConfigFile?.loadedBytes;
           const configuredReviewers = reviewers.length;
           const results: ReviewResult[] = [];
           if (opts.reviewer) {
@@ -1725,15 +1748,18 @@ program
           });
           const skipStaleReviewDismissal = dismissalPlan.skipPerReviewer;
           const resolvedReviewers = reviewers.map((r) => {
-            const promptAbs = r.promptFile
-              ? resolve(dirname(configAbs), r.promptFile)
+            const promptLexicalAbs = r.promptFile
+              ? resolve(configDirRaw, r.promptFile)
               : undefined;
-            const capturedPromptBytes = promptAbs
-              ? loadedGuidanceBytes.get(promptAbs)
+            const capturedPromptFile = promptLexicalAbs
+              ? loadedGuidanceFiles.get(promptLexicalAbs)
               : undefined;
+            const promptAbs = capturedPromptFile?.absPath ?? promptLexicalAbs;
+            const capturedPromptBytes = capturedPromptFile?.loadedBytes;
             return {
               reviewer: r,
               promptAbs,
+              promptLexicalAbs,
               capturedPromptBytes,
               reviewerOpts: resolveCliReviewerOptions({
                 reviewer: r,
@@ -1808,6 +1834,7 @@ program
               ({
                 reviewer: r,
                 promptAbs,
+                promptLexicalAbs,
                 capturedPromptBytes,
                 reviewerOpts,
               }) => ({
@@ -1815,11 +1842,18 @@ program
                 agentic: reviewerOpts.agentic,
                 run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
                   const guidanceFiles = [
-                    { absPath: configAbs, loadedBytes: capturedConfigBytes },
+                    {
+                      absPath: configAbs,
+                      lexicalPath: configLexicalAbs,
+                      loadedBytes: capturedConfigBytes,
+                    },
                     ...(promptAbs
                       ? [
                           {
                             absPath: promptAbs,
+                            ...(promptLexicalAbs
+                              ? { lexicalPath: promptLexicalAbs }
+                              : {}),
                             loadedBytes: capturedPromptBytes,
                           },
                         ]

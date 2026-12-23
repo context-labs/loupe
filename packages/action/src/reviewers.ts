@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import {
@@ -918,12 +918,15 @@ export function loadReviewers(
     ) => void;
   },
 ): Reviewer[] {
-  const absConfigPath = resolve(configPath);
-  const configBytes = readFileSync(absConfigPath);
-  opts?.onFileRead?.(absConfigPath, configBytes, absConfigPath);
+  // Read with the exact same path semantics as `loadSettings(configPath)` so a
+  // path containing `..` after a symlinked directory always loads settings and
+  // reviewer profiles from the same file; keep provenance normalization separate.
+  const configBytes = readFileSync(configPath);
+  const canonicalConfigPath = realpathSync.native(configPath);
+  opts?.onFileRead?.(canonicalConfigPath, configBytes, resolve(configPath));
   const raw: unknown = JSON.parse(configBytes.toString("utf8"));
   const config = configSchema.parse(raw);
-  const dir = dirname(absConfigPath);
+  const dir = dirname(configPath);
   const topSkills = config.skills ?? [];
   const topPrecedents = config.precedentsFile
     ? readPrecedentsFromConfigDir(dir, config.precedentsFile)
