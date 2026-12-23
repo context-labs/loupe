@@ -2191,22 +2191,24 @@ async function runReviewsInner(
   });
 
   if (
-    !opts.trustedConfig &&
+    opts.trustedConfig !== true &&
     Boolean(config.configPath) &&
     hasUnpinnedNonPiHarness
   ) {
     let untrustedReason: string | undefined =
-      prefetchedPull === undefined
-        ? "shared pull context prefetch was unavailable"
-        : prefetchedPull.filesTruncated === true
-          ? "PR changed-file list was truncated"
-          : configPathHasSymlink
-            ? "the Loupe config path traverses a symlink"
-            : checkoutRevisionUnverified
-              ? "checkout revision does not match the live PR head"
-              : prModifiesConfig
-                ? "the PR modifies the Loupe config file"
-                : undefined;
+      opts.trustedConfig === false
+        ? "initial chat checkout could not be verified as a trusted base revision"
+        : prefetchedPull === undefined
+          ? "shared pull context prefetch was unavailable"
+          : prefetchedPull.filesTruncated === true
+            ? "PR changed-file list was truncated"
+            : configPathHasSymlink
+              ? "the Loupe config path traverses a symlink"
+              : checkoutRevisionUnverified
+                ? "checkout revision does not match the live PR head"
+                : prModifiesConfig
+                  ? "the PR modifies the Loupe config file"
+                  : undefined;
 
     // `fetchPullContext` reads PR metadata before paginating `pulls.listFiles`,
     // so a push mid-fetch could leave `prefetchedPull.files` describing a newer

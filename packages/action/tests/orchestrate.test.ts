@@ -6186,6 +6186,28 @@ describe("runReviews untrusted PR-head harness guard", () => {
         ),
       ).rejects.toThrow(/immutable base\/head comparison was incomplete/i);
       expect(mockProduce).not.toHaveBeenCalled();
+
+      // 4) Explicit `trustedConfig: false` (unverified chat preload) MUST enforce
+      //    pi-only directly even when the live checkout and immutable compare are clean.
+      reset();
+      mockPullTitle = "feat: unverified chat preload";
+      mockPullBaseSha = baseSha;
+      mockPullHeadSha = prHeadSha;
+      mockPullFiles = ["app.ts"];
+      mockCompareFiles = [{ filename: "app.ts" }];
+      await expect(
+        runReviews(
+          {
+            ...baseConfig(cfgPath, true),
+            workdir: cloneDir,
+            harnessName: "whip",
+            explicitInputs: {},
+          },
+          logger as any,
+          { trustedConfig: false },
+        ),
+      ).rejects.toThrow(/initial chat checkout could not be verified/i);
+      expect(mockProduce).not.toHaveBeenCalled();
     } finally {
       rmSync(originDir, { recursive: true, force: true });
       rmSync(cloneDir, { recursive: true, force: true });
