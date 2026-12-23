@@ -8,11 +8,20 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 
 import {
   anchorLabel,
   analyzeRuleGraduationCandidates,
+  assertAllowedEvalHarness,
   buildReplayDatasetJsonl,
   buildScorecard,
   collectLocalDiff,
@@ -715,11 +724,41 @@ export async function executeCliReview(input: {
 export function resolveEvalConfigPath(
   configPath: string,
   repoDir: string,
+  cwd: string = process.cwd(),
 ): string {
   if (isAbsolute(configPath)) return configPath;
-  const fromCwd = resolve(configPath);
+  const fromCwd = resolve(cwd, configPath);
   if (existsSync(fromCwd)) return fromCwd;
   return resolve(repoDir, configPath);
+}
+
+type GitCheckoutRootResult =
+  | { readonly kind: "root"; readonly path: string }
+  | { readonly kind: "not-repo" }
+  | { readonly kind: "error" };
+
+const GIT_NOT_A_REPO_RE =
+  /not a git repository \(or any (?:of the parent directories|parent up to mount point)/i;
+
+function resolveGitCheckoutRoot(dir: string): GitCheckoutRootResult {
+  const res = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: resolve(dir),
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5_000,
+  });
+  if (!res.error && res.status === 0) {
+    const root = res.stdout.replace(/\r?\n$/, "");
+    return root.length > 0 ? { kind: "root", path: root } : { kind: "error" };
+  }
+  if (
+    !res.error &&
+    res.status === 128 &&
+    GIT_NOT_A_REPO_RE.test(res.stderr ?? "")
+  ) {
+    return { kind: "not-repo" };
+  }
+  return { kind: "error" };
 }
 
 const DOTENV_ALLOWED_HOSTS_ASSIGNMENT_RE =
@@ -911,6 +950,116 @@ export function loadCliSettings(opts: LoadCliSettingsOptions): {
   return {
     configPath,
     settings: loadSettings(configPath, {
+      allowedProviderHosts,
+      logger: opts.logger,
+    }),
+  };
+}
+
+export type LoadEvalCliSettingsOptions = {
+  readonly explicitConfig?: string;
+  readonly repoDir: string;
+  /** Working directory used to detect Bun auto-loaded `.env*` files (defaults to `process.cwd()`). */
+  readonly cwd?: string;
+  readonly allowedProviderHosts?: readonly string[];
+  readonly logger: Logger;
+};
+
+/**
+ * Load `.loupe.json` / `.loupe/config.json` settings for `loupe eval --config`.
+ * Any config resolving inside `--repo-dir` or `cwd` (or any run that supplies
+ * `--allowed-provider-hosts`) enforces fail-closed `ProviderGuard` (`WhipGuard`)
+ * with checkout `.env*` taint protection so contributor-controlled configs
+ * cannot redirect operator provider API keys to arbitrary hosts.
+ */
+export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
+  readonly configPath: string | undefined;
+  readonly settings: LoupeSettings;
+} {
+  if (!opts.explicitConfig) {
+    return { configPath: undefined, settings: {} };
+  }
+  const cwd = opts.cwd ?? process.cwd();
+  const configPath = resolveEvalConfigPath(
+    opts.explicitConfig,
+    opts.repoDir,
+    cwd,
+  );
+  const rawFromCwd = isAbsolute(opts.explicitConfig)
+    ? opts.explicitConfig
+    : `${resolve(cwd)}${sep}${opts.explicitConfig}`;
+  const rawConfigPath =
+    isAbsolute(opts.explicitConfig) || existsSync(rawFromCwd)
+      ? rawFromCwd
+      : `${resolve(opts.repoDir)}${sep}${opts.explicitConfig}`;
+  const realpathFn =
+    typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+  let resolvedConfigPath = configPath;
+  let canonicalConfigPath = configPath;
+  let canonicalizationFailed = false;
+  try {
+    canonicalConfigPath = realpathFn(rawConfigPath);
+    const parentReal = realpathFn(dirname(rawConfigPath));
+    resolvedConfigPath = join(parentReal, basename(rawConfigPath));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      canonicalizationFailed = true;
+    }
+  }
+  const checkoutDirs: string[] = [opts.repoDir, cwd];
+  let gitDiscoveryFailed = false;
+  for (const dir of [opts.repoDir, cwd]) {
+    const gitRes = resolveGitCheckoutRoot(dir);
+    if (gitRes.kind === "root") {
+      checkoutDirs.push(gitRes.path);
+    } else if (gitRes.kind === "error") {
+      gitDiscoveryFailed = true;
+    }
+  }
+  const inCheckout =
+    gitDiscoveryFailed ||
+    canonicalizationFailed ||
+    checkoutDirs.some(
+      (dir) =>
+        isPathInsideDir(dir, rawConfigPath) ||
+        isPathInsideDir(dir, configPath) ||
+        isPathInsideDir(dir, resolvedConfigPath) ||
+        isPathInsideDir(dir, canonicalConfigPath),
+    );
+  const requireProviderGuard =
+    inCheckout || opts.allowedProviderHosts !== undefined;
+  if (!requireProviderGuard) {
+    return {
+      configPath: resolvedConfigPath,
+      settings: loadSettings(resolvedConfigPath),
+    };
+  }
+
+  let allowedProviderHosts: readonly string[];
+  if (opts.allowedProviderHosts !== undefined) {
+    allowedProviderHosts = opts.allowedProviderHosts;
+  } else {
+    const envHosts = parseAllowedProviderHosts(
+      process.env.LOUPE_ALLOWED_PROVIDER_HOSTS,
+    );
+    if (
+      envHosts.length > 0 &&
+      checkoutDefinesAllowedProviderHosts(checkoutDirs)
+    ) {
+      opts.logger.warn(
+        "Ignoring LOUPE_ALLOWED_PROVIDER_HOSTS from process.env because a checkout .env* file defines it; pass --allowed-provider-hosts on the CLI instead.",
+      );
+      allowedProviderHosts = [];
+    } else {
+      allowedProviderHosts = envHosts;
+    }
+  }
+  return {
+    configPath: resolvedConfigPath,
+    settings: loadSettings(resolvedConfigPath, {
       allowedProviderHosts,
       logger: opts.logger,
     }),
@@ -2364,6 +2513,11 @@ program
     parsePositiveInt("--concurrency", v),
   )
   .option("-H, --harness <name>", "agent harness to review with (default pi)")
+  .option(
+    "--allow-unconfined-harness",
+    "allow shell-capable harnesses (whip, claude, codex) during replay eval (default refuses unconfined harnesses)",
+    false,
+  )
   .option("-m, --model <name>", "model id override for the eval run")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
   .option(
@@ -2375,6 +2529,10 @@ program
     "reasoning effort override for the verification pass: low|medium|high",
   )
   .option("--config <path>", "reviewer-profiles config (.loupe.json)")
+  .option(
+    "--allowed-provider-hosts <hosts>",
+    "comma-separated allow-list of pi/whip provider hosts for repo-scoped --config files (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+  )
   .option(
     "--reviewer <name>",
     "filter dataset and config to one named reviewer",
@@ -2409,11 +2567,13 @@ program
         limit?: number;
         concurrency?: number;
         harness?: string;
+        allowUnconfinedHarness: boolean;
         model?: string;
         reasoning?: string;
         verifyModel?: string;
         verifyReasoning?: string;
         config?: string;
+        allowedProviderHosts?: string;
         reviewer?: string;
         profile?: string;
         verify: boolean;
@@ -2453,14 +2613,22 @@ program
             ...(opts.label ? { label: opts.label } : {}),
           });
         } else {
-          const resolvedConfigPath = opts.config
-            ? resolveEvalConfigPath(opts.config, opts.repoDir)
-            : undefined;
-          const settings = resolvedConfigPath
-            ? loadSettings(resolvedConfigPath)
-            : {};
+          const { configPath: resolvedConfigPath, settings } =
+            loadEvalCliSettings({
+              explicitConfig: opts.config,
+              repoDir: opts.repoDir,
+              ...(opts.allowedProviderHosts !== undefined
+                ? {
+                    allowedProviderHosts: parseAllowedProviderHosts(
+                      opts.allowedProviderHosts,
+                    ),
+                  }
+                : {}),
+              logger,
+            });
           const providerConfig = settings.pi ?? settings.whip;
           const harnessName = opts.harness ?? settings.harness ?? "pi";
+          assertAllowedEvalHarness(harnessName, opts.allowUnconfinedHarness);
           const providers = resolveProviders(opts.providers, {
             env: opts.infisicalEnv,
             projectId: opts.infisicalProject,
@@ -2502,13 +2670,16 @@ program
             concurrency: opts.concurrency,
             harness,
             harnessEnv,
-            resolveHarness: (name) =>
-              resolveHarness({
+            allowUnconfinedHarness: opts.allowUnconfinedHarness,
+            resolveHarness: (name) => {
+              assertAllowedEvalHarness(name, opts.allowUnconfinedHarness);
+              return resolveHarness({
                 harnessName: name,
                 providers,
                 whipConfig: providerConfig,
                 logger,
-              }),
+              });
+            },
             whipConfig: providerConfig,
             model: modelOverride,
             reasoning: reasoningOverride,

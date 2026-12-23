@@ -55,7 +55,7 @@ git push origin v0.11.0
 That tag push fires [`.github/workflows/release.yml`](../.github/workflows/release.yml),
 which:
 
-1. **gates** on `task check`, `task formal` (pinned `everystate`), and a clean
+1. **gates** on `main` ancestry (`git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main` in both `check` and `release`, so unmerged feature-branch commits can never publish a release or move `@v0`), `task check`, `task formal` (pinned `everystate`), and a clean
    `--production` install smoke check (with `setup-bun` caching disabled) so a
    release that would not pass PR checks never ships;
 2. **moves the major tag (`v0`)** only for stable `v<major>.<minor>.<patch>`
