@@ -1,6 +1,6 @@
 {
   "harness": "pi",
-  "model": "litellm:claude-sonnet-5-5",
+  "model": "litellm:claude-opus-5-6",
   "verifyHarness": "pi",
   "verifyModel": "litellm:gemini-helium",
   "verifyReasoning": "medium",
@@ -19,7 +19,7 @@
       "apiKeyEnv": "LITELLM_API_KEY",
       "models": [
         "gpt-6.2-sol",
-        "claude-sonnet-5-5",
+        "claude-opus-5-6",
         "gemini-4-neon",
         "gemini-helium"
       ],
@@ -29,16 +29,16 @@
         "promptCacheKeyMode": "disabled"
       }
     },
-    "defaultModel": "claude-sonnet-5-5",
+    "defaultModel": "claude-opus-5-6",
     "models": [
       "gpt-6.2-sol",
-      "claude-sonnet-5-5",
+      "claude-opus-5-6",
       "gemini-4-neon",
       "gemini-helium"
     ],
     "fallbackModels": [
       "litellm:gpt-6.2-sol",
-      "litellm:claude-sonnet-5-5",
+      "litellm:claude-opus-5-6",
       "litellm:gemini-helium",
       "litellm:gemini-4-neon"
     ],
@@ -50,7 +50,7 @@
           "promptCacheKeyMode": "enabled"
         }
       },
-      "claude-sonnet-5-5": {
+      "claude-opus-5-6": {
         "contextWindow": 1000000,
         "maxTokens": 65536,
         "compat": {
@@ -86,7 +86,7 @@
           "maxTurns": 14
         },
         {
-          "model": "litellm:claude-sonnet-5-5",
+          "model": "litellm:claude-opus-5-6",
           "harness": "pi",
           "reasoning": "medium",
           "maxTurns": 14
@@ -115,7 +115,7 @@
       "reasoning": "medium",
       "maxTurns": 12,
       "verifyHarness": "pi",
-      "verifyModel": "litellm:claude-sonnet-5-5",
+      "verifyModel": "litellm:claude-opus-5-6",
       "pathInstructions": [
         {
           "glob": "action.yml",
