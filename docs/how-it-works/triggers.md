@@ -19,26 +19,27 @@ flowchart TD
     SR -->|no| S1
     SR -->|yes| P{"Optional paths filter matches?"}
     P -->|no| S1
-    P -->|yes| C1[Cancel in-flight review for this PR]
-    C1 --> R[Review job]
+    P -->|yes| G["Gate job: loupe-gate-N (cancel-in-progress: true)"]
+    G --> Q1["Queue behind loupe-pr-N lock (cancel-in-progress: false)"]
+    Q1 --> R["Review job: retarget checkout to live head SHA"]
     T -->|issue_comment or review_comment| ISPR{On a PR?}
     ISPR -->|no| S1
     ISPR -->|yes| M{Body contains @loupe?}
     M -->|no| S1
     M -->|yes| A{Non-bot with write/maintain/admin permission?}
     A -->|no| S1
-    A -->|yes| Q[Queue behind any running chat job for this PR]
-    Q --> CH[Chat job]
+    A -->|yes| Q2["Queue behind loupe-pr-N lock (cancel-in-progress: false)"]
+    Q2 --> CH[Chat job]
 ```
 
 ## Concurrency
 
-- **Review:** group `loupe-review-<pr>`, `cancel-in-progress: true`. A push while a review is running kills the old run; the new run reviews the new head.
-- **Chat:** group `loupe-chat-<pr>`, `cancel-in-progress: false`. Two mentions in quick succession run one after the other, so a `fix` is never half-pushed.
+- **Review gate (Mode B):** group `loupe-gate-<pr>`, `cancel-in-progress: true`. Debounces `synchronize` pushes (90s) and checks live open/non-draft/same-repo state before queueing the review job so rapid pushes collapse cheaply.
+- **Review and chat lock (Mode B):** unified group `loupe-pr-<pr>`, `cancel-in-progress: false`. Serializes reviews and `@loupe` chat commands on the same PR so a `fix` is never half-pushed and post-supersession Class 1 summary flushes never race with chat or the next review. When a newer push arrives mid-review, Loupe's conditional-GET watcher detects the head move, aborts in-flight LLM calls, flushes completed reviewers' watermarks, and exits `0` so the queued run starts on the live head. GitHub Actions keeps at most one pending job per concurrency group, so if both a push and an `@loupe` comment queue while a job holds `loupe-pr-<pr>`, the newer queued job replaces the older pending one; re-comment or run `@loupe review` if a queued run was evicted.
 
 ## Job setup (both workflows)
 
-1. `actions/checkout`. The review workflow lands on the PR merge ref. A comment-triggered chat workflow starts from the default branch; `@loupe fix` fetches and checks out the PR head branch before the agent edits it.
+1. `actions/checkout`. The Mode B review job resolves the live `pr.head.sha` after acquiring `loupe-pr-<pr>` and checks out that SHA with `persist-credentials: false`, then passes `serialized-pr-lock: "true"` and `poll-interval-seconds: "15"`. A comment-triggered chat workflow starts from the default branch; `@loupe fix` fetches and checks out the PR head branch before the agent edits it.
 2. Install `claude` or `codex` if used. In CI, `whip` skips `PATH` and automatically downloads the SHA-256-verified pinned release, and `pi` runs in-process with no CLI install.
 3. Provide the model provider's API key as an environment variable. Where it comes from (repo secret, Infisical, Vault) is the workflow's business, not loupe's.
 4. `uses: context-labs/loupe@main` with `config: <path to .loupe.json>`.
