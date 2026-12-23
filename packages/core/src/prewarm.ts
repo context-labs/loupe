@@ -193,29 +193,6 @@ async function runSinglePrewarm(
   }
 }
 
-async function awaitWithSignal(
-  promise: Promise<void>,
-  signal: AbortSignal | undefined,
-): Promise<void> {
-  if (!signal) {
-    await promise;
-    return;
-  }
-  if (signal.aborted) return;
-  const ABORTED = Symbol("aborted");
-  const { promise: abortPromise, resolve: resolveAbort } =
-    Promise.withResolvers<typeof ABORTED>();
-  const onAbort = (): void => {
-    resolveAbort(ABORTED);
-  };
-  signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    await Promise.race([promise, abortPromise]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
-}
-
 async function awaitWithSignalAndTimeout(
   promise: Promise<void>,
   signal: AbortSignal | undefined,
@@ -452,16 +429,22 @@ export function createPrefixPrewarmCoordinator(
         return;
       }
 
+      const effectiveWaitTimeoutMs =
+        regOpts?.waitTimeoutMs !== undefined
+          ? Math.max(0, regOpts.waitTimeoutMs)
+          : prewarmWaitTimeoutMs;
+
       if (!expected.has(participantId) || barrierOpened) {
         if (expected.has(participantId) && !arrived.has(participantId)) {
           left.delete(participantId);
           arrived.set(participantId, sessions);
         }
         startQualifiedStandaloneGroups(sessions);
+        if (effectiveWaitTimeoutMs === 0) return;
         await awaitOwnedGroups(
           sessions,
           regOpts?.signal,
-          regOpts?.waitTimeoutMs,
+          effectiveWaitTimeoutMs,
         );
         return;
       }
@@ -474,23 +457,38 @@ export function createPrefixPrewarmCoordinator(
 
       maybeOpenBarrier();
 
-      if (sessions.length === 0) {
-        // No eligible pre-warm sessions (for example promptCacheKeyMode=disabled):
-        // release immediately without waiting on sibling participants.
+      if (sessions.length === 0 || effectiveWaitTimeoutMs === 0) {
+        // No eligible pre-warm sessions (for example promptCacheKeyMode=disabled)
+        // or caller opted out of blocking (`waitTimeoutMs: 0`): release
+        // immediately without waiting on sibling participants or warm-up I/O.
         return;
       }
 
+      const deadline = Date.now() + effectiveWaitTimeoutMs;
       const requiredKeys = [...new Set(sessions.map(prewarmGroupKey))];
       const allGroupsStarted = requiredKeys.every((k) => startedGroups.has(k));
 
       if (!barrierOpened && !allGroupsStarted) {
+        const barrierRemaining = Math.max(0, deadline - Date.now());
+        if (barrierRemaining === 0) return;
         const { promise: waitPromise, resolve: wake } =
           Promise.withResolvers<void>();
         const waiter = { keys: requiredKeys, wake };
         waiters.add(waiter);
         armBarrierTimer();
         try {
-          await awaitWithSignal(waitPromise, regOpts?.signal);
+          const barrierTimedOut = await awaitWithSignalAndTimeout(
+            waitPromise,
+            regOpts?.signal,
+            barrierRemaining,
+          );
+          if (barrierTimedOut) {
+            opts.logger.warn(
+              "Shared-prefix pre-warm wait budget elapsed while awaiting siblings; launching legs",
+              { prewarmWaitTimeoutMs: effectiveWaitTimeoutMs },
+            );
+            return;
+          }
         } finally {
           waiters.delete(waiter);
           if (waiters.size === 0) {
@@ -499,7 +497,20 @@ export function createPrefixPrewarmCoordinator(
         }
       }
 
-      await awaitOwnedGroups(sessions, regOpts?.signal, regOpts?.waitTimeoutMs);
+      const remainingWaitMs = Math.max(0, deadline - Date.now());
+      if (remainingWaitMs === 0) {
+        const hasOwnedGroup = sessions.some((s) =>
+          startedGroups.has(prewarmGroupKey(s)),
+        );
+        if (hasOwnedGroup) {
+          opts.logger.warn(
+            "Shared-prefix pre-warm wait budget elapsed; launching legs without waiting further",
+            { prewarmWaitTimeoutMs: effectiveWaitTimeoutMs },
+          );
+        }
+        return;
+      }
+      await awaitOwnedGroups(sessions, regOpts?.signal, remainingWaitMs);
     },
     leave: (participantId) => {
       if (!expected.has(participantId) || arrived.has(participantId)) return;

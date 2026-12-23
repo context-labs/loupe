@@ -1781,4 +1781,65 @@ describe("Wave-2 adversarial safety regressions", () => {
       runCache.dispose?.();
     }
   });
+
+  it("falls back to one-shot diff review on the leg model when a separate repairModel hits rate-limit or quota", async () => {
+    const workdir = makeWorkdir();
+    const pull = makePull();
+    const { HarnessError } = await import("@loupe/harness");
+    let primaryCalls = 0;
+    let fallbackCalls = 0;
+
+    const harness: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (ctx.cacheKey?.includes("/repair")) {
+          throw new HarnessError("repairModel quota exhausted", "quota");
+        }
+        if (ctx.agentic) {
+          primaryCalls += 1;
+          return "Plain text instead of JSON review output";
+        }
+        fallbackCalls += 1;
+        return JSON.stringify({
+          summary: "Recovered via leg one-shot diff fallback.",
+          findings: [
+            {
+              path: "src/app.ts",
+              line: 2,
+              severity: "warning",
+              title: "Fallback finding",
+              body: "Recovered after separate repairModel hit quota.",
+            },
+          ],
+          concerns: [],
+        });
+      },
+    };
+
+    const produced = await produceReview({
+      octokit: stubOctokit,
+      ref: baseRef,
+      prefetchedPull: pull,
+      prefetchedHistory: makeHistory(),
+      prefetchedResolved: [],
+      harness,
+      harnessEnv: {},
+      conventionPaths: [],
+      workdir,
+      verifiedHeadSha: headSha,
+      model: "openai/gpt-6.3-astra",
+      repairModel: "google/gemini-2.5-flash",
+      verify: false,
+      hotspots: false,
+      prewarmPrefix: false,
+      logger: makeLogger(),
+    });
+
+    expect(primaryCalls).toBe(1);
+    expect(fallbackCalls).toBe(1);
+    expect(produced.inline).toHaveLength(1);
+    expect(produced.inline[0]!.title).toBe("Fallback finding");
+  });
 });

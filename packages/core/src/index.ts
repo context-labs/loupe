@@ -5282,8 +5282,13 @@ async function produceReviewCore(input: {
                 model: model ?? "(harness default)",
               },
             );
+            const primaryRepairModel = req.repairModel?.trim() || undefined;
+            const repairUsesSeparateModel =
+              primaryRepairModel !== undefined &&
+              (!model ||
+                normalizeModelId(primaryRepairModel) !==
+                  normalizeModelId(model));
             try {
-              const primaryRepairModel = req.repairModel?.trim() || undefined;
               const repairPhaseModel = primaryRepairModel ?? model;
               const repairedRaw = await invokeRaw({
                 systemPrompt: buildJsonRepairSystemPrompt(),
@@ -5324,7 +5329,9 @@ async function produceReviewCore(input: {
             } catch (repairErr) {
               if (
                 runOpts?.disableFallback ||
-                isNonRetryableHarnessError(repairErr)
+                req.signal?.aborted ||
+                (!repairUsesSeparateModel &&
+                  isNonRetryableHarnessError(repairErr))
               ) {
                 throw repairErr;
               }

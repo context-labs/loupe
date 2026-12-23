@@ -1948,5 +1948,27 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
     expect(zeroWaitPrewarm).toHaveBeenCalledTimes(1);
     await new Promise((r) => setTimeout(r, 60));
     expect(zeroSignalAborted).toBe(false);
+
+    // 5. waitTimeoutMs: 0 also skips the sibling barrier in multi-reviewer mode.
+    const multiBarrierCoord = createPrefixPrewarmCoordinator(["fast", "slow"], {
+      logger,
+      barrierTimeoutMs: 5_000,
+    });
+    const barrierStart = Date.now();
+    await multiBarrierCoord.register(
+      "fast",
+      [
+        {
+          harnessName: "pi",
+          model: "openai/gpt-6.3-astra",
+          sharedPrefixHash: "hash-barrier-zero",
+          promptCacheKeyMode: "enabled",
+          prewarm: vi.fn(async () => {}),
+        },
+      ],
+      { waitTimeoutMs: 0 },
+    );
+    expect(Date.now() - barrierStart).toBeLessThan(50);
+    multiBarrierCoord.leave("slow");
   });
 });
