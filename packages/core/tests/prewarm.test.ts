@@ -1800,4 +1800,122 @@ describe("produceLocalReview shared-prefix and pre-warm integration", () => {
       ),
     );
   });
+
+  it("awaits keyed prewarm within prewarmWaitTimeoutMs, falls through cleanly on timeout, and skips unkeyed sessions", async () => {
+    const logger = makeLogger();
+    const events: string[] = [];
+
+    // 1. Keyed sessions wait for in-flight prewarm before releasing fan-out.
+    const coordinator = createPrefixPrewarmCoordinator(["r1", "r2"], {
+      logger,
+      prewarmWaitTimeoutMs: 500,
+    });
+    const keyedPrewarm = vi.fn(async () => {
+      events.push("warm-start");
+      await new Promise((r) => setTimeout(r, 30));
+      events.push("warm-done");
+    });
+
+    await Promise.all([
+      coordinator
+        .register("r1", [
+          {
+            harnessName: "pi",
+            model: "openai/gpt-6.3-astra",
+            sharedPrefixHash: "hash-keyed",
+            promptCacheKeyMode: "enabled",
+            prewarm: keyedPrewarm,
+          },
+        ])
+        .then(() => events.push("r1-release")),
+      coordinator
+        .register("r2", [
+          {
+            harnessName: "pi",
+            model: "openai/gpt-6.3-astra",
+            sharedPrefixHash: "hash-keyed",
+            promptCacheKeyMode: "enabled",
+            prewarm: keyedPrewarm,
+          },
+        ])
+        .then(() => events.push("r2-release")),
+    ]);
+
+    expect(keyedPrewarm).toHaveBeenCalledTimes(1);
+    expect(events.slice(0, 2)).toEqual(["warm-start", "warm-done"]);
+    expect(events.slice(2).sort()).toEqual(["r1-release", "r2-release"]);
+
+    // 2. Bounded timeout falls through cleanly without failing when prewarm hangs.
+    const slowCoordinator = createPrefixPrewarmCoordinator(["s1", "s2"], {
+      logger,
+      prewarmTimeoutMs: 5_000,
+      prewarmWaitTimeoutMs: 40,
+    });
+    const hangingPrewarm = vi.fn(
+      (_signal: AbortSignal) => new Promise<void>(() => {}),
+    );
+    const startedAt = Date.now();
+    await expect(
+      Promise.all([
+        slowCoordinator.register("s1", [
+          {
+            harnessName: "pi",
+            model: "anthropic/claude-opus-5-6",
+            sharedPrefixHash: "hash-slow",
+            cacheControlFormat: "anthropic",
+            prewarm: hangingPrewarm,
+          },
+        ]),
+        slowCoordinator.register("s2", [
+          {
+            harnessName: "pi",
+            model: "anthropic/claude-opus-5-6",
+            sharedPrefixHash: "hash-slow",
+            cacheControlFormat: "anthropic",
+            prewarm: hangingPrewarm,
+          },
+        ]),
+      ]),
+    ).resolves.toEqual([undefined, undefined]);
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(hangingPrewarm).toHaveBeenCalledTimes(1);
+
+    // 3. Unkeyed sessions (promptCacheKeyMode: "auto" or "disabled" without
+    // cacheControlFormat) skip prewarm completely.
+    const unkeyedPrewarm = vi.fn(async () => {});
+    await prewarmSharedPrefixes(
+      [
+        {
+          harnessName: "pi",
+          model: "litellm:gemini-4-neon",
+          sharedPrefixHash: "hash-unkeyed",
+          promptCacheKeyMode: "disabled",
+          prewarm: unkeyedPrewarm,
+        },
+        {
+          harnessName: "pi",
+          model: "litellm:gemini-4-neon",
+          sharedPrefixHash: "hash-unkeyed",
+          promptCacheKeyMode: "disabled",
+          prewarm: unkeyedPrewarm,
+        },
+        {
+          harnessName: "pi",
+          model: "litellm:auto-model",
+          sharedPrefixHash: "hash-auto",
+          promptCacheKeyMode: "auto",
+          prewarm: unkeyedPrewarm,
+        },
+        {
+          harnessName: "pi",
+          model: "litellm:auto-model",
+          sharedPrefixHash: "hash-auto",
+          promptCacheKeyMode: "auto",
+          prewarm: unkeyedPrewarm,
+        },
+      ],
+      { logger },
+    );
+    expect(unkeyedPrewarm).not.toHaveBeenCalled();
+  });
 });

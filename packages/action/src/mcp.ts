@@ -1204,9 +1204,23 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
           })
           .filter((id): id is string => id !== undefined);
         const prewarmParticipantSet = new Set(prewarmParticipantIds);
+        const prewarmWaitTimeoutMs = activeTargets
+          .slice(0, MAX_CONCURRENT_MCP_REVIEWERS)
+          .reduce<number | undefined>((acc, reviewerProfile) => {
+            const v =
+              reviewerProfile?.prewarmWaitTimeoutMs ??
+              settings.prewarmWaitTimeoutMs;
+            if (v === undefined) return acc;
+            return acc === undefined ? v : Math.max(acc, v);
+          }, settings.prewarmWaitTimeoutMs);
         const prewarmCoordinator =
           prewarmParticipantIds.length >= 2
-            ? createPrefixPrewarmCoordinator(prewarmParticipantIds, { logger })
+            ? createPrefixPrewarmCoordinator(prewarmParticipantIds, {
+                logger,
+                ...(prewarmWaitTimeoutMs !== undefined
+                  ? { prewarmWaitTimeoutMs }
+                  : {}),
+              })
             : undefined;
         const coordinatedRunCache = prewarmCoordinator
           ? { ...runCache, prewarmCoordinator }
@@ -1294,6 +1308,13 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   reviewerProfile?.verifyReasoning ?? settings.verifyReasoning,
                 verifyMaxTurns:
                   reviewerProfile?.verifyMaxTurns ?? settings.verifyMaxTurns,
+                verifyRouting:
+                  reviewerProfile?.verifyRouting ?? settings.verifyRouting,
+                skipUnanimousVerifyForNonBlockers:
+                  reviewerProfile?.skipUnanimousVerifyForNonBlockers ??
+                  settings.skipUnanimousVerifyForNonBlockers,
+                repairModel:
+                  reviewerProfile?.repairModel ?? settings.repairModel,
                 // Boolean opt-out only: the command string never comes from config.
                 verifyCommand:
                   reviewerProfile?.verifyCommand === false
@@ -1330,6 +1351,9 @@ export function createLoupeMcpServer(deps: LoupeMcpDeps = {}): McpServer {
                   reviewerProfile?.promptLayout ?? settings.promptLayout,
                 prewarmPrefix:
                   reviewerProfile?.prewarmPrefix ?? settings.prewarmPrefix,
+                prewarmWaitTimeoutMs:
+                  reviewerProfile?.prewarmWaitTimeoutMs ??
+                  settings.prewarmWaitTimeoutMs,
                 ...(participantId
                   ? { prewarmParticipantId: participantId }
                   : {}),

@@ -527,6 +527,12 @@ export type UserPromptInput = {
    */
   readonly cwdSubdir?: string;
   /**
+   * Optional reviewer-scoped file paths when `files` holds the PR-canonical
+   * superset under `promptLayout: "shared-prefix"`. Placed in the prompt tail
+   * so differently-scoped reviewers share a byte-identical `sharedPrefix`.
+   */
+  readonly scopedPaths?: readonly string[];
+  /**
    * Incremental review: the files to reassess. `files` then holds every
    * in-scope PR file as context. Omitted means all of `files` are the target.
    */
@@ -836,7 +842,6 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
 
     const baseSharedPrefixParts = [
       environmentLine(input.timezone),
-      cwdNote,
       prMetadataNote,
       sharedDiffSection,
       callSitesNote,
@@ -899,15 +904,22 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
           })()
         : "";
 
-    // When sharded (or when an incremental focus subset fits even though the
-    // full PR diff was too large for the shared prefix), inline only this pass's
-    // target diff in the tail, fenced as untrusted data.
+    // When sharded, incrementally focused, or scoped to a narrow subset of a
+    // large PR whose canonical diff did not fit the shared prefix, inline only
+    // this pass's target diff in the tail (strictly after sharedPrefixLength)
+    // so narrow reviewers keep inline diffs without altering sharedPrefix.
+    const tailInlineFocusPaths =
+      input.shard || focusSet
+        ? input.focusPaths
+        : input.scopedPaths?.length
+          ? input.scopedPaths
+          : undefined;
     const { inlined: tailDiffInlined, targetUnifiedDiff: tailUnifiedDiff } =
-      input.diffPath && !sharedDiffInlined && (input.shard || focusSet)
+      input.diffPath && !sharedDiffInlined && tailInlineFocusPaths?.length
         ? willInlineAgenticDiff({
             files: input.files,
             diffPath: input.diffPath,
-            focusPaths: input.focusPaths,
+            focusPaths: tailInlineFocusPaths,
             deltaDiff: input.deltaDiff,
             inlineDiffMaxChars: input.inlineDiffMaxChars,
           })
@@ -916,7 +928,9 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       ? fenceUntrusted(
           input.shard
             ? `The unified diff for this shard's assigned files is already included below (and the complete PR diff is written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file for this shard's changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`
-            : `The unified diff for the reassessed focus files is already included below (and the complete PR diff is written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
+            : focusSet
+              ? `The unified diff for the reassessed focus files is already included below (and the complete PR diff is written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`
+              : `The unified diff for this reviewer's in-scope files is already included below (and the complete PR diff is written to \`${input.diffPath}\`), so you do NOT need to spend turns running \`git diff\` or reading that file just to see the changes. Use your tools to inspect surrounding code, callers, schemas, and tests.`,
           tailUnifiedDiff,
           PR_DIFF_FENCE_OPTS,
         )
@@ -962,6 +976,20 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
           )
         : "";
 
+    const sanitizedScopedPaths = input.scopedPaths?.map(sanitizePromptPath);
+    const sharedScopeNote =
+      sanitizedScopedPaths?.length &&
+      !input.shard &&
+      !sanitizedFocusPaths?.length
+        ? [
+            fenceUntrusted(
+              "In-scope files for this reviewer:",
+              sanitizedScopedPaths.map((p) => `- ${p}`).join("\n"),
+              PR_FILES_FENCE_OPTS,
+            ),
+            "The other PR files listed above are cross-file context. Inspect and anchor findings ONLY on the in-scope files listed here; cite other PR files only as supporting evidence.",
+          ].join("\n")
+        : "";
     const sharedFocusNote = sanitizedFocusPaths?.length
       ? input.shard
         ? [
@@ -1003,6 +1031,8 @@ export function buildUserPromptParts(input: UserPromptInput): UserPromptParts {
       .join("\n\n");
 
     const tail = [
+      cwdNote,
+      sharedScopeNote,
       ...(shareFocusBlocksInPrefix ? [] : [sharedFocusNote]),
       sharedOtherShardExportsNote,
       callSitesSupplementNote,
@@ -2013,39 +2043,48 @@ function extractMatchingCallSites(
   return undefined;
 }
 
-export function buildVerifyUserPrompt(
+export type VerifyUserPromptOptions = {
+  cwdSubdir?: string;
+  title?: string;
+  description?: string;
+  /** Extra natural-language instructions for files matching a glob. */
+  pathInstructions?: readonly string[];
+  diffPath?: string;
+  /** Exact line ranges inside `diffPath` when `diffPath` contains a superset of `files` (e.g. incremental delta runs). */
+  diffLineRanges?: DiffLineRangeMap;
+  workdir?: string;
+  shell?: boolean;
+  typeCheck?: string;
+  typeCheckReport?: string;
+  formalVerification?: string;
+  precedents?: string;
+  priorDiscussions?: string;
+  callSites?: string;
+  callSitesByExport?: ReadonlyMap<string, readonly CallSite[]>;
+  changedExports?: readonly ChangedExport[];
+  concerns?: readonly Concern[];
+  /** Read-only references for duplicate detection during minority verification. */
+  confirmedFindings?: readonly Finding[];
+  /** True when a merged batch contains both majority and minority candidates and `duplicateOf` may reference an earlier finding index in the same list. */
+  sameBatchDuplicateReferences?: boolean;
+  /** Global finding IDs to display (`#id`) when verifying a shard. */
+  findingIndices?: readonly number[];
+  /** Global concern IDs to display (`#id`) when verifying a shard. */
+  concernIndices?: readonly number[];
+};
+
+export type VerifyUserPromptParts = {
+  readonly prompt: string;
+  readonly sharedPrefix: string;
+  readonly tail: string;
+  readonly sharedPrefixLength: number;
+};
+
+export function buildVerifyUserPromptParts(
   findings: readonly Finding[],
   files: readonly DiffFile[],
-  opts?: {
-    cwdSubdir?: string;
-    title?: string;
-    description?: string;
-    /** Extra natural-language instructions for files matching a glob. */
-    pathInstructions?: readonly string[];
-    diffPath?: string;
-    /** Exact line ranges inside `diffPath` when `diffPath` contains a superset of `files` (e.g. incremental delta runs). */
-    diffLineRanges?: DiffLineRangeMap;
-    workdir?: string;
-    shell?: boolean;
-    typeCheck?: string;
-    typeCheckReport?: string;
-    formalVerification?: string;
-    precedents?: string;
-    priorDiscussions?: string;
-    callSites?: string;
-    callSitesByExport?: ReadonlyMap<string, readonly CallSite[]>;
-    changedExports?: readonly ChangedExport[];
-    concerns?: readonly Concern[];
-    /** Read-only references for duplicate detection during minority verification. */
-    confirmedFindings?: readonly Finding[];
-    /** True when a merged batch contains both majority and minority candidates and `duplicateOf` may reference an earlier finding index in the same list. */
-    sameBatchDuplicateReferences?: boolean;
-    /** Global finding IDs to display (`#id`) when verifying a shard. */
-    findingIndices?: readonly number[];
-    /** Global concern IDs to display (`#id`) when verifying a shard. */
-    concernIndices?: readonly number[];
-  },
-): string {
+  opts?: VerifyUserPromptOptions,
+): VerifyUserPromptParts {
   const cwdNote = opts?.cwdSubdir
     ? `Your working directory is \`${opts.cwdSubdir}/\` inside the repository. Finding paths are repository-relative: when reading a file from this directory, remove the leading \`${opts.cwdSubdir}/\`.`
     : "";
@@ -2186,7 +2225,7 @@ export function buildVerifyUserPrompt(
     !confirmedNote && opts?.sameBatchDuplicateReferences
       ? 'When a later candidate duplicates an earlier finding on the same file shown in this list, include "duplicateOf": <earlier finding index> in that candidate\'s verdict and judge "real" on the merits of the candidate claim.'
       : "";
-  return [
+  const sharedPrefix = [
     cwdNote,
     prMetadataNote,
     pathNotes,
@@ -2198,10 +2237,25 @@ export function buildVerifyUserPrompt(
     "Findings to verify:",
     synthesisHint,
     proofHint,
-    confirmedNote,
-    sameBatchDuplicateNote,
-    list,
   ]
     .filter(Boolean)
     .join("\n\n");
+  const tail = [confirmedNote, sameBatchDuplicateNote, list]
+    .filter(Boolean)
+    .join("\n\n");
+  const prompt = [sharedPrefix, tail].filter(Boolean).join("\n\n");
+  return {
+    prompt,
+    sharedPrefix,
+    tail,
+    sharedPrefixLength: sharedPrefix.length,
+  };
+}
+
+export function buildVerifyUserPrompt(
+  findings: readonly Finding[],
+  files: readonly DiffFile[],
+  opts?: VerifyUserPromptOptions,
+): string {
+  return buildVerifyUserPromptParts(findings, files, opts).prompt;
 }

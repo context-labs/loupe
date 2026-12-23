@@ -52,6 +52,7 @@ import {
   resolveEnsembleVoterIds,
   resolvePrewarmPrefix,
   resolveWithin,
+  retainCanonicalDiffFile,
   makeBaselineResetMarker,
   makeSummaryMarker,
   SCOPE_CLEARED_STUB_MARKER,
@@ -60,11 +61,13 @@ import {
   submitRequestChangesReview,
   summaryTakeaway,
   synthesizeFilteredCleanSummary,
+  synthesizeMissingPatches,
   updateReviewComment,
   upsertCombinedSummary,
   type CarriedReviewCounts,
   type CombinedSectionEntry,
   type CombinedSummaryRow,
+  type DiffFile,
   type EnsembleLegSpec,
   type Finding,
   type OpenLoupeFinding,
@@ -1811,6 +1814,13 @@ async function runReviewsInner(
             exp?.verifyReasoning ?? r.verifyReasoning ?? config.verifyReasoning,
           verifyMaxTurns:
             exp?.verifyMaxTurns ?? r.verifyMaxTurns ?? config.verifyMaxTurns,
+          verifyRouting:
+            exp?.verifyRouting ?? r.verifyRouting ?? config.verifyRouting,
+          skipUnanimousVerifyForNonBlockers:
+            exp?.skipUnanimousVerifyForNonBlockers ??
+            r.skipUnanimousVerifyForNonBlockers ??
+            config.skipUnanimousVerifyForNonBlockers,
+          repairModel: exp?.repairModel ?? r.repairModel ?? config.repairModel,
           pathInstructions: r.pathInstructions,
           precedentsText: r.precedentsText ?? config.precedentsText,
           hotspots: r.hotspots ?? config.hotspots,
@@ -1853,6 +1863,10 @@ async function runReviewsInner(
             exp?.promptLayout ?? r.promptLayout ?? config.promptLayout,
           prewarmPrefix:
             exp?.prewarmPrefix ?? r.prewarmPrefix ?? config.prewarmPrefix,
+          prewarmWaitTimeoutMs:
+            exp?.prewarmWaitTimeoutMs ??
+            r.prewarmWaitTimeoutMs ??
+            config.prewarmWaitTimeoutMs,
           deferSummary: true,
           logger,
         },
@@ -1872,6 +1886,10 @@ async function runReviewsInner(
         verifyModel: config.verifyModel,
         verifyReasoning: config.verifyReasoning,
         verifyMaxTurns: config.verifyMaxTurns,
+        verifyRouting: config.verifyRouting,
+        skipUnanimousVerifyForNonBlockers:
+          config.skipUnanimousVerifyForNonBlockers,
+        repairModel: config.repairModel,
         compactionMaxTokens: config.compactionMaxTokens,
         compactionMaxTokensOverride:
           config.explicitInputs?.compactionMaxTokens ??
@@ -1896,6 +1914,7 @@ async function runReviewsInner(
           config.cacheRetentionOverride,
         promptLayout: config.promptLayout,
         prewarmPrefix: config.prewarmPrefix,
+        prewarmWaitTimeoutMs: config.prewarmWaitTimeoutMs,
         deferSummary: true,
         logger,
       },
@@ -2492,47 +2511,105 @@ async function runReviewsInner(
     }))
     .filter(({ index }) => !preSkippedOutcomes.has(index));
 
-  const prewarmParticipantIds = activeCollectors
-    .filter(
-      ({ input }) =>
-        typeof resolvePrewarmPrefix === "function" &&
-        resolvePrewarmPrefix(input.promptLayout, input.prewarmPrefix) &&
-        (typeof hasCacheEnabledDetectorLeg === "function"
-          ? hasCacheEnabledDetectorLeg({
-              promptCache: input.promptCache,
-              cacheRetention: input.cacheRetention,
-              cacheRetentionOverride: input.cacheRetentionOverride,
-              ensembleModels: input.ensembleModels,
-            })
-          : input.promptCache !== false && input.cacheRetention !== "none"),
-    )
-    .map(({ index }) => String(index));
+  // Pre-build ONE PR-canonical file list and diff file when any active
+  // reviewer uses `shared-prefix` layout so every reviewer shares the exact
+  // same diff path and canonical PR context inside its KV-cached prefix.
+  const hasSharedPrefixCollector = activeCollectors.some(
+    ({ input }) => (input.promptLayout ?? "legacy") === "shared-prefix",
+  );
+  let canonicalFiles: readonly DiffFile[] | undefined;
+  let canonicalDiffPath: string | undefined;
+  if (hasSharedPrefixCollector && prefetchedPull && runCache) {
+    const hasCanonicalCheckout =
+      opts.checkoutValid !== false && existsSync(config.workdir);
+    canonicalFiles =
+      hasCanonicalCheckout && typeof synthesizeMissingPatches === "function"
+        ? await synthesizeMissingPatches(prefetchedPull.files, {
+            workdir: config.workdir,
+            headSha: prefetchedPull.headSha,
+            baseSha: prefetchedPull.baseSha,
+            token: config.token,
+            logger,
+            cache: runCache.synthesizedPatches,
+          })
+        : prefetchedPull.files;
+    if (
+      hasCanonicalCheckout &&
+      typeof retainCanonicalDiffFile === "function" &&
+      canonicalFiles.length > 0
+    ) {
+      canonicalDiffPath = retainCanonicalDiffFile(
+        canonicalFiles,
+        logger,
+        runCache,
+      ).path;
+    }
+  }
+
+  const prewarmParticipants = activeCollectors.filter(
+    ({ input }) =>
+      typeof resolvePrewarmPrefix === "function" &&
+      resolvePrewarmPrefix(input.promptLayout, input.prewarmPrefix) &&
+      (typeof hasCacheEnabledDetectorLeg === "function"
+        ? hasCacheEnabledDetectorLeg({
+            promptCache: input.promptCache,
+            cacheRetention: input.cacheRetention,
+            cacheRetentionOverride: input.cacheRetentionOverride,
+            ensembleModels: input.ensembleModels,
+          })
+        : input.promptCache !== false && input.cacheRetention !== "none"),
+  );
+  const prewarmParticipantIds = prewarmParticipants.map(({ index }) =>
+    String(index),
+  );
   const prewarmParticipantSet = new Set(prewarmParticipantIds);
+  const participantPrewarmWaitTimeoutMs = prewarmParticipants.reduce<
+    number | undefined
+  >((acc, { input }) => {
+    const v = input.prewarmWaitTimeoutMs;
+    if (v === undefined) return acc;
+    return acc === undefined ? v : Math.max(acc, v);
+  }, undefined);
+  const effectivePrewarmWaitTimeoutMs =
+    participantPrewarmWaitTimeoutMs ?? config.prewarmWaitTimeoutMs;
   const prewarmCoordinator =
     prewarmParticipantIds.length >= 2 &&
     typeof createPrefixPrewarmCoordinator === "function"
-      ? createPrefixPrewarmCoordinator(prewarmParticipantIds, { logger })
+      ? createPrefixPrewarmCoordinator(prewarmParticipantIds, {
+          logger,
+          ...(effectivePrewarmWaitTimeoutMs !== undefined
+            ? { prewarmWaitTimeoutMs: effectivePrewarmWaitTimeoutMs }
+            : {}),
+        })
       : undefined;
   const coordinatedRunCache =
     prewarmCoordinator && runCache
       ? { ...runCache, prewarmCoordinator }
       : runCache;
-  const scheduledCollectors = prewarmCoordinator
-    ? activeCollectors.map((entry) =>
-        prewarmParticipantSet.has(String(entry.index))
-          ? {
-              ...entry,
-              input: {
-                ...entry.input,
-                ...(coordinatedRunCache
-                  ? { runCache: coordinatedRunCache }
-                  : {}),
-                prewarmParticipantId: String(entry.index),
-              },
-            }
-          : entry,
-      )
-    : activeCollectors;
+  const scheduledCollectors = activeCollectors.map((entry) => {
+    const isPrewarmParticipant =
+      prewarmCoordinator !== undefined &&
+      prewarmParticipantSet.has(String(entry.index));
+    const isSharedPrefix =
+      (entry.input.promptLayout ?? "legacy") === "shared-prefix";
+    if (!isPrewarmParticipant && (!isSharedPrefix || !canonicalFiles)) {
+      return entry;
+    }
+    return {
+      ...entry,
+      input: {
+        ...entry.input,
+        ...(isPrewarmParticipant && coordinatedRunCache
+          ? { runCache: coordinatedRunCache }
+          : {}),
+        ...(isPrewarmParticipant
+          ? { prewarmParticipantId: String(entry.index) }
+          : {}),
+        ...(isSharedPrefix && canonicalFiles ? { canonicalFiles } : {}),
+        ...(isSharedPrefix && canonicalDiffPath ? { canonicalDiffPath } : {}),
+      },
+    };
+  });
 
   const nonDryRunActiveNames = activeCollectors
     .filter(({ input }) => !input.dryRun)

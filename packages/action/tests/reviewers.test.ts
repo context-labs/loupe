@@ -1635,4 +1635,61 @@ describe("promptLayout and prewarmPrefix config", () => {
       expect(() => loadSettings(config(invalid))).toThrow();
     }
   });
+
+  it("parses and validates Wave-2 cost optimization fields (verifyRouting, skipUnanimousVerifyForNonBlockers, repairModel, prewarmWaitTimeoutMs)", () => {
+    const p = config({
+      verifyRouting: "cross-family-non-blockers",
+      skipUnanimousVerifyForNonBlockers: true,
+      repairModel: "litellm:gemini-2.5-flash",
+      prewarmWaitTimeoutMs: 18_000,
+      reviewers: [
+        {
+          name: "code",
+          prompt: "x",
+          verifyRouting: "default",
+          skipUnanimousVerifyForNonBlockers: false,
+          repairModel: "openai/gpt-5.4-mini",
+        },
+        { name: "docs", prompt: "y" },
+      ],
+    });
+    const settings = loadSettings(p);
+    expect(settings.verifyRouting).toBe("cross-family-non-blockers");
+    expect(settings.skipUnanimousVerifyForNonBlockers).toBe(true);
+    expect(settings.repairModel).toBe("litellm:gemini-2.5-flash");
+    expect(settings.prewarmWaitTimeoutMs).toBe(18_000);
+
+    const [code, docs] = loadReviewers(p);
+    expect(code?.verifyRouting).toBe("default");
+    expect(code?.skipUnanimousVerifyForNonBlockers).toBe(false);
+    expect(code?.repairModel).toBe("openai/gpt-5.4-mini");
+    expect(docs?.verifyRouting).toBeUndefined();
+    expect(docs?.skipUnanimousVerifyForNonBlockers).toBeUndefined();
+    expect(docs?.repairModel).toBeUndefined();
+
+    for (const invalid of [
+      {
+        verifyRouting: "self-grade",
+        reviewers: [{ name: "code", prompt: "x" }],
+      },
+      {
+        skipUnanimousVerifyForNonBlockers: "yes",
+        reviewers: [{ name: "code", prompt: "x" }],
+      },
+      {
+        repairModel: "   ",
+        reviewers: [{ name: "code", prompt: "x" }],
+      },
+      {
+        prewarmWaitTimeoutMs: -1,
+        reviewers: [{ name: "code", prompt: "x" }],
+      },
+      {
+        prewarmWaitTimeoutMs: 12.5,
+        reviewers: [{ name: "code", prompt: "x" }],
+      },
+    ]) {
+      expect(() => loadSettings(config(invalid))).toThrow();
+    }
+  });
 });

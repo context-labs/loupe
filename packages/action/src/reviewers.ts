@@ -15,6 +15,7 @@ import {
   type PromptLayout,
   type ReasoningEffort,
   type ShardingConfig,
+  type VerifyRouting,
 } from "@loupe/core";
 import type { Logger } from "@loupe/logger";
 import { z } from "zod";
@@ -44,6 +45,7 @@ export type ReviewerHarness = HarnessName;
 const reviewerHarnessSchema = z.enum(["whip", "pi", "claude", "codex"]);
 const cacheRetentionSchema = z.enum(["none", "short", "long"]);
 const promptLayoutSchema = z.enum(["legacy", "shared-prefix"]);
+const verifyRoutingSchema = z.enum(["default", "cross-family-non-blockers"]);
 const shardingSchema = z.union([
   z.literal(false),
   z
@@ -150,6 +152,12 @@ const reviewerSchema = z
     verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
     /** Optional max tool turns override for the verification pass (default 6). */
     verifyMaxTurns: z.number().int().positive().optional(),
+    /** Verification routing mode ("default" | "cross-family-non-blockers"). */
+    verifyRouting: verifyRoutingSchema.optional(),
+    /** Skip agentic verification for non-blocker findings with unanimous 2/2+ cross-family consensus (blockers always verify). */
+    skipUnanimousVerifyForNonBlockers: z.boolean().optional(),
+    /** Optional model override for pure JSON syntax repair calls (defaults to leg/verify model). */
+    repairModel: z.string().trim().min(1).optional(),
     /** Per-glob extra review instructions. */
     pathInstructions: z
       .array(z.object({ glob: z.string(), instruction: z.string() }))
@@ -183,6 +191,8 @@ const reviewerSchema = z
     promptLayout: promptLayoutSchema.optional(),
     /** Pre-warm shared prompt prefixes before parallel fan-out. */
     prewarmPrefix: z.boolean().optional(),
+    /** Max milliseconds to await a keyed/explicit-cache pre-warm before parallel fan-out (default 25000). */
+    prewarmWaitTimeoutMs: z.number().int().positive().optional(),
     /** Directory or directories this reviewer covers; overrides the top-level `dir`. */
     dir: z.union([z.string(), z.array(z.string())]).optional(),
     /** Optional path to a learned-precedents Markdown file, relative to the config file. */
@@ -604,6 +614,9 @@ const configSchema = z
     verifyModel: z.string().optional(),
     verifyReasoning: z.enum(["low", "medium", "high"]).optional(),
     verifyMaxTurns: z.number().int().positive().optional(),
+    verifyRouting: verifyRoutingSchema.optional(),
+    skipUnanimousVerifyForNonBlockers: z.boolean().optional(),
+    repairModel: z.string().trim().min(1).optional(),
     ensemble: ensembleSchema.optional(),
     profile: z.enum(["quiet", "chill", "assertive"]).optional(),
     timezone: z.string().optional(),
@@ -627,6 +640,7 @@ const configSchema = z
     cacheRetention: cacheRetentionSchema.optional(),
     promptLayout: promptLayoutSchema.optional(),
     prewarmPrefix: z.boolean().optional(),
+    prewarmWaitTimeoutMs: z.number().int().positive().optional(),
     whip: whipConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
@@ -680,6 +694,9 @@ export type LoupeSettings = {
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly verifyMaxTurns?: number;
+  readonly verifyRouting?: VerifyRouting;
+  readonly skipUnanimousVerifyForNonBlockers?: boolean;
+  readonly repairModel?: string;
   readonly ensemble?: readonly EnsembleLegSpec[];
   readonly profile?: Profile;
   readonly timezone?: string;
@@ -699,6 +716,7 @@ export type LoupeSettings = {
   readonly cacheRetention?: PromptCacheRetention;
   readonly promptLayout?: PromptLayout;
   readonly prewarmPrefix?: boolean;
+  readonly prewarmWaitTimeoutMs?: number;
   readonly precedentsFile?: string;
   readonly precedentsText?: string;
   readonly hotspots?: boolean;
@@ -741,6 +759,9 @@ export function loadSettings(
     verifyModel: c.verifyModel,
     verifyReasoning: c.verifyReasoning,
     verifyMaxTurns: c.verifyMaxTurns,
+    verifyRouting: c.verifyRouting,
+    skipUnanimousVerifyForNonBlockers: c.skipUnanimousVerifyForNonBlockers,
+    repairModel: c.repairModel,
     ensemble: c.ensemble,
     profile: c.profile,
     timezone: c.timezone,
@@ -760,6 +781,7 @@ export function loadSettings(
     cacheRetention: c.cacheRetention,
     promptLayout: c.promptLayout,
     prewarmPrefix: c.prewarmPrefix,
+    prewarmWaitTimeoutMs: c.prewarmWaitTimeoutMs,
     precedentsFile: c.precedentsFile,
     precedentsText: topPrecedents
       ? mergePrecedentsTexts([topPrecedents.text])
@@ -794,6 +816,9 @@ export type Reviewer = {
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly verifyMaxTurns?: number;
+  readonly verifyRouting?: VerifyRouting;
+  readonly skipUnanimousVerifyForNonBlockers?: boolean;
+  readonly repairModel?: string;
   readonly pathInstructions?: readonly { glob: string; instruction: string }[];
   readonly ensemble?: readonly EnsembleLegSpec[];
   readonly skills?: readonly string[];
@@ -809,6 +834,7 @@ export type Reviewer = {
   readonly cacheRetention?: PromptCacheRetention;
   readonly promptLayout?: PromptLayout;
   readonly prewarmPrefix?: boolean;
+  readonly prewarmWaitTimeoutMs?: number;
   readonly dirs?: readonly string[];
   readonly commentScope?: string;
   readonly precedentsFile?: string;
@@ -930,6 +956,9 @@ export function loadReviewers(
       verifyModel: r.verifyModel,
       verifyReasoning: r.verifyReasoning,
       verifyMaxTurns: r.verifyMaxTurns,
+      verifyRouting: r.verifyRouting,
+      skipUnanimousVerifyForNonBlockers: r.skipUnanimousVerifyForNonBlockers,
+      repairModel: r.repairModel,
       pathInstructions: r.pathInstructions,
       ensemble: r.ensemble,
       // Top-level skills apply to every reviewer, plus any reviewer-specific ones.
@@ -946,6 +975,7 @@ export function loadReviewers(
       cacheRetention: r.cacheRetention,
       promptLayout: r.promptLayout,
       prewarmPrefix: r.prewarmPrefix,
+      prewarmWaitTimeoutMs: r.prewarmWaitTimeoutMs,
       dirs: asDirs(r.dir),
       precedentsFile: r.precedentsFile ?? config.precedentsFile,
       precedentsText: mergePrecedentsTexts(precedentParts),

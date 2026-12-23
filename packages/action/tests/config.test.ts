@@ -717,4 +717,63 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("parses LOUPE_VERIFY_ROUTING, LOUPE_SKIP_UNANIMOUS_VERIFY_FOR_NON_BLOCKERS, LOUPE_REPAIR_MODEL, and LOUPE_PREWARM_WAIT_TIMEOUT_MS with env -> file precedence", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-wave2-"));
+    try {
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          verifyRouting: "cross-family-non-blockers",
+          skipUnanimousVerifyForNonBlockers: true,
+          repairModel: "litellm:gemini-2.5-flash",
+          prewarmWaitTimeoutMs: 20_000,
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+      );
+      vi.stubEnv("GITHUB_TOKEN", "tok");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "7");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+
+      const fromFile = loadConfig();
+      expect(fromFile.verifyRouting).toBe("cross-family-non-blockers");
+      expect(fromFile.skipUnanimousVerifyForNonBlockers).toBe(true);
+      expect(fromFile.repairModel).toBe("litellm:gemini-2.5-flash");
+      expect(fromFile.prewarmWaitTimeoutMs).toBe(20_000);
+      expect(fromFile.explicitInputs?.verifyRouting).toBeUndefined();
+      expect(
+        fromFile.explicitInputs?.skipUnanimousVerifyForNonBlockers,
+      ).toBeUndefined();
+      expect(fromFile.explicitInputs?.repairModel).toBeUndefined();
+      expect(fromFile.explicitInputs?.prewarmWaitTimeoutMs).toBeUndefined();
+
+      vi.stubEnv("LOUPE_VERIFY_ROUTING", "default");
+      vi.stubEnv("LOUPE_SKIP_UNANIMOUS_VERIFY_FOR_NON_BLOCKERS", "false");
+      vi.stubEnv("LOUPE_REPAIR_MODEL", "openai/gpt-5.4-mini");
+      vi.stubEnv("LOUPE_PREWARM_WAIT_TIMEOUT_MS", "12000");
+      const fromEnv = loadConfig();
+      expect(fromEnv.verifyRouting).toBe("default");
+      expect(fromEnv.skipUnanimousVerifyForNonBlockers).toBe(false);
+      expect(fromEnv.repairModel).toBe("openai/gpt-5.4-mini");
+      expect(fromEnv.prewarmWaitTimeoutMs).toBe(12_000);
+      expect(fromEnv.explicitInputs?.verifyRouting).toBe("default");
+      expect(fromEnv.explicitInputs?.skipUnanimousVerifyForNonBlockers).toBe(
+        false,
+      );
+      expect(fromEnv.explicitInputs?.repairModel).toBe("openai/gpt-5.4-mini");
+      expect(fromEnv.explicitInputs?.prewarmWaitTimeoutMs).toBe(12_000);
+
+      vi.stubEnv("LOUPE_VERIFY_ROUTING", "bad-mode");
+      expect(() => loadConfig()).toThrow(/Invalid verify-routing/);
+
+      vi.stubEnv("LOUPE_VERIFY_ROUTING", "default");
+      vi.stubEnv("LOUPE_PREWARM_WAIT_TIMEOUT_MS", "-10");
+      expect(() => loadConfig()).toThrow(/Invalid prewarm-wait-timeout-ms/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

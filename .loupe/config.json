@@ -115,7 +115,7 @@
       "reasoning": "medium",
       "maxTurns": 12,
       "verifyHarness": "pi",
-      "verifyModel": "litellm:claude-opus-5-6",
+      "verifyModel": "litellm:gpt-6.2-sol",
       "pathInstructions": [
         {
           "glob": "action.yml",

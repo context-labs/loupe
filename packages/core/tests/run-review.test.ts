@@ -3246,9 +3246,9 @@ describe("combined summary handling for in-progress Running rows", () => {
 });
 
 describe("parallel sharded verification, cache coalescing, AST verifier suggestions, and scope-gated verifyCommand", () => {
-  it("shards verification for >= 4 findings grouped by file with shared cacheKey, distinct phases, bounded concurrency <= 3, and stable global IDs/order", async () => {
+  it("shards verification for >= 8 findings grouped by file with shared cacheKey, distinct phases, bounded concurrency <= 3, and stable global IDs/order", async () => {
     const api = fakeOctokit({});
-    const tenFindings = Array.from({ length: 10 }, (_, i) => ({
+    const twentyFindings = Array.from({ length: 20 }, (_, i) => ({
       path: i % 2 === 0 ? "svc/a.ts" : "svc/b.ts",
       line: i % 2 === 0 ? 2 : 11,
       severity: "warning" as const,
@@ -3269,8 +3269,8 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
           !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
         ) {
           return JSON.stringify({
-            summary: "10 findings",
-            findings: tenFindings,
+            summary: "20 findings",
+            findings: twentyFindings,
             concerns: [
               {
                 title: "Global concern",
@@ -3295,7 +3295,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         return JSON.stringify({
           verdicts: ids.map((id) => ({
             index: id,
-            real: id === 10 || id % 2 === 0,
+            real: id === 20 || id % 2 === 0,
             reason: id % 2 === 0 ? "real" : "fp",
           })),
         });
@@ -3305,12 +3305,12 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     const produced = await produceReview(
       request(api, harness, checkout(), {
         verify: true,
-        maxComments: 20,
+        maxComments: 25,
       }),
     );
 
-    // 10 alternating findings (5 in svc/a.ts, 5 in svc/b.ts) -> 4 file-grouped shards
-    // ([0,2,4], [6,8], [1,3,5], [7,9]) with concurrency capped at 3.
+    // 20 alternating findings (10 in svc/a.ts -> [6, 4], 10 in svc/b.ts -> [6, 4]) -> 4 file-grouped shards
+    // ([0,2,4,6,8,10], [12,14,16,18], [1,3,5,7,9,11], [13,15,17,19]) with concurrency capped at 3.
     expect(verifyCalls).toHaveLength(4);
     expect(maxActiveVerify).toBeGreaterThan(1);
     expect(maxActiveVerify).toBeLessThanOrEqual(3);
@@ -3333,31 +3333,36 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
 
     // Each shard's findings are grouped by file (even IDs = svc/a.ts, odd IDs = svc/b.ts).
     const sortedFindingGroups = shardIds
-      .map((ids) => ids.filter((id) => id < 10))
+      .map((ids) => ids.filter((id) => id < 20))
       .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
     expect(sortedFindingGroups).toEqual([
-      [0, 2, 4],
-      [1, 3, 5],
-      [6, 8],
-      [7, 9],
+      [0, 2, 4, 6, 8, 10],
+      [1, 3, 5, 7, 9, 11],
+      [12, 14, 16, 18],
+      [13, 15, 17, 19],
     ]);
 
     // Global finding IDs and original ordering are preserved across shards.
     expect(produced.diagnostics.verify).toBe("passed");
-    expect(produced.diagnostics.verifyDropped).toBe(5);
+    expect(produced.diagnostics.verifyDropped).toBe(10);
     expect(produced.inline.map((f) => f.body)).toEqual([
       "finding-0",
       "finding-2",
       "finding-4",
       "finding-6",
       "finding-8",
+      "finding-10",
+      "finding-12",
+      "finding-14",
+      "finding-16",
+      "finding-18",
     ]);
     expect(produced.review.concerns).toHaveLength(1);
   });
 
   it("keeps failed-shard findings unchanged and reports verify: failed without silently dropping or auto-approving", async () => {
     const api = fakeOctokit({});
-    const fiveFindings = Array.from({ length: 5 }, (_, i) => ({
+    const nineFindings = Array.from({ length: 9 }, (_, i) => ({
       path: i % 2 === 0 ? "svc/a.ts" : "svc/b.ts",
       line: i % 2 === 0 ? 2 : 11,
       severity: "warning" as const,
@@ -3372,9 +3377,9 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         if (
           !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
         ) {
-          return reviewJson(fiveFindings);
+          return reviewJson(nineFindings);
         }
-        // Shard 0 has svc/a.ts ([0, 2, 4]); Shard 1 has svc/b.ts ([1, 3]) and throws.
+        // Shard 0 has svc/a.ts ([0, 2, 4, 6, 8]); Shard 1 has svc/b.ts ([1, 3, 5, 7]) and throws.
         if (ctx.phase === "verify:shard-1") {
           throw new Error("shard 1 transient crash");
         }
@@ -3383,6 +3388,8 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
             { index: 0, real: false, reason: "false positive" },
             { index: 2, real: true, reason: "real" },
             { index: 4, real: true, reason: "real" },
+            { index: 6, real: true, reason: "real" },
+            { index: 8, real: true, reason: "real" },
           ],
         });
       },
@@ -3393,12 +3400,16 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     );
 
     expect(produced.diagnostics.verify).toBe("failed");
-    // Shard 0's rejection (#0) applied, Shard 1's findings (#1, #3) kept intact in original order.
+    // Shard 0's rejection (#0) applied, Shard 1's findings (#1, #3, #5, #7) kept intact in original order.
     expect(produced.inline.map((f) => f.body)).toEqual([
       "f-1",
       "f-2",
       "f-3",
       "f-4",
+      "f-5",
+      "f-6",
+      "f-7",
+      "f-8",
     ]);
   });
 
@@ -3410,7 +3421,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       body: `${path}#${idx}`,
     });
 
-    // Interleaved 6 findings across 3 files (2 each): each file stays together in one shard.
+    // Interleaved 12 findings across 3 files (4 each): each file stays together in one shard (MAX_SIZE = 6).
     const interleaved = [
       mk("src/a.ts", 0),
       mk("src/b.ts", 1),
@@ -3418,46 +3429,61 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       mk("src/a.ts", 3),
       mk("src/b.ts", 4),
       mk("src/c.ts", 5),
+      mk("src/a.ts", 6),
+      mk("src/b.ts", 7),
+      mk("src/c.ts", 8),
+      mk("src/a.ts", 9),
+      mk("src/b.ts", 10),
+      mk("src/c.ts", 11),
     ];
     const shards = buildVerifyShards(interleaved, [
       { title: "PR concern", detail: "check", severity: "warning" },
     ]);
     expect(shards.map((s) => s.findingIndices)).toEqual([
-      [0, 3],
-      [1, 4],
-      [2, 5],
+      [0, 3, 6, 9],
+      [1, 4, 7, 10],
+      [2, 5, 8, 11],
     ]);
     // Concerns attach to the last shard only.
     expect(shards[0]?.concerns).toEqual([]);
     expect(shards[1]?.concerns).toEqual([]);
     expect(shards[2]?.concerns).toHaveLength(1);
 
-    // Small groups pack together via first-fit (2 + 1 = 3, 1 + 1 = 2) without splitting any file.
+    // Small groups pack together via first-fit (4 + 2 = 6, 2 + 1 = 3) without splitting any file.
     const packable = [
       mk("src/a.ts", 0),
       mk("src/b.ts", 1),
       mk("src/a.ts", 2),
-      mk("src/c.ts", 3),
-      mk("src/d.ts", 4),
+      mk("src/b.ts", 3),
+      mk("src/a.ts", 4),
+      mk("src/c.ts", 5),
+      mk("src/a.ts", 6),
+      mk("src/c.ts", 7),
+      mk("src/d.ts", 8),
     ];
     expect(
       buildVerifyShards(packable, []).map((s) => s.findingIndices),
     ).toEqual([
-      [0, 2, 1],
-      [3, 4],
+      [0, 2, 4, 6, 1, 3],
+      [5, 7, 8],
     ]);
 
-    // Single file with 4 findings splits into [3, 1].
-    const singleFile = [0, 1, 2, 3].map((i) => mk("src/big.ts", i));
+    // Single file with 8 findings splits into [6, 2].
+    const singleFile = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => mk("src/big.ts", i));
     expect(
       buildVerifyShards(singleFile, []).map((s) => s.findingIndices),
-    ).toEqual([[0, 1, 2], [3]]);
+    ).toEqual([
+      [0, 1, 2, 3, 4, 5],
+      [6, 7],
+    ]);
 
-    // Small batches (< VERIFY_SHARD_MIN_FINDINGS) stay in one bounded shard
-    // instead of splitting 1 session per file.
-    const small = [mk("src/a.ts", 0), mk("src/b.ts", 1), mk("src/a.ts", 2)];
+    // Small batches (< VERIFY_SHARD_MIN_FINDINGS = 8) stay in one bounded shard
+    // instead of splitting across multiple sessions.
+    const small = [0, 1, 2, 3, 4, 5, 6].map((i) =>
+      mk(i % 2 === 0 ? "src/a.ts" : "src/b.ts", i),
+    );
     expect(buildVerifyShards(small, []).map((s) => s.findingIndices)).toEqual([
-      [0, 1, 2],
+      [0, 1, 2, 3, 4, 5, 6],
     ]);
   });
 
@@ -3470,12 +3496,12 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       },
     });
     const dir = checkout();
-    const fourFindings = [
-      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-0" },
-      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-1" },
-      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-2" },
-      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-3" },
-    ];
+    const eightFindings = Array.from({ length: 8 }, (_, i) => ({
+      path: i < 4 ? "svc/a.ts" : "svc/b.ts",
+      line: i < 4 ? 2 : 11,
+      severity: "warning" as const,
+      body: `f-${i}`,
+    }));
     const verifyCalls: HarnessContext[] = [];
     const harness: Harness = {
       name: "whip",
@@ -3485,7 +3511,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         if (
           !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
         ) {
-          return reviewJson(fourFindings);
+          return reviewJson(eightFindings);
         }
         verifyCalls.push(ctx);
         const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
@@ -3533,27 +3559,27 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       expect(ctx.userPrompt).not.toContain(
         "Unmatched docs rule should not appear.",
       );
+      expect(ctx.sharedUserPrefixLength).toBeGreaterThan(0);
     }
-    const marker = "\nFindings to verify:";
     const p0 = verifyCalls[0]!.userPrompt.slice(
       0,
-      verifyCalls[0]!.userPrompt.indexOf(marker),
+      verifyCalls[0]!.sharedUserPrefixLength!,
     );
     const p1 = verifyCalls[1]!.userPrompt.slice(
       0,
-      verifyCalls[1]!.userPrompt.indexOf(marker),
+      verifyCalls[1]!.sharedUserPrefixLength!,
     );
     expect(p0).toBe(p1);
   });
 
-  it("keeps distinct :verify:<idx> cacheKeys across parallel shards for stateful harnesses like pi", async () => {
+  it("shares baseVerifyCacheKey with sharedCacheKey: true across parallel shards on pi while keeping distinct :verify:<idx> keys on claude", async () => {
     const api = fakeOctokit({});
-    const fourFindings = [
-      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-0" },
-      { path: "svc/a.ts", line: 2, severity: "warning" as const, body: "f-1" },
-      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-2" },
-      { path: "svc/b.ts", line: 11, severity: "warning" as const, body: "f-3" },
-    ];
+    const eightFindings = Array.from({ length: 8 }, (_, i) => ({
+      path: i < 4 ? "svc/a.ts" : "svc/b.ts",
+      line: i < 4 ? 2 : 11,
+      severity: "warning" as const,
+      body: `f-${i}`,
+    }));
     const piVerifyCalls: HarnessContext[] = [];
     const piHarness: Harness = {
       name: "pi",
@@ -3563,7 +3589,7 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
         if (
           !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
         ) {
-          return reviewJson(fourFindings);
+          return reviewJson(eightFindings);
         }
         piVerifyCalls.push(ctx);
         const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
@@ -3579,6 +3605,37 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
 
     expect(piVerifyCalls).toHaveLength(2);
     expect(new Set(piVerifyCalls.map((c) => c.cacheKey))).toEqual(
+      new Set(["loupe/acme/app/code/verify/default"]),
+    );
+    expect(piVerifyCalls.every((c) => c.sharedCacheKey === true)).toBe(true);
+
+    const claudeVerifyCalls: HarnessContext[] = [];
+    const claudeHarness: Harness = {
+      name: "claude",
+      credentialKeys: [],
+      available: async () => true,
+      review: async (ctx) => {
+        if (
+          !ctx.systemPrompt.startsWith("You are a strict reviewer verifying")
+        ) {
+          return reviewJson(eightFindings);
+        }
+        claudeVerifyCalls.push(ctx);
+        const ids = [...ctx.userPrompt.matchAll(/^#(\d+)\s+\[/gm)].map((m) =>
+          Number(m[1]),
+        );
+        return JSON.stringify({
+          verdicts: ids.map((index) => ({ index, real: true, reason: "ok" })),
+        });
+      },
+    };
+
+    await produceReview(
+      request(api, claudeHarness, checkout(), { verify: true }),
+    );
+
+    expect(claudeVerifyCalls).toHaveLength(2);
+    expect(new Set(claudeVerifyCalls.map((c) => c.cacheKey))).toEqual(
       new Set([
         "loupe/acme/app/code/verify/default:verify:0",
         "loupe/acme/app/code/verify/default:verify:1",
@@ -4019,8 +4076,10 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
     expect(postedInline).not.toContain("🤝");
   });
 
-  it("ignores peer verdicts and retries only the failed minority shard", async () => {
+  it("ignores peer verdicts and retries only the failed minority shard without busting the cacheKey", async () => {
     const phases: string[] = [];
+    const verifyCacheKeys: (string | undefined)[] = [];
+    const verifySharedFlags: (boolean | undefined)[] = [];
     const harness: Harness = {
       name: "whip",
       credentialKeys: [],
@@ -4028,9 +4087,11 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       review: async (ctx) => {
         if (ctx.phase?.startsWith("verify-minority/")) {
           phases.push(ctx.phase);
+          verifyCacheKeys.push(ctx.cacheKey);
+          verifySharedFlags.push(ctx.sharedCacheKey);
           if (ctx.phase.endsWith("shard-1")) throw new Error("unavailable");
-          // The first shard also judged its peer shard's finding. That cannot promote it.
-          return verifyAll(4);
+          // The first shard also judged its peer shard's findings. That cannot promote them.
+          return verifyAll(8);
         }
         return reviewJson(
           ctx.model === "openai/gpt-5.4"
@@ -4057,11 +4118,39 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
                   body: "Shared counter mutated concurrently.",
                 },
                 {
+                  path: "svc/a.ts",
+                  line: 2,
+                  severity: "warning",
+                  title: "Stale cache entry",
+                  body: "In-memory cache never invalidates on key rotation.",
+                },
+                {
+                  path: "svc/a.ts",
+                  line: 2,
+                  severity: "warning",
+                  title: "Unbounded queue",
+                  body: "Retry queue grows without eviction under outage.",
+                },
+                {
+                  path: "svc/a.ts",
+                  line: 2,
+                  severity: "warning",
+                  title: "Double close",
+                  body: "Socket close runs twice on abort path.",
+                },
+                {
                   path: "svc/b.ts",
                   line: 11,
                   severity: "warning",
                   title: "Missing bounds check",
                   body: "Missing bounds check before indexing.",
+                },
+                {
+                  path: "svc/b.ts",
+                  line: 11,
+                  severity: "warning",
+                  title: "Integer truncation",
+                  body: "Duration cast loses precision over 32-bit threshold.",
                 },
               ]
             : [],
@@ -4078,12 +4167,22 @@ describe("parallel sharded verification, cache coalescing, AST verifier suggesti
       "shard-1",
       "shard-1",
     ]);
+    // Retry must keep the exact same cacheKey (no `/retry` cache-bust suffix) with sharedCacheKey: true.
+    expect(new Set(verifyCacheKeys).size).toBe(1);
+    expect(verifyCacheKeys.every((k) => !k?.includes("/retry"))).toBe(true);
+    expect(verifySharedFlags.every((flag) => flag === true)).toBe(true);
     expect(produced.inline.map((f) => f.path)).toEqual([
       "svc/a.ts",
       "svc/a.ts",
       "svc/a.ts",
+      "svc/a.ts",
+      "svc/a.ts",
+      "svc/a.ts",
     ]);
-    expect(produced.uncertain.map((f) => f.path)).toEqual(["svc/b.ts"]);
+    expect(produced.uncertain.map((f) => f.path)).toEqual([
+      "svc/b.ts",
+      "svc/b.ts",
+    ]);
     expect(produced.diagnostics.verify).toBe("failed");
   });
 

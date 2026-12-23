@@ -6,6 +6,7 @@ import {
   publishReview,
   reviewResultFromProduced,
   runReview,
+  type DiffFile,
   type EnsembleLegSpec,
   type EnsembleModelInput,
   type Finding,
@@ -27,6 +28,7 @@ import {
   type ReviewRunCache,
   type ReviewThreadsSnapshot,
   type ShardingConfig,
+  type VerifyRouting,
 } from "@loupe/core";
 import {
   resolveCredentials,
@@ -71,6 +73,9 @@ export type RunInput = {
   readonly verifyModel?: string;
   readonly verifyReasoning?: ReasoningEffort;
   readonly verifyMaxTurns?: number;
+  readonly verifyRouting?: VerifyRouting;
+  readonly skipUnanimousVerifyForNonBlockers?: boolean;
+  readonly repairModel?: string;
   readonly full?: boolean;
   readonly prefetchedPull?: PullContext;
   readonly prefetchedConventions?: {
@@ -107,7 +112,10 @@ export type RunInput = {
   readonly cacheRetentionOverride?: PromptCacheRetention;
   readonly promptLayout?: PromptLayout;
   readonly prewarmPrefix?: boolean;
+  readonly prewarmWaitTimeoutMs?: number;
   readonly prewarmParticipantId?: string;
+  readonly canonicalFiles?: readonly DiffFile[];
+  readonly canonicalDiffPath?: string;
   readonly deferSummary?: boolean;
   /** Never dismiss stale `CHANGES_REQUESTED` reviews (reviewer-filtered or partial runs). */
   readonly skipStaleReviewDismissal?: boolean;
@@ -314,6 +322,9 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     verifyModel: input.verifyModel,
     verifyReasoning: input.verifyReasoning,
     verifyMaxTurns: input.verifyMaxTurns,
+    verifyRouting: input.verifyRouting,
+    skipUnanimousVerifyForNonBlockers: input.skipUnanimousVerifyForNonBlockers,
+    repairModel: input.repairModel,
     full: input.full,
     prefetchedPull: input.prefetchedPull,
     prefetchedConventions: input.prefetchedConventions,
@@ -342,7 +353,10 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     cacheRetention: input.cacheRetention,
     promptLayout: input.promptLayout,
     prewarmPrefix: input.prewarmPrefix,
+    prewarmWaitTimeoutMs: input.prewarmWaitTimeoutMs,
     prewarmParticipantId: input.prewarmParticipantId,
+    canonicalFiles: input.canonicalFiles,
+    canonicalDiffPath: input.canonicalDiffPath,
     deferSummary: input.deferSummary,
     ...(input.skipStaleReviewDismissal
       ? { skipStaleReviewDismissal: true }
