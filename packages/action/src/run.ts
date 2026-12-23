@@ -62,6 +62,7 @@ export type RunInput = {
   readonly model?: string;
   readonly reasoning?: ReasoningEffort;
   readonly guidance?: string;
+  readonly untrustedGuidance?: boolean;
   readonly reviewerName?: string;
   readonly include?: readonly string[];
   readonly exclude?: readonly string[];
@@ -314,6 +315,7 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
     model: input.model,
     reasoning: input.reasoning,
     guidance: input.guidance,
+    untrustedGuidance: input.untrustedGuidance,
     reviewerName: input.reviewerName,
     include: input.include,
     exclude: input.exclude,

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 import {
   COMMENT_SCOPE_RE,
@@ -760,14 +760,15 @@ export function loadSettings(
   guard?: ProviderGuard,
 ): LoupeSettings {
   const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
+  const dir = resolveConfigDir(configPath);
   const c = configSchema.parse(raw);
   const providerConfig = c.pi ?? c.whip;
   if (providerConfig && guard) enforceProviderGuard(providerConfig, guard);
   const topPrecedents = c.precedentsFile
-    ? readPrecedentsFromConfigDir(dirname(configPath), c.precedentsFile)
+    ? readPrecedentsFromConfigDir(dir, c.precedentsFile)
     : undefined;
   const topIncidentMemory = c.incidentMemoryFile
-    ? readPrecedentsFromConfigDir(dirname(configPath), c.incidentMemoryFile)
+    ? readPrecedentsFromConfigDir(dir, c.incidentMemoryFile)
     : undefined;
   return {
     harness: c.harness,
@@ -896,6 +897,12 @@ export function asDirs(
   return list.length > 0 ? list : undefined;
 }
 
+// Let the filesystem apply ".." after expanding directory symlinks. A config
+// file that is itself a symlink still has companions beside the link.
+function resolveConfigDir(configPath: string): string {
+  return realpathSync.native(dirname(configPath));
+}
+
 /**
  * Read a reviewer's `promptFile` contained inside the directory of `configPath`.
  * Used both eagerly by {@link loadReviewers} and lazily when callers filter
@@ -904,10 +911,21 @@ export function asDirs(
 export function readReviewerPromptFile(
   configPath: string,
   promptFile: string,
+  opts?: {
+    readonly onFileRead?: (
+      absPath: string,
+      bytes: Buffer,
+      lexicalPath?: string,
+    ) => void;
+  },
 ): string {
   // promptFile comes from the reviewed PR's config, so contain it to the
   // config's own directory before reading it as a reviewer system prompt.
-  return readFileSync(resolveWithin(dirname(configPath), promptFile), "utf8");
+  const dir = resolveConfigDir(configPath);
+  const absPath = resolveWithin(dir, promptFile);
+  const bytes = readFileSync(absPath);
+  opts?.onFileRead?.(absPath, bytes, resolve(dir, promptFile));
+  return bytes.toString("utf8");
 }
 
 /**
@@ -918,11 +936,28 @@ export function readReviewerPromptFile(
  */
 export function loadReviewers(
   configPath: string,
-  opts?: { readonly lazyPrompts?: boolean },
+  opts?: {
+    readonly lazyPrompts?: boolean;
+    readonly onFileRead?: (
+      absPath: string,
+      bytes: Buffer,
+      lexicalPath?: string,
+    ) => void;
+  },
 ): Reviewer[] {
-  const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
+  // Read with the exact same path semantics as `loadSettings(configPath)` so a
+  // path containing `..` after a symlinked directory always loads settings and
+  // reviewer profiles from the same file; keep provenance normalization separate.
+  const configBytes = readFileSync(configPath);
+  const canonicalConfigPath = realpathSync.native(configPath);
+  const dir = resolveConfigDir(configPath);
+  opts?.onFileRead?.(
+    canonicalConfigPath,
+    configBytes,
+    join(dir, basename(configPath)),
+  );
+  const raw: unknown = JSON.parse(configBytes.toString("utf8"));
   const config = configSchema.parse(raw);
-  const dir = dirname(configPath);
   const topSkills = config.skills ?? [];
   const topPrecedents = config.precedentsFile
     ? readPrecedentsFromConfigDir(dir, config.precedentsFile)
@@ -930,6 +965,26 @@ export function loadReviewers(
   const topIncidentMemory = config.incidentMemoryFile
     ? readPrecedentsFromConfigDir(dir, config.incidentMemoryFile)
     : undefined;
+  // Cache promptFile reads per canonical path so multiple reviewers sharing a
+  // promptFile always decode and verify the exact same snapshot read once.
+  const promptReadCache = new Map<
+    string,
+    { readonly text: string; readonly bytes: Buffer }
+  >();
+  const readCachedPromptFile = (promptFile: string): string => {
+    const absPath = resolveWithin(dir, promptFile);
+    const lexicalPath = resolve(dir, promptFile);
+    const cached = promptReadCache.get(absPath);
+    if (cached) {
+      opts?.onFileRead?.(absPath, cached.bytes, lexicalPath);
+      return cached.text;
+    }
+    const bytes = readFileSync(absPath);
+    const text = bytes.toString("utf8");
+    promptReadCache.set(absPath, { text, bytes });
+    opts?.onFileRead?.(absPath, bytes, lexicalPath);
+    return text;
+  };
   return config.reviewers.map((r) => {
     const reviewerPrecedents = r.precedentsFile
       ? readPrecedentsFromConfigDir(dir, r.precedentsFile)
@@ -959,7 +1014,7 @@ export function loadReviewers(
       guidance:
         r.prompt ??
         (!opts?.lazyPrompts && r.promptFile
-          ? readReviewerPromptFile(configPath, r.promptFile)
+          ? readCachedPromptFile(r.promptFile)
           : undefined),
       promptFile: r.promptFile,
       include: r.include,

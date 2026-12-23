@@ -36,12 +36,30 @@ import {
   resolveEvalConfigPath,
   resolveToken,
   runCliAggregateStaleDismissal,
+  symlinkParents,
 } from "../src/cli";
 import type { LoupeSettings, Reviewer } from "../src/reviewers";
 
 describe("CLI helpers", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("records symlinks and inspection failures before ..", () => {
+    const dir = realpathSync.native(
+      mkdtempSync(join(tmpdir(), "loupe-traversal-")),
+    );
+    try {
+      mkdirSync(join(dir, "sub"));
+      symlinkSync("sub", join(dir, "link"));
+      writeFileSync(join(dir, "config.json"), "{}");
+      const path = (part: string) => `${dir}/${part}/../config.json`;
+      expect(symlinkParents(path("sub"))).toEqual([]);
+      expect(symlinkParents(path("link"))).toEqual([dir]);
+      expect(symlinkParents(path("missing"))).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reads release version dynamically from packages/action/package.json (not 0.1.0 placeholder)", () => {

@@ -2163,6 +2163,7 @@ async function runReviewsInner(
     input: RunInput;
     precedentsPaths: readonly string[];
     incidentMemoryPaths: readonly string[];
+    promptFilePaths: readonly string[];
     skipTitlePatterns?: readonly string[];
     onlyTitlePatterns?: readonly string[];
   };
@@ -2202,6 +2203,9 @@ async function runReviewsInner(
   const configIncidentPaths = config.incidentMemoryFile
     ? toRepoRelCandidates(resolve(configDir, config.incidentMemoryFile))
     : [];
+  const configPromptFilePaths = config.promptFile
+    ? toRepoRelCandidates(config.promptFile)
+    : [];
   const configFilePaths = config.configPath
     ? toRepoRelCandidates(config.configPath)
     : [];
@@ -2237,6 +2241,12 @@ async function runReviewsInner(
       if (r.incidentMemoryFile) {
         reviewerIncidentPaths.push(
           ...toRepoRelCandidates(resolve(configDir, r.incidentMemoryFile)),
+        );
+      }
+      const reviewerPromptFilePaths: string[] = [...configPromptFilePaths];
+      if (r.promptFile) {
+        reviewerPromptFilePaths.push(
+          ...toRepoRelCandidates(resolve(configDir, r.promptFile)),
         );
       }
       const resolvedHarnessName =
@@ -2276,6 +2286,7 @@ async function runReviewsInner(
         label: r.name,
         precedentsPaths: [...new Set(reviewerPrecedentsPaths)],
         incidentMemoryPaths: [...new Set(reviewerIncidentPaths)],
+        promptFilePaths: [...new Set(reviewerPromptFilePaths)],
         skipTitlePatterns: r.skipTitlePatterns,
         onlyTitlePatterns: r.onlyTitlePatterns,
         input: {
@@ -2364,6 +2375,7 @@ async function runReviewsInner(
       label: "default",
       precedentsPaths: configPrecedentsPaths,
       incidentMemoryPaths: configIncidentPaths,
+      promptFilePaths: configPromptFilePaths,
       input: {
         ...base,
         agentic: opts.agentic,
@@ -2581,7 +2593,15 @@ async function runReviewsInner(
   ): boolean => {
     const lsTree = spawnSync(
       "git",
-      ["-C", gitRoot, "ls-tree", "HEAD", "--", relGitPath],
+      [
+        "-C",
+        gitRoot,
+        "--literal-pathspecs",
+        "ls-tree",
+        "HEAD",
+        "--",
+        relGitPath,
+      ],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
     );
     if (lsTree.status !== 0) return false;
@@ -2910,9 +2930,25 @@ async function runReviewsInner(
   }
 
   // Do not let a PR weaken its own review by modifying precedents, incident
-  // memory files, or the Loupe config file in the same PR. Fail closed when
-  // shared pull prefetch is unavailable so we never trust PR-head policy files
-  // without verifying changed files.
+  // memory files, reviewer guidance files, or the Loupe config file in the same
+  // PR. Fail closed when shared pull prefetch is unavailable or truncated so we
+  // never trust PR-head policy files without verifying changed files.
+  const guidanceGitRoot =
+    configGitRoot ??
+    (config.promptFile
+      ? resolveGitTopLevel(dirname(resolve(config.promptFile)))
+      : resolveGitTopLevel(config.workdir));
+  const guidanceGitCheckout =
+    guidanceGitRoot === configGitRoot
+      ? gitCheckout
+      : inspectGitCheckout(guidanceGitRoot, prefetchedPull?.headSha);
+  const guidanceCheckoutUnverified =
+    opts.trustedConfig === false ||
+    opts.checkoutValid === false ||
+    (opts.checkedOutSha !== undefined &&
+      prefetchedPull?.headSha !== opts.checkedOutSha) ||
+    configPathUnverifiable ||
+    guidanceGitCheckout.mismatched;
   for (const entry of inputs) {
     if (entry.input.precedentsText !== undefined) {
       if (prefetchedPull === undefined || prefetchedPull.filesTruncated) {
@@ -2962,6 +2998,54 @@ async function runReviewsInner(
           },
         );
         entry.input = { ...entry.input, incidentMemoryText: undefined };
+      }
+    }
+    if (
+      opts.trustedConfig !== true &&
+      (!opts.prefetchedReviewers || opts.trustedConfig === false) &&
+      (entry.input.guidance !== undefined ||
+        (entry.input.pathInstructions?.length ?? 0) > 0)
+    ) {
+      const promptPathHasSymlink = entry.promptFilePaths.some((p) => {
+        const absPrompt = resolve(config.workdir, p);
+        return (
+          hasSymlinkAlongPath(config.workdir, absPrompt) ||
+          Boolean(
+            guidanceGitRoot && hasSymlinkAlongPath(guidanceGitRoot, absPrompt),
+          )
+        );
+      });
+      if (
+        prefetchedPull === undefined ||
+        prefetchedPull.filesTruncated ||
+        guidanceCheckoutUnverified ||
+        configPathHasSymlink ||
+        promptPathHasSymlink
+      ) {
+        logger.warn(
+          "Fencing PR-head reviewer guidance as untrusted because pull provenance or checkout alignment could not be verified",
+          {
+            reviewer: entry.label,
+            promptFilePaths: entry.promptFilePaths,
+            checkoutRevisionUnverified: guidanceCheckoutUnverified,
+            configPathHasSymlink,
+            promptPathHasSymlink,
+          },
+        );
+        entry.input = { ...entry.input, untrustedGuidance: true };
+      } else if (
+        prModifiesConfig ||
+        isPathModifiedByPr(entry.promptFilePaths)
+      ) {
+        logger.warn(
+          "Fencing PR-modified reviewer guidance as untrusted until merged to base",
+          {
+            reviewer: entry.label,
+            promptFilePaths: entry.promptFilePaths,
+            prModifiesConfig,
+          },
+        );
+        entry.input = { ...entry.input, untrustedGuidance: true };
       }
     }
   }
@@ -3197,6 +3281,7 @@ async function runReviewsInner(
       label: entry.label,
       precedentsPaths: entry.precedentsPaths,
       incidentMemoryPaths: entry.incidentMemoryPaths,
+      promptFilePaths: entry.promptFilePaths,
       skipTitlePatterns: entry.skipTitlePatterns,
       onlyTitlePatterns: entry.onlyTitlePatterns,
       input: {

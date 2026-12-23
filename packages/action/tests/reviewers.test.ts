@@ -1,6 +1,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -19,6 +20,7 @@ import {
   loadReviewers,
   loadSettings,
   parseAllowedProviderHosts,
+  readReviewerPromptFile,
   resolveAutoConfigPath,
 } from "../src/reviewers";
 import { resolveEnsembleAndVerifyHarnesses, resolveHarness } from "../src/run";
@@ -1697,6 +1699,132 @@ describe("promptLayout and prewarmPrefix config", () => {
       },
     ]) {
       expect(() => loadSettings(config(invalid))).toThrow();
+    }
+  });
+
+  it("reports exact config and promptFile bytes via onFileRead in a single pass", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-on-file-read-"));
+    try {
+      const promptPath = join(dir, "code.md");
+      const promptText = "Check SQL migrations carefully.\n";
+      writeFileSync(promptPath, promptText);
+      const cfgPath = join(dir, ".loupe.json");
+      const cfgText = JSON.stringify({
+        reviewers: [{ name: "code", promptFile: "code.md" }],
+      });
+      writeFileSync(cfgPath, cfgText);
+
+      const seen = new Map<string, Buffer>();
+      const reviewers = loadReviewers(cfgPath, {
+        onFileRead: (absPath, bytes, lexicalPath) => {
+          seen.set(absPath, bytes);
+          if (lexicalPath) seen.set(lexicalPath, bytes);
+        },
+      });
+
+      expect(reviewers).toHaveLength(1);
+      expect(reviewers[0]?.guidance).toBe(promptText);
+      expect(seen.get(cfgPath)?.toString("utf8")).toBe(cfgText);
+      expect(seen.get(promptPath)?.toString("utf8")).toBe(promptText);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a shared promptFile once across reviewers so concurrent mutations cannot skew provenance bytes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-shared-prompt-once-"));
+    try {
+      const promptPath = join(dir, "shared.md");
+      const v1 = "Original shared prompt.\n";
+      const v2 = "Mutated shared prompt.\n";
+      writeFileSync(promptPath, v1);
+      const cfgPath = join(dir, ".loupe.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          reviewers: [
+            { name: "first", promptFile: "shared.md" },
+            { name: "second", promptFile: "./shared.md" },
+          ],
+        }),
+      );
+
+      let mutated = false;
+      const seen = new Map<string, Buffer>();
+      const reviewers = loadReviewers(cfgPath, {
+        onFileRead: (absPath, bytes, lexicalPath) => {
+          seen.set(absPath, bytes);
+          if (lexicalPath) seen.set(lexicalPath, bytes);
+          if (!mutated && absPath === promptPath) {
+            mutated = true;
+            writeFileSync(promptPath, v2);
+          }
+        },
+      });
+
+      expect(reviewers).toHaveLength(2);
+      expect(reviewers[0]?.guidance).toBe(v1);
+      expect(reviewers[1]?.guidance).toBe(v1);
+      expect(seen.get(promptPath)?.toString("utf8")).toBe(v1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches loadSettings path semantics when configPath traverses .. after a symlinked directory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-symlink-parent-"));
+    try {
+      const targetParent = join(dir, "real-parent");
+      const targetSub = join(targetParent, "sub");
+      mkdirSync(targetSub, { recursive: true });
+      const realCfg = join(targetParent, "target.json");
+      const realPrompt = join(targetParent, "prompt.md");
+      writeFileSync(realPrompt, "Real guidance");
+      writeFileSync(join(dir, "prompt.md"), "Decoy guidance");
+      writeFileSync(
+        realCfg,
+        JSON.stringify({
+          model: "openai/gpt-5.4",
+          precedentsFile: "prompt.md",
+          reviewers: [{ name: "from-real-parent", promptFile: "prompt.md" }],
+        }),
+      );
+      // Put a decoy file at the lexically normalized path `<dir>/target.json`.
+      writeFileSync(
+        join(dir, "target.json"),
+        JSON.stringify({
+          model: "anthropic/claude-opus-4-6",
+          reviewers: [{ name: "from-lexical-dir", promptFile: "prompt.md" }],
+        }),
+      );
+      symlinkSync(targetSub, join(dir, "link-sub"));
+
+      const symlinkTraversalPath = `${join(dir, "link-sub")}/../target.json`;
+      const settings = loadSettings(symlinkTraversalPath);
+      const seenPaths: string[] = [];
+      const lexicalPaths: (string | undefined)[] = [];
+      const reviewers = loadReviewers(symlinkTraversalPath, {
+        onFileRead: (absPath, _bytes, lexicalPath) => {
+          seenPaths.push(absPath);
+          lexicalPaths.push(lexicalPath);
+        },
+      });
+
+      expect(settings.model).toBe("openai/gpt-5.4");
+      expect(reviewers.map((r) => r.name)).toEqual(["from-real-parent"]);
+      expect(reviewers[0]?.guidance).toBe("Real guidance");
+      expect(settings.precedentsText).toBe("Real guidance");
+      expect(reviewers[0]?.precedentsText).toBe("Real guidance");
+      expect(readReviewerPromptFile(symlinkTraversalPath, "prompt.md")).toBe(
+        "Real guidance",
+      );
+      expect(seenPaths).toEqual([
+        realpathSync.native(realCfg),
+        realpathSync.native(realPrompt),
+      ]);
+      expect(lexicalPaths).toEqual(seenPaths);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

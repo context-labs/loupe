@@ -2,8 +2,10 @@
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   statSync,
   writeFileSync,
@@ -13,6 +15,7 @@ import {
   dirname,
   isAbsolute,
   join,
+  parse,
   relative,
   resolve,
   sep,
@@ -814,6 +817,79 @@ function checkoutDefinesAllowedProviderHosts(dirs: readonly string[]): boolean {
   return false;
 }
 
+const LINUX_PROC_FD_PATH_RE = /^\/proc\/(?:self|\d+)(?:\/task\/\d+)?\/fd\/\d+$/;
+const LINUX_PROC_PIPE_TARGET_RE = /^pipe:\[\d+\]$/;
+
+function isLinuxProcFdPipeLink(entry: string, target: string): boolean {
+  return (
+    LINUX_PROC_FD_PATH_RE.test(entry) && LINUX_PROC_PIPE_TARGET_RE.test(target)
+  );
+}
+
+function canonicalizeWorkdir(workdir: string): string | undefined {
+  const realpathFn =
+    typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+  try {
+    return realpathFn(workdir);
+  } catch {
+    return undefined;
+  }
+}
+
+function inspectSymlinkTraversal(path: string):
+  | {
+      readonly parents: readonly string[];
+      readonly isProcFdPipe: boolean;
+    }
+  | undefined {
+  const parts = (p: string) =>
+    p.slice(parse(p).root.length).split(sep === "\\" ? /[\\/]+/ : /\/+/);
+  const pending = parts(path);
+  let dir = parse(path).root || process.cwd();
+  const parents: string[] = [];
+  let isProcFdPipe = false;
+  try {
+    while (pending.length) {
+      const part = pending.shift();
+      if (!part || part === ".") continue;
+      const entry = join(dir, part);
+      const stat = lstatSync(entry);
+      if (!stat.isSymbolicLink()) {
+        if (pending.length && !stat.isDirectory()) return undefined;
+        dir = entry;
+        continue;
+      }
+      // Expand one hop at a time so neither a chain nor a later ".." can
+      // hide a link in the checkout. Bound cycles as on Linux.
+      if (parents.length >= 40) return undefined;
+      parents.push(dir);
+      const target = readlinkSync(entry);
+      // On Linux, process substitution (`<(...)`) and piped `/dev/stdin`
+      // terminate at `/proc/<pid>/fd/<n>` -> `pipe:[<ino>]`, which is a
+      // kernel pseudo-name rather than a relative filesystem path.
+      if (
+        !pending.some((p) => p && p !== ".") &&
+        isLinuxProcFdPipeLink(entry, target)
+      ) {
+        isProcFdPipe = true;
+        break;
+      }
+      dir = parse(target).root || dir;
+      pending.unshift(...parts(target));
+    }
+  } catch {
+    return undefined;
+  }
+  return { parents, isProcFdPipe };
+}
+
+/** Directories controlling each traversed link, or undefined on inspection failure. */
+export function symlinkParents(path: string): readonly string[] | undefined {
+  return inspectSymlinkTraversal(path)?.parents;
+}
+
 export function isPathInsideDir(
   dir: string,
   targetPath: string,
@@ -846,14 +922,22 @@ export function isPathInsideDir(
   let realDir: string;
   let realTarget: string;
   try {
-    realDir = realpathFn(resolvedDir);
-    realTarget = realpathFn(resolvedTarget);
+    realDir = realpathFn(dir);
+    realTarget = realpathFn(targetPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
       return false;
     }
     // Fail closed on unexpected filesystem errors (e.g. ELOOP / EACCES).
+    return true;
+  }
+
+  if (!isAbsolute(realTarget)) {
+    if (inspectSymlinkTraversal(targetPath)?.isProcFdPipe) {
+      return false;
+    }
+    // Fail closed if realpath returns an unexpected non-absolute pseudo-path.
     return true;
   }
 
@@ -1352,7 +1436,7 @@ export function formatLocalReviewText(input: {
   return lines.join("\n");
 }
 
-const program = new Command();
+export const program = new Command();
 
 program
   .name("loupe")
@@ -1513,6 +1597,11 @@ program
           opts.promptCache === false;
         const prewarmPrefixExplicit =
           cmd.getOptionValueSource("prewarmPrefix") === "cli";
+        const guidancePath = opts.config || opts.promptFile;
+        const guidanceTraversal = guidancePath
+          ? inspectSymlinkTraversal(guidancePath)
+          : { parents: [], isProcFdPipe: false };
+        const guidanceLinks = guidanceTraversal?.parents;
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
         const settings = opts.config ? loadSettings(opts.config) : {};
@@ -1568,6 +1657,8 @@ program
           : undefined;
         const token = resolveToken(opts.token);
         const octokit = makeOctokit(token, logger);
+        const canonicalWorkdir = canonicalizeWorkdir(opts.workdir);
+        const effectiveWorkdir = canonicalWorkdir ?? opts.workdir;
         const base = {
           token,
           octokit,
@@ -1575,7 +1666,7 @@ program
           repo,
           pullNumber,
           harnessName,
-          workdir: opts.workdir,
+          workdir: effectiveWorkdir,
           conventionPaths: opts.conventions
             .split(",")
             .map((p) => p.trim())
@@ -1613,8 +1704,313 @@ program
             : {}),
         };
 
+        // Resolve Git repository top-level once against canonical `--workdir`,
+        // stripping only the terminating newline so trailing spaces are preserved.
+        // If `realpath` failed (for example `/repo/file/..`), treat the checkout
+        // as unavailable rather than lexically collapsing `..`.
+        const topLevelRes = canonicalWorkdir
+          ? spawnSync(
+              "git",
+              ["-C", canonicalWorkdir, "rev-parse", "--show-toplevel"],
+              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+            )
+          : undefined;
+        const rawTopLevel =
+          topLevelRes?.status === 0
+            ? topLevelRes.stdout.replace(/\r?\n$/, "")
+            : "";
+        const canonicalTopLevel = rawTopLevel
+          ? canonicalizeWorkdir(rawTopLevel)
+          : undefined;
+        const repoRootUsable = Boolean(
+          canonicalTopLevel && existsSync(canonicalTopLevel),
+        );
+        const repoRootAbs =
+          canonicalTopLevel ?? canonicalWorkdir ?? resolve(opts.workdir);
+        const hasUnverifiedTraversal = (
+          parents: readonly string[] | undefined,
+        ) =>
+          parents === undefined ||
+          parents.some((dir) => isPathInsideDir(repoRootAbs, dir));
+        const toGitRelPath = (abs: string): string =>
+          relative(repoRootAbs, abs).split(sep).join("/");
+        // Compare in-memory loaded bytes against the committed blob at
+        // `verifiedHeadSha` (never a fresh disk read or mutable `HEAD`),
+        // allowing clean `core.autocrlf` CRLF/LF conversion on text files
+        // without running repository-defined filters.
+        const textBlobMatches = (
+          loaded: Buffer,
+          committed: Buffer,
+        ): boolean => {
+          if (loaded.equals(committed)) return true;
+          if (loaded.includes(0) || committed.includes(0)) return false;
+          return (
+            loaded.toString("utf8").replace(/\r\n/g, "\n") ===
+            committed.toString("utf8").replace(/\r\n/g, "\n")
+          );
+        };
+        const verifyLoadedBytesAtCommit = (
+          commitSha: string | undefined,
+          relGitPath: string | undefined,
+          loadedBytes: Buffer | undefined,
+        ): boolean => {
+          if (
+            !repoRootUsable ||
+            !commitSha ||
+            !relGitPath ||
+            !loadedBytes ||
+            relGitPath === ".." ||
+            relGitPath.startsWith("../")
+          ) {
+            return false;
+          }
+          const lsTree = spawnSync(
+            "git",
+            [
+              "-C",
+              repoRootAbs,
+              "--literal-pathspecs",
+              "ls-tree",
+              commitSha,
+              "--",
+              relGitPath,
+            ],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+          );
+          if (lsTree.status !== 0) return false;
+          const treeMatch = /^(100644|100755) blob ([0-9a-f]{40,64})\t/.exec(
+            lsTree.stdout.replace(/\r?\n$/, ""),
+          );
+          if (!treeMatch?.[2]) return false;
+          const committedBlob = spawnSync(
+            "git",
+            ["-C", repoRootAbs, "cat-file", "blob", treeMatch[2]],
+            { stdio: ["ignore", "pipe", "ignore"] },
+          );
+          if (
+            committedBlob.status !== 0 ||
+            !Buffer.isBuffer(committedBlob.stdout)
+          ) {
+            return false;
+          }
+          return textBlobMatches(loadedBytes, committedBlob.stdout);
+        };
+        const matchesPathInSet = (
+          p: string | undefined,
+          fileSet: ReadonlySet<string>,
+        ): boolean => {
+          if (!p || p === ".." || p.startsWith("../")) return false;
+          if (fileSet.has(p)) return true;
+          const segs = p.split("/").filter(Boolean);
+          for (let i = 1; i < segs.length; i++) {
+            if (fileSet.has(segs.slice(0, i).join("/"))) return true;
+          }
+          return false;
+        };
+        let immutableComparePromise:
+          | Promise<ReadonlySet<string> | undefined>
+          | undefined;
+        const fetchImmutableChangedSet = (
+          baseSha: string | undefined,
+          headSha: string | undefined,
+        ): Promise<ReadonlySet<string> | undefined> => {
+          if (!immutableComparePromise) {
+            immutableComparePromise = (async () => {
+              const compareApi = octokit.repos?.compareCommitsWithBasehead;
+              if (!baseSha || !headSha || typeof compareApi !== "function") {
+                return undefined;
+              }
+              try {
+                const { data: cmp } = await compareApi({
+                  owner,
+                  repo,
+                  basehead: `${baseSha}...${headSha}`,
+                });
+                if (!Array.isArray(cmp.files) || cmp.files.length >= 300) {
+                  return undefined;
+                }
+                const set = new Set<string>();
+                for (const f of cmp.files) {
+                  set.add(f.filename);
+                  if (f.previous_filename) set.add(f.previous_filename);
+                }
+                return set;
+              } catch {
+                return undefined;
+              }
+            })();
+          }
+          return immutableComparePromise;
+        };
+        const evaluateCliGuidanceUntrusted = async (params: {
+          readonly hasGuidance: boolean;
+          readonly files: readonly {
+            readonly absPath: string;
+            readonly lexicalPath?: string;
+            readonly loadedBytes: Buffer | undefined;
+          }[];
+          readonly checkoutValid: boolean;
+          readonly verifiedHeadSha: string | undefined;
+          readonly prefetchedPull:
+            | Awaited<ReturnType<typeof fetchPullContext>>
+            | undefined;
+        }): Promise<{
+          readonly untrusted: boolean;
+          readonly reason?: string;
+        }> => {
+          if (!params.hasGuidance || params.files.length === 0) {
+            return { untrusted: false };
+          }
+          if (hasUnverifiedTraversal(guidanceLinks)) {
+            return {
+              untrusted: true,
+              reason:
+                "guidance path traverses a repository symlink or could not be verified",
+            };
+          }
+          const trackedTargets = params.files.map((f) => {
+            const inRepo =
+              isPathInsideDir(repoRootAbs, f.absPath) ||
+              (f.lexicalPath !== undefined &&
+                isPathInsideDir(repoRootAbs, f.lexicalPath));
+            const rel = toGitRelPath(f.absPath);
+            return { ...f, inRepo, rel };
+          });
+          // Explicit files outside a usable repo checkout stay trusted.
+          if (repoRootUsable && trackedTargets.every((t) => !t.inRepo)) {
+            return { untrusted: false };
+          }
+          if (!repoRootUsable) {
+            return {
+              untrusted: true,
+              reason: "could not determine a trusted git repository root",
+            };
+          }
+          if (!params.checkoutValid) {
+            return {
+              untrusted: true,
+              reason:
+                "agentic checkout verification did not run or failed (for example, --no-agentic mode)",
+            };
+          }
+          if (!params.verifiedHeadSha) {
+            return {
+              untrusted: true,
+              reason: "PR head commit could not be verified",
+            };
+          }
+          if (params.prefetchedPull === undefined) {
+            return {
+              untrusted: true,
+              reason: "shared PR context prefetch was unavailable",
+            };
+          }
+          if (params.prefetchedPull.filesTruncated === true) {
+            return {
+              untrusted: true,
+              reason: "PR changed-file list was truncated",
+            };
+          }
+          if (params.prefetchedPull.headSha !== params.verifiedHeadSha) {
+            return {
+              untrusted: true,
+              reason: "checked-out commit does not match live PR head",
+            };
+          }
+          const changedSet = new Set<string>();
+          for (const file of params.prefetchedPull.files) {
+            changedSet.add(file.path);
+            if (file.previousPath) changedSet.add(file.previousPath);
+          }
+          for (const t of trackedTargets) {
+            if (!t.inRepo) continue;
+            if (
+              hasUnverifiedTraversal(symlinkParents(t.absPath)) ||
+              (t.lexicalPath !== undefined &&
+                hasUnverifiedTraversal(symlinkParents(t.lexicalPath)))
+            ) {
+              return {
+                untrusted: true,
+                reason:
+                  "guidance file path traverses a symlink or could not be verified",
+              };
+            }
+            if (!t.rel || t.rel === ".." || t.rel.startsWith("../")) {
+              return {
+                untrusted: true,
+                reason: "guidance file path is outside the git repository root",
+              };
+            }
+            if (
+              !verifyLoadedBytesAtCommit(
+                params.verifiedHeadSha,
+                t.rel,
+                t.loadedBytes,
+              )
+            ) {
+              return {
+                untrusted: true,
+                reason:
+                  "loaded guidance bytes do not match the committed file at the verified PR head",
+              };
+            }
+            if (matchesPathInSet(t.rel, changedSet)) {
+              return {
+                untrusted: true,
+                reason: "guidance file is modified by this PR",
+              };
+            }
+          }
+          const immutableSet = await fetchImmutableChangedSet(
+            params.prefetchedPull.baseSha,
+            params.prefetchedPull.headSha,
+          );
+          if (immutableSet === undefined) {
+            return {
+              untrusted: true,
+              reason:
+                "immutable base/head comparison was unavailable or incomplete",
+            };
+          }
+          if (
+            trackedTargets.some(
+              (t) => t.inRepo && matchesPathInSet(t.rel, immutableSet),
+            )
+          ) {
+            return {
+              untrusted: true,
+              reason:
+                "guidance file is modified in the immutable base/head diff",
+            };
+          }
+          return { untrusted: false };
+        };
+
         if (opts.config) {
-          let reviewers = loadReviewers(opts.config);
+          type CapturedGuidanceFile = {
+            readonly absPath: string;
+            readonly lexicalPath: string;
+            readonly loadedBytes: Buffer;
+          };
+          let capturedConfigFile: CapturedGuidanceFile | undefined;
+          const loadedGuidanceFiles = new Map<string, CapturedGuidanceFile>();
+          let reviewers = loadReviewers(opts.config, {
+            onFileRead: (absPath, bytes, lexicalPath) => {
+              const entry: CapturedGuidanceFile = {
+                absPath,
+                lexicalPath: lexicalPath ?? absPath,
+                loadedBytes: bytes,
+              };
+              if (!capturedConfigFile) capturedConfigFile = entry;
+              loadedGuidanceFiles.set(absPath, entry);
+              if (lexicalPath) loadedGuidanceFiles.set(lexicalPath, entry);
+            },
+          });
+          const configAbs = capturedConfigFile?.absPath ?? resolve(opts.config);
+          const configLexicalAbs =
+            capturedConfigFile?.lexicalPath ?? resolve(opts.config);
+          const configDir = dirname(configLexicalAbs);
+          const capturedConfigBytes = capturedConfigFile?.loadedBytes;
           const configuredReviewers = reviewers.length;
           const results: ReviewResult[] = [];
           if (opts.reviewer) {
@@ -1629,50 +2025,63 @@ program
             scopeFiltered,
           });
           const skipStaleReviewDismissal = dismissalPlan.skipPerReviewer;
-          const resolvedReviewers = reviewers.map((r) => ({
-            reviewer: r,
-            reviewerOpts: resolveCliReviewerOptions({
+          const resolvedReviewers = reviewers.map((r) => {
+            const promptLexicalAbs = r.promptFile
+              ? resolve(configDir, r.promptFile)
+              : undefined;
+            const capturedPromptFile = promptLexicalAbs
+              ? loadedGuidanceFiles.get(promptLexicalAbs)
+              : undefined;
+            const promptAbs = capturedPromptFile?.absPath ?? promptLexicalAbs;
+            const capturedPromptBytes = capturedPromptFile?.loadedBytes;
+            return {
               reviewer: r,
-              settings,
-              cli: {
-                harness: opts.harness,
-                model: opts.model,
-                reasoning: opts.reasoning,
-                profile: opts.profile,
-                dir: opts.dir,
-                maxTurns: opts.maxTurns,
-                maxComments: opts.maxComments,
-                priorComments: opts.priorComments,
-                verify: opts.verify,
-                verifyExplicit,
-                agentic: opts.agentic,
-                agenticExplicit,
-                promptCache: opts.promptCache,
-                promptCacheExplicit,
-                cacheRetention: opts.cacheRetention,
-                promptLayout: opts.promptLayout,
-                prewarmPrefix: opts.prewarmPrefix,
-                prewarmPrefixExplicit,
-                explicitEnsemble,
-                skills,
-              },
-              base: {
-                harnessName: base.harnessName,
-                model,
-                reasoning,
-                profile,
-                dirs,
-                maxTurns,
-                maxComments,
-                priorComments,
-                cacheRetention,
-                promptLayout,
-                prewarmPrefix,
-                prewarmWaitTimeoutMs: settings.prewarmWaitTimeoutMs,
-                ensembleModels,
-              },
-            }),
-          }));
+              promptAbs,
+              promptLexicalAbs,
+              capturedPromptBytes,
+              reviewerOpts: resolveCliReviewerOptions({
+                reviewer: r,
+                settings,
+                cli: {
+                  harness: opts.harness,
+                  model: opts.model,
+                  reasoning: opts.reasoning,
+                  profile: opts.profile,
+                  dir: opts.dir,
+                  maxTurns: opts.maxTurns,
+                  maxComments: opts.maxComments,
+                  priorComments: opts.priorComments,
+                  verify: opts.verify,
+                  verifyExplicit,
+                  agentic: opts.agentic,
+                  agenticExplicit,
+                  promptCache: opts.promptCache,
+                  promptCacheExplicit,
+                  cacheRetention: opts.cacheRetention,
+                  promptLayout: opts.promptLayout,
+                  prewarmPrefix: opts.prewarmPrefix,
+                  prewarmPrefixExplicit,
+                  explicitEnsemble,
+                  skills,
+                },
+                base: {
+                  harnessName: base.harnessName,
+                  model,
+                  reasoning,
+                  profile,
+                  dirs,
+                  maxTurns,
+                  maxComments,
+                  priorComments,
+                  cacheRetention,
+                  promptLayout,
+                  prewarmPrefix,
+                  prewarmWaitTimeoutMs: settings.prewarmWaitTimeoutMs,
+                  ensembleModels,
+                },
+              }),
+            };
+          });
           logger.info("Running reviewers", {
             reviewers: reviewers.map((r) => r.name),
           });
@@ -1684,7 +2093,7 @@ program
             owner,
             repo,
             pullNumber,
-            workdir: opts.workdir,
+            workdir: effectiveWorkdir,
             fetchPull: () =>
               fetchPullContext(octokit, {
                 owner,
@@ -1699,23 +2108,72 @@ program
                 );
                 return undefined;
               }),
-            entries: resolvedReviewers.map(({ reviewer: r, reviewerOpts }) => ({
-              label: r.name,
-              agentic: reviewerOpts.agentic,
-              run: (checkoutValid, verifiedHeadSha, prefetchedPull) =>
-                reviewPullRequest({
-                  ...base,
-                  ...reviewerOpts,
-                  checkoutValid,
-                  verifiedHeadSha,
-                  ...(prefetchedPull ? { prefetchedPull } : {}),
-                  ...(skipStaleReviewDismissal
-                    ? { skipStaleReviewDismissal: true }
-                    : {}),
-                  ...(scopeFiltered ? { scopeFiltered: true } : {}),
-                  logger,
-                }),
-            })),
+            entries: resolvedReviewers.map(
+              ({
+                reviewer: r,
+                promptAbs,
+                promptLexicalAbs,
+                capturedPromptBytes,
+                reviewerOpts,
+              }) => ({
+                label: r.name,
+                agentic: reviewerOpts.agentic,
+                run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+                  const guidanceFiles = [
+                    {
+                      absPath: configAbs,
+                      lexicalPath: configLexicalAbs,
+                      loadedBytes: capturedConfigBytes,
+                    },
+                    ...(promptAbs
+                      ? [
+                          {
+                            absPath: promptAbs,
+                            ...(promptLexicalAbs
+                              ? { lexicalPath: promptLexicalAbs }
+                              : {}),
+                            loadedBytes: capturedPromptBytes,
+                          },
+                        ]
+                      : []),
+                  ];
+                  const guidanceTrust = await evaluateCliGuidanceUntrusted({
+                    hasGuidance:
+                      reviewerOpts.guidance !== undefined ||
+                      (reviewerOpts.pathInstructions?.length ?? 0) > 0,
+                    files: guidanceFiles,
+                    checkoutValid,
+                    verifiedHeadSha,
+                    prefetchedPull,
+                  });
+                  if (guidanceTrust.untrusted) {
+                    logger.warn(
+                      "Custom guidance could not be verified as unmodified base-branch policy; replacing system guidance with the default prompt and fencing custom text as untrusted PR context",
+                      {
+                        reviewer: r.name,
+                        files: guidanceFiles.map((f) => f.absPath),
+                        reason: guidanceTrust.reason,
+                      },
+                    );
+                  }
+                  return reviewPullRequest({
+                    ...base,
+                    ...reviewerOpts,
+                    ...(guidanceTrust.untrusted
+                      ? { untrustedGuidance: true }
+                      : {}),
+                    checkoutValid,
+                    verifiedHeadSha,
+                    ...(prefetchedPull ? { prefetchedPull } : {}),
+                    ...(skipStaleReviewDismissal
+                      ? { skipStaleReviewDismissal: true }
+                      : {}),
+                    ...(scopeFiltered ? { scopeFiltered: true } : {}),
+                    logger,
+                  });
+                },
+              }),
+            ),
             onResult: (result, label) => {
               results.push(result);
               logger.info(`[${label}] ${formatResult(result)}`);
@@ -1748,27 +2206,144 @@ program
           return;
         }
 
+        const singlePromptAbs = opts.promptFile
+          ? guidanceTraversal?.isProcFdPipe
+            ? resolve(opts.promptFile)
+            : (() => {
+                try {
+                  return realpathSync.native(opts.promptFile);
+                } catch {
+                  return undefined;
+                }
+              })()
+          : undefined;
+        const singlePromptNeedsPullCheck = Boolean(
+          opts.promptFile &&
+          (!repoRootUsable ||
+            !singlePromptAbs ||
+            isPathInsideDir(repoRootAbs, singlePromptAbs)),
+        );
         await executeCliReview({
           octokit,
           owner,
           repo,
           pullNumber,
-          workdir: opts.workdir,
+          workdir: effectiveWorkdir,
+          ...(singlePromptNeedsPullCheck
+            ? {
+                fetchPull: () =>
+                  fetchPullContext(octokit, {
+                    owner,
+                    repo,
+                    pull_number: pullNumber,
+                  }).catch(() => undefined),
+              }
+            : {}),
           entries: [
             {
               agentic: opts.agentic,
-              run: (checkoutValid, verifiedHeadSha) =>
-                reviewPullRequest({
+              run: async (checkoutValid, verifiedHeadSha, prefetchedPull) => {
+                const resolvePromptTarget = (
+                  traversal:
+                    | ReturnType<typeof inspectSymlinkTraversal>
+                    | undefined,
+                ): string | undefined => {
+                  if (!opts.promptFile) return undefined;
+                  if (traversal?.isProcFdPipe) return resolve(opts.promptFile);
+                  try {
+                    return realpathSync.native(opts.promptFile);
+                  } catch {
+                    return undefined;
+                  }
+                };
+                const promptTraversalBeforeRead = opts.promptFile
+                  ? inspectSymlinkTraversal(opts.promptFile)
+                  : undefined;
+                const resolvedPromptBeforeRead = resolvePromptTarget(
+                  promptTraversalBeforeRead,
+                );
+                const singlePromptBytes = opts.promptFile
+                  ? readFileSync(opts.promptFile)
+                  : undefined;
+                const promptTraversalAfterRead = opts.promptFile
+                  ? inspectSymlinkTraversal(opts.promptFile)
+                  : undefined;
+                const resolvedPromptAbs = resolvePromptTarget(
+                  promptTraversalAfterRead,
+                );
+                const singlePromptLexicalAbs = opts.promptFile
+                  ? resolve(opts.promptFile)
+                  : undefined;
+                const singleGuidanceText = singlePromptBytes
+                  ? singlePromptBytes.toString("utf8")
+                  : undefined;
+                const singlePromptChanged = Boolean(
+                  opts.promptFile &&
+                  (!guidanceTraversal ||
+                    !promptTraversalBeforeRead ||
+                    !promptTraversalAfterRead ||
+                    hasUnverifiedTraversal(promptTraversalBeforeRead.parents) ||
+                    hasUnverifiedTraversal(promptTraversalAfterRead.parents) ||
+                    promptTraversalBeforeRead.isProcFdPipe !==
+                      guidanceTraversal.isProcFdPipe ||
+                    promptTraversalAfterRead.isProcFdPipe !==
+                      guidanceTraversal.isProcFdPipe ||
+                    !singlePromptAbs ||
+                    !resolvedPromptBeforeRead ||
+                    !resolvedPromptAbs ||
+                    resolvedPromptBeforeRead !== singlePromptAbs ||
+                    resolvedPromptAbs !== singlePromptAbs),
+                );
+                const guidanceTrust =
+                  opts.promptFile && !singlePromptChanged && resolvedPromptAbs
+                    ? await evaluateCliGuidanceUntrusted({
+                        hasGuidance: singleGuidanceText !== undefined,
+                        files: [
+                          {
+                            absPath: resolvedPromptAbs,
+                            ...(singlePromptLexicalAbs
+                              ? { lexicalPath: singlePromptLexicalAbs }
+                              : {}),
+                            loadedBytes: singlePromptBytes,
+                          },
+                        ],
+                        checkoutValid,
+                        verifiedHeadSha,
+                        prefetchedPull,
+                      })
+                    : opts.promptFile
+                      ? {
+                          untrusted: true,
+                          reason:
+                            "guidance path traversal or target changed before reading or could not be verified",
+                        }
+                      : { untrusted: false };
+                if (guidanceTrust.untrusted && opts.promptFile) {
+                  logger.warn(
+                    "Custom guidance could not be verified as unmodified base-branch policy; replacing system guidance with the default prompt and fencing custom text as untrusted PR context",
+                    {
+                      files: [
+                        resolvedPromptAbs ??
+                          singlePromptLexicalAbs ??
+                          opts.promptFile,
+                      ],
+                      reason: guidanceTrust.reason,
+                    },
+                  );
+                }
+                return reviewPullRequest({
                   ...base,
                   checkoutValid,
                   verifiedHeadSha,
+                  ...(prefetchedPull ? { prefetchedPull } : {}),
                   agentic: opts.agentic,
                   model,
                   reasoning,
                   profile,
-                  guidance: opts.promptFile
-                    ? readFileSync(opts.promptFile, "utf8")
-                    : undefined,
+                  guidance: singleGuidanceText,
+                  ...(guidanceTrust.untrusted
+                    ? { untrustedGuidance: true }
+                    : {}),
                   precedentsText: settings.precedentsText,
                   hotspots: settings.hotspots,
                   incidentMemoryText: settings.incidentMemoryText,
@@ -1791,7 +2366,8 @@ program
                   })(),
                   ...(scopeFiltered ? { scopeFiltered: true } : {}),
                   logger,
-                }),
+                });
+              },
             },
           ],
           onResult: (result) => {

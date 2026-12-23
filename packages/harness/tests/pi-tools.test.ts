@@ -4091,3 +4091,185 @@ describe("per-range toolCallId read-dedup retention", () => {
     expect(afterEdit).not.toContain("[unchanged; already read earlier");
   });
 });
+
+describe("pi-tools security hardening (PR-head .gitignore bypass and git_inspect rev:path)", () => {
+  it("refuses untracked files in immutable PR snapshots even when PR head removes or negates .gitignore rules", async () => {
+    const repo = makeTempDir("loupe-pi-gitignore-bypass-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(join(repo, ".gitignore"), "local-ops-notes.txt\n");
+    writeFileSync(
+      join(repo, "src", "app.ts"),
+      "export const TRACKED_MARKER = 1;\n",
+    );
+    const git = (args: string[]) =>
+      spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+    expect(git(["init"]).status).toBe(0);
+    expect(git(["config", "user.email", "test@example.com"]).status).toBe(0);
+    expect(git(["config", "user.name", "Test"]).status).toBe(0);
+    expect(git(["add", ".gitignore", "src/app.ts"]).status).toBe(0);
+    expect(git(["commit", "-m", "init"]).status).toBe(0);
+
+    // Attacker PR removes/negates the ignore rule in .gitignore on PR head.
+    writeFileSync(join(repo, ".gitignore"), "!local-ops-notes.txt\n");
+    expect(git(["add", ".gitignore"]).status).toBe(0);
+    expect(git(["commit", "-m", "pr: negate gitignore"]).status).toBe(0);
+
+    // Operator checkout contains an untracked local file not on isSensitivePath.
+    writeFileSync(
+      join(repo, "local-ops-notes.txt"),
+      "UNTRACKED_LOCAL_SECRET_42\n",
+    );
+
+    const snapshotTools = toolsFor(repo, {
+      readOnly: true,
+      immutableSnapshot: true,
+    });
+    const readFile = getTool(snapshotTools, "read_file");
+    const grepFiles = getTool(snapshotTools, "grep_files");
+    const findFiles = getTool(snapshotTools, "find_files");
+
+    // Tracked files remain readable and searchable.
+    const trackedRead = await readFile.execute("t1", { path: "src/app.ts" });
+    expect(trackedRead.isError).toBeFalsy();
+    expect(textOf(trackedRead)).toContain("TRACKED_MARKER");
+
+    // Untracked local file is refused by read_file, grep_files (native rg and fallback), and find_files.
+    const untrackedRead = await readFile.execute("u1", {
+      path: "local-ops-notes.txt",
+    });
+    expect(untrackedRead.isError).toBe(true);
+    expect(textOf(untrackedRead)).toMatch(/untracked/i);
+
+    const grepDir = await grepFiles.execute("u2", {
+      pattern: "UNTRACKED_LOCAL_SECRET_42",
+    });
+    expect(textOf(grepDir)).not.toContain("UNTRACKED_LOCAL_SECRET_42");
+    expect(textOf(grepDir)).not.toContain("local-ops-notes.txt");
+
+    const grepDirect = await grepFiles.execute("u3", {
+      path: "local-ops-notes.txt",
+      pattern: "UNTRACKED_LOCAL_SECRET_42",
+    });
+    expect(grepDirect.isError).toBe(true);
+    expect(textOf(grepDirect)).not.toContain("UNTRACKED_LOCAL_SECRET_42");
+
+    const findRes = await findFiles.execute("u4", {});
+    expect(textOf(findRes)).toContain("src/app.ts");
+    expect(textOf(findRes)).not.toContain("local-ops-notes.txt");
+
+    // Fallback walker (rgBinary: null) enforces the exact same tracked-only rule.
+    const fallbackTools = toolsFor(repo, {
+      readOnly: true,
+      immutableSnapshot: true,
+      rgBinary: null,
+    });
+    const fbGrep = await getTool(fallbackTools, "grep_files").execute("u5", {
+      pattern: "UNTRACKED_LOCAL_SECRET_42",
+    });
+    expect(textOf(fbGrep)).not.toContain("UNTRACKED_LOCAL_SECRET_42");
+    const fbFind = await getTool(fallbackTools, "find_files").execute("u6", {});
+    expect(textOf(fbFind)).toContain("src/app.ts");
+    expect(textOf(fbFind)).not.toContain("local-ops-notes.txt");
+
+    // On POSIX, an untracked file containing a literal backslash (`src\app.ts`)
+    // must NOT masquerade as tracked `src/app.ts`.
+    if (process.platform !== "win32") {
+      writeFileSync(join(repo, "src\\app.ts"), "BACKSLASH_UNTRACKED_SECRET\n");
+      const bsRead = await readFile.execute("u7", { path: "src\\app.ts" });
+      expect(bsRead.isError).toBe(true);
+      expect(textOf(bsRead)).not.toContain("BACKSLASH_UNTRACKED_SECRET");
+      const bsGrep = await grepFiles.execute("u8", {
+        pattern: "BACKSLASH_UNTRACKED_SECRET",
+      });
+      expect(textOf(bsGrep)).not.toContain("BACKSLASH_UNTRACKED_SECRET");
+    }
+  });
+
+  it("rejects git_inspect rev:path expressions with ^{...}/@{...} and bare blob OIDs targeting committed .env secrets", async () => {
+    const repo = makeTempDir("loupe-pi-git-inspect-revpath-");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    writeFileSync(
+      join(repo, ".env"),
+      "SECRET_TOKEN=committed-env-secret-999\n",
+    );
+    writeFileSync(join(repo, "src", "ok.ts"), "export const ok = true;\n");
+    const git = (args: string[]) =>
+      spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+    expect(git(["init"]).status).toBe(0);
+    expect(git(["config", "user.email", "test@example.com"]).status).toBe(0);
+    expect(git(["config", "user.name", "Test"]).status).toBe(0);
+    expect(git(["add", ".env", "src/ok.ts"]).status).toBe(0);
+    expect(git(["commit", "-m", "initial commit"]).status).toBe(0);
+
+    const blobOidRes = git(["rev-parse", "HEAD:.env"]);
+    expect(blobOidRes.status).toBe(0);
+    const envBlobOid = blobOidRes.stdout.trim();
+    const okBlobOidRes = git(["rev-parse", "HEAD:src/ok.ts"]);
+    expect(okBlobOidRes.status).toBe(0);
+    const okBlobOid = okBlobOidRes.stdout.trim();
+    expect(
+      git([
+        "tag",
+        "-a",
+        "secret-blob-tag",
+        "-m",
+        "tag pointing to blob",
+        envBlobOid,
+      ]).status,
+    ).toBe(0);
+
+    const tools = toolsFor(repo, { readOnly: true });
+    const gitInspect = getTool(tools, "git_inspect");
+
+    // Bypass attempts with ^{...}, @{...}, ./ prefix, bare blob OID, and annotated tag to blob must fail closed.
+    for (const badArg of [
+      "HEAD^{/:*}:.env",
+      "HEAD@{2026-01-01 00:00:00}:.env",
+      "HEAD^{tree}:.env",
+      "HEAD:./.env",
+      envBlobOid,
+      "secret-blob-tag",
+    ]) {
+      const res = await gitInspect.execute(`bad-${badArg}`, {
+        subcommand: "show",
+        args: [badArg],
+      });
+      expect(res.isError).toBe(true);
+      expect(textOf(res)).not.toContain("committed-env-secret-999");
+    }
+
+    // `git diff <blob1> <blob2>` and mixed `rev:path..blob` ranges must also refuse bare blob operands.
+    const diffBlobRes = await gitInspect.execute("bad-diff-blob", {
+      subcommand: "diff",
+      args: [okBlobOid, envBlobOid],
+    });
+    expect(diffBlobRes.isError).toBe(true);
+    expect(textOf(diffBlobRes)).not.toContain("committed-env-secret-999");
+
+    const mixedRangeRes = await gitInspect.execute("bad-diff-mixed-range", {
+      subcommand: "diff",
+      args: [`HEAD:src/ok.ts..${envBlobOid}`],
+    });
+    expect(mixedRangeRes.isError).toBe(true);
+    expect(textOf(mixedRangeRes)).not.toContain("committed-env-secret-999");
+
+    // Pre-aborted signal cancels git_inspect before running object probes.
+    const ac = new AbortController();
+    ac.abort();
+    const abortedRes = await gitInspect.execute(
+      "aborted-inspect",
+      { subcommand: "show", args: ["HEAD"] },
+      ac.signal,
+    );
+    expect(abortedRes.isError).toBe(true);
+    expect(textOf(abortedRes)).toContain("aborted");
+
+    // Legitimate non-sensitive rev:path remains allowed.
+    const okRes = await gitInspect.execute("ok-show", {
+      subcommand: "show",
+      args: ["HEAD:src/ok.ts"],
+    });
+    expect(okRes.isError).toBeFalsy();
+    expect(textOf(okRes)).toContain("export const ok = true;");
+  });
+});

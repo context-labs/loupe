@@ -1640,6 +1640,8 @@ export type CommonReviewRequest = {
   readonly incremental?: IncrementalConfig;
   /** Custom reviewer guidance replacing the default; contract is still appended. */
   readonly guidance?: string;
+  /** True when `guidance`/`pathInstructions` came from an untrusted PR-modified file and must be fenced. */
+  readonly untrustedGuidance?: boolean;
   /** Named reviewer profile; labels the review (e.g. "migrations"). */
   readonly reviewerName?: string;
   /** Only review changed files matching these globs (in addition to dirs). */
@@ -3765,6 +3767,7 @@ async function produceReviewCore(input: {
     const everystateAvailable = hasCheckout && hasShell && hasEverystate();
     const promptOpts = {
       guidance: req.guidance,
+      untrustedGuidance: req.untrustedGuidance,
       reasoning: req.reasoning,
       profile,
       skills,
@@ -4599,9 +4602,12 @@ async function produceReviewCore(input: {
       priorDiscussions: priorDiscussions || undefined,
       priorDiscussionsSupplement: focusPriorDiscussionsSupplement || undefined,
       promptLayout,
+      untrustedGuidance: req.untrustedGuidance,
       ...(isSharedPrefix
         ? {
-            reviewerGuidance: effectiveReviewerGuidance,
+            reviewerGuidance: req.untrustedGuidance
+              ? req.guidance?.trim()
+              : effectiveReviewerGuidance,
             reviewerProfile: profile,
             reviewerReasoning: req.reasoning,
           }
@@ -4822,9 +4828,12 @@ async function produceReviewCore(input: {
             priorDiscussionsSupplement:
               shardPriorDiscussionsSupplement || undefined,
             promptLayout,
+            untrustedGuidance: req.untrustedGuidance,
             ...(isSharedPrefix
               ? {
-                  reviewerGuidance: effectiveReviewerGuidance,
+                  reviewerGuidance: req.untrustedGuidance
+                    ? req.guidance?.trim()
+                    : effectiveReviewerGuidance,
                   reviewerProfile: profile,
                   reviewerReasoning: legReasoning,
                 }
@@ -6807,6 +6816,7 @@ async function produceReviewCore(input: {
       description: pull.description || undefined,
       pathInstructions:
         pathInstructions.length > 0 ? pathInstructions : undefined,
+      untrustedGuidance: req.untrustedGuidance,
       diffPath,
       diffLineRanges: diffPath ? diffLineRanges(promptSharedFiles) : undefined,
       workdir: hasCheckout ? req.workdir : undefined,
@@ -9840,6 +9850,7 @@ async function verifyInline(
     readonly title?: string;
     readonly description?: string;
     readonly pathInstructions?: readonly string[];
+    readonly untrustedGuidance?: boolean;
     readonly diffPath?: string;
     readonly diffLineRanges?: DiffLineRangeMap;
     readonly workdir?: string;
@@ -10064,6 +10075,7 @@ async function verifyInline(
           title: opts.title,
           description: opts.description,
           pathInstructions: opts.pathInstructions,
+          untrustedGuidance: opts.untrustedGuidance,
           diffPath: verifyAgentic ? opts.diffPath : undefined,
           diffLineRanges: verifyAgentic ? opts.diffLineRanges : undefined,
           workdir: verifyAgentic ? opts.workdir : undefined,

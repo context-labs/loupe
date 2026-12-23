@@ -11,7 +11,7 @@ name: "loupe chat"
 # main with only validated numeric IDs and the event kind.
 
 on:
-  issue_comment:
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- secret-free gatekeeper; verifies non-bot admin/maintain/write permission and same-repo PR before dispatching loupe-chat-run.yml on main
     types: [created]
   pull_request_review_comment:
     types: [created]
