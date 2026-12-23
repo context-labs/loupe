@@ -58,17 +58,21 @@ diagram — not a restatement of the diff.
 
 ```bash
 bun install
-# whip self-authenticates from its own local login — no keys to wire:
+# built-in pi harness (default, runs in-process with no CLI install):
+ANTHROPIC_API_KEY=sk-... \
+  bun run packages/action/src/cli.ts review owner/repo#123 --model anthropic/claude-sonnet-4-6
+
+# or opt in to whip (self-authenticates from its own local login):
 bun run packages/action/src/cli.ts review owner/repo#123 --harness whip
 
-# or bring a key for a hosted harness:
+# or use another external CLI harness:
 ANTHROPIC_API_KEY=sk-... \
   bun run packages/action/src/cli.ts review owner/repo#123 --harness claude
 ```
 
 Token comes from `--token`, else `GITHUB_TOKEN`, else `GH_TOKEN`, else `gh auth token`.
 
-Key flags (defaults in parens): `--harness` (whip), `--model` (flag/input -> config `model` -> `whip.defaultModel` -> `whip.models[0]` -> `moonshotai/kimi-k3.1-pro`),
+Key flags (defaults in parens): `--harness` (pi), `--model` (flag/input -> config `model` -> `pi.defaultModel` -> `pi.models[0]` -> `moonshotai/kimi-k3.1-pro`; legacy `whip.*` alias also supported),
 `--reasoning low|medium|high` (harness default; passed natively), `--profile quiet|chill|assertive` (chill),
 `--config <path>` (focused reviewers), `--reviewer <name>` (run just one),
 `--prompt-file <path>` (custom guidance), `--dir` (subdir scope), `--ensemble`
@@ -129,19 +133,20 @@ Action input / `LOUPE_*` env / CLI flag -> per-reviewer `.loupe.json` ->
 top-level `.loupe.json` -> built-in default**, so a workflow can override any
 reviewer on demand while keeping normal policy in the repo.
 
-It can also declare the **whip provider + model panel** under `whip`, so the
-workflow no longer hand-writes `~/.whip/config.json` in a CI step. loupe
-materializes it into a throwaway `WHIP_HOME` at review time (never touching a
-developer's real `~/.whip`); only the API key _value_ stays in the workflow —
-its env-var name is in the config.
+It can also declare a **custom provider + model panel** under `pi` (or the
+legacy alias `whip`), so the workflow does not need to hand-write provider
+configs in a CI step. Only the API key _value_ stays in the workflow: its
+env-var name lives in `.loupe.json`. When `harness: "whip"` is opted in, loupe
+also materializes the block into a throwaway `WHIP_HOME` at review time (never
+touching a developer's real `~/.whip`).
 
 ```json
 {
-  "harness": "whip",
+  "harness": "pi",
   "model": "moonshotai/kimi-k3.1-pro",
   "timezone": "PST",
   "dir": "packages/api",
-  "whip": {
+  "pi": {
     "provider": {
       "name": "inference-net",
       "baseUrl": "https://api.inference.net/v1",
@@ -154,9 +159,10 @@ its env-var name is in the config.
 ```
 
 With that, the whole workflow is just: checkout -> (install `claude` or `codex`
-if used; `whip` is downloaded and SHA-256-verified automatically in CI, and `pi`
-runs in-process) -> `context-labs/loupe@v0` with `config: .loupe.json` and the
-secret in `env`. See Variant D in `examples/review.example.yml`.
+if used; `pi` is the default and runs in-process, and `whip` is downloaded and
+SHA-256-verified automatically in CI) -> `context-labs/loupe@v0` with
+`config: .loupe.json` and the secret in `env`. See Variant D in
+`examples/review.example.yml`.
 
 ```bash
 loupe review owner/repo#123 --config .loupe.json
@@ -203,8 +209,8 @@ the CLI flags: `harness`, `model`, `reasoning`, `profile`, `config`, `reviewer`,
 `verify-harness`, `verify-model`, `verify-reasoning`, `full`, `max-turns`,
 `verify-command`, `verify-command-globs`, `max-comments`, `prompt-cache`,
 `cache-retention`, `prompt-layout`, `prewarm-prefix`, `prior-comments`,
-`cross-reviewer-dedup`, `streaming-publication`, `patch-id-skip`, `convention-paths`,
-`credential-providers`, `github-token`. Outputs: `status`, `verdict`,
+`cross-reviewer-dedup`, `streaming-publication`, `patch-id-skip`, `serialized-pr-lock`,
+`poll-interval-seconds`, `convention-paths`, `credential-providers`, `github-token`. Outputs: `status`, `verdict`,
 `blockers`, `warnings`, `nits`. Grant the optional `checks: write` to get a
 fail-open **Loupe Review** check run with line annotations; see
 [docs/github-action.md](docs/github-action.md#check-run).
@@ -216,7 +222,7 @@ are reviewed, conventions are read from it (`packages/api/AGENTS.md`), and the
 harness runs there:
 
 ```bash
-loupe review owner/repo#123 --harness whip --dir packages/api
+loupe review owner/repo#123 --dir packages/api
 ```
 
 In the Action, set the `dir` input (or `LOUPE_DIR`).

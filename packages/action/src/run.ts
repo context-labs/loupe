@@ -130,6 +130,10 @@ export type RunInput = {
   readonly forcePostFindings?: readonly Finding[];
   /** Optional callback receiving posted/kept inline comment metadata and REQUEST_CHANGES status. */
   readonly onPublishMeta?: (meta: PostReviewPublishMeta) => void;
+  /** Optional mutation admission gate checked right before each GitHub write inside `postReview`. */
+  readonly admitMutation?: () => boolean;
+  /** Fail closed on publishability lookup errors (used when watcher/PR-lock is active). */
+  readonly failClosedPublishability?: boolean;
   /** Optional cancellation signal forwarded to active harness runs. */
   readonly signal?: AbortSignal;
   /** Optional trace sink forwarded to every harness call this review makes. */
@@ -365,6 +369,9 @@ export async function buildRequest(input: RunInput): Promise<ReviewRequest> {
       : {}),
     ...(input.scopeFiltered ? { scopeFiltered: true } : {}),
     ...(input.commentScope ? { commentScope: input.commentScope } : {}),
+    ...(input.failClosedPublishability
+      ? { failClosedPublishability: true }
+      : {}),
     ...(input.signal ? { signal: input.signal } : {}),
     trace: input.trace,
     logger,
@@ -429,6 +436,7 @@ export async function publishReviewPullRequest(
         ? { forcePostFindings: input.forcePostFindings }
         : {}),
       ...(input.onPublishMeta ? { onPublishMeta: input.onPublishMeta } : {}),
+      ...(input.admitMutation ? { admitMutation: input.admitMutation } : {}),
     },
   );
 }

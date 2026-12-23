@@ -16,6 +16,7 @@ import {
   runReviews,
   CombinedSummaryPublicationError,
   ReviewSignalAbortError,
+  ReviewSupersededError,
   type ReviewerOutcome,
 } from "./orchestrate";
 import { handleComment } from "./respond";
@@ -96,6 +97,16 @@ function writeReviewOutputs(status: string, outputs: ReviewOutputs): void {
 
 /** Top-level failure handler: annotate, emit outputs, and fail the step. */
 export function handleMainError(err: unknown): void {
+  if (err instanceof ReviewSupersededError) {
+    const status = err.reason === "pr-closed" ? "pr-closed" : "superseded";
+    logger.info("loupe stopped early after PR state change", {
+      reason: err.reason,
+      status,
+    });
+    writeReviewOutputs(status, SKIPPED_OUTPUTS);
+    process.exitCode = 0;
+    return;
+  }
   if (err instanceof ReviewSignalAbortError) {
     logger.warn("loupe cancelled by termination signal", {
       signal: err.signal,

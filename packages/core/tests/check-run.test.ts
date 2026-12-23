@@ -14,6 +14,7 @@ import {
   formatCheckRunName,
   MAX_CHECK_RUN_ANNOTATIONS,
   publishReviewCheckRun,
+  reconcileOrphanedInProgressCheckRuns,
   type CheckRunAggregate,
   type CheckRunReviewerOutcome,
   type CheckRunReviewerResult,
@@ -1363,5 +1364,214 @@ describe("degraded coverage and in_progress check-run lifecycle", () => {
       }),
     );
     expect(createFinal).not.toHaveBeenCalled();
+  });
+});
+
+describe("reconcileOrphanedInProgressCheckRuns", () => {
+  const OLD_SHA = "b".repeat(40);
+  const NEW_SHA = "c".repeat(40);
+  const prRef = { owner: "acme", repo: "app", pull_number: 7 };
+  const prExternalId = checkRunExternalId(undefined, prRef.pull_number);
+
+  it("cancels strictly older PR-scoped in_progress Loupe checks on prior SHAs and current head under serializedPrLock=true while never touching newer commits or other PRs", async () => {
+    const listCommits = vi.fn(async () => ({
+      data: [{ sha: OLD_SHA }, { sha: HEAD }, { sha: NEW_SHA }],
+    }));
+    const listForRef = vi.fn(async ({ ref: sha }: { ref: string }) => ({
+      data: {
+        check_runs:
+          sha === OLD_SHA
+            ? [
+                {
+                  id: 10,
+                  status: "in_progress",
+                  external_id: prExternalId,
+                  pull_requests: [{ number: 7 }],
+                },
+                {
+                  // Newer checkRunId on a prior SHA (e.g. force-push/re-run) must NOT be cancelled
+                  id: 30,
+                  status: "in_progress",
+                  external_id: prExternalId,
+                  pull_requests: [{ number: 7 }],
+                },
+                {
+                  // Shared commit on another PR (different external_id) must NOT be cancelled
+                  id: 9,
+                  status: "in_progress",
+                  external_id: checkRunExternalId(undefined, 99),
+                  pull_requests: [{ number: 99 }],
+                },
+                {
+                  // Legacy unscoped external_id with another PR in pull_requests must NOT be cancelled
+                  id: 8,
+                  status: "in_progress",
+                  external_id: CHECK_RUN_EXTERNAL_ID,
+                  pull_requests: [{ number: 99 }],
+                },
+                {
+                  id: 11,
+                  status: "in_progress",
+                  external_id: "unrelated-other-tool",
+                },
+                {
+                  id: 12,
+                  status: "completed",
+                  external_id: prExternalId,
+                },
+              ]
+            : [
+                {
+                  id: 20,
+                  status: "in_progress",
+                  external_id: prExternalId,
+                },
+                {
+                  id: 21,
+                  status: "in_progress",
+                  external_id: prExternalId,
+                },
+              ],
+      },
+    }));
+    const update = vi.fn(async () => ({ data: {} }));
+    const octokit = {
+      pulls: { listCommits },
+      checks: { listForRef, update },
+    } as unknown as Octokit;
+
+    const res = await reconcileOrphanedInProgressCheckRuns(octokit, prRef, {
+      currentHeadSha: HEAD,
+      currentCheckRunId: 21,
+      serializedPrLock: true,
+      logger: makeLogger() as unknown as Logger,
+    });
+    expect(res).toEqual({ cancelledIds: [10, 20] });
+    // Newer commit NEW_SHA pushed after HEAD must NEVER be inspected!
+    expect(listForRef).toHaveBeenCalledTimes(2);
+    expect(listForRef).toHaveBeenCalledWith(
+      expect.objectContaining({ ref: OLD_SHA }),
+    );
+    expect(listForRef).toHaveBeenCalledWith(
+      expect.objectContaining({ ref: HEAD }),
+    );
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 10,
+        status: "completed",
+        conclusion: "cancelled",
+        external_id: prExternalId,
+      }),
+    );
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check_run_id: 20,
+        status: "completed",
+        conclusion: "cancelled",
+        external_id: prExternalId,
+      }),
+    );
+  });
+
+  it("skips reconciliation completely when serializedPrLock=false so a concurrent run never cancels a live prior-head check", async () => {
+    const listCommits = vi.fn();
+    const listForRef = vi.fn();
+    const update = vi.fn();
+    const octokit = {
+      pulls: { listCommits },
+      checks: { listForRef, update },
+    } as unknown as Octokit;
+
+    const res = await reconcileOrphanedInProgressCheckRuns(octokit, prRef, {
+      currentHeadSha: HEAD,
+      currentCheckRunId: 21,
+      serializedPrLock: false,
+      logger: makeLogger() as unknown as Logger,
+    });
+    expect(res).toEqual({ cancelledIds: [] });
+    expect(listCommits).not.toHaveBeenCalled();
+    expect(listForRef).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("skips listCommits reconciliation when currentHeadSha is not found in the PR commit list (force-push/truncated page)", async () => {
+    const listCommits = vi.fn(async () => ({
+      data: [{ sha: OLD_SHA }, { sha: NEW_SHA }],
+    }));
+    const listForRef = vi.fn(async () => ({ data: { check_runs: [] } }));
+    const update = vi.fn(async () => ({ data: {} }));
+    const octokit = {
+      pulls: { listCommits },
+      checks: { listForRef, update },
+    } as unknown as Octokit;
+
+    const res = await reconcileOrphanedInProgressCheckRuns(octokit, prRef, {
+      currentHeadSha: HEAD,
+      currentCheckRunId: 21,
+      serializedPrLock: true,
+      logger: makeLogger() as unknown as Logger,
+    });
+    expect(res).toEqual({ cancelledIds: [] });
+    // listCommits skipped OLD_SHA/NEW_SHA because HEAD was absent; only HEAD itself is checked.
+    expect(listForRef).toHaveBeenCalledTimes(1);
+    expect(listForRef).toHaveBeenCalledWith(
+      expect.objectContaining({ ref: HEAD }),
+    );
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("also cancels strictly older PR-scoped in_progress runs on currentHeadSha when serializedPrLock=true", async () => {
+    const listCommits = vi.fn(async () => ({ data: [{ sha: HEAD }] }));
+    const listForRef = vi.fn(async () => ({
+      data: {
+        check_runs: [
+          { id: 19, status: "in_progress", external_id: prExternalId },
+          { id: 21, status: "in_progress", external_id: prExternalId },
+          { id: 25, status: "in_progress", external_id: prExternalId },
+        ],
+      },
+    }));
+    const update = vi.fn(async () => ({ data: {} }));
+    const octokit = {
+      pulls: { listCommits },
+      checks: { listForRef, update },
+    } as unknown as Octokit;
+
+    const res = await reconcileOrphanedInProgressCheckRuns(octokit, prRef, {
+      currentHeadSha: HEAD,
+      currentCheckRunId: 21,
+      serializedPrLock: true,
+      logger: makeLogger() as unknown as Logger,
+    });
+    expect(res).toEqual({ cancelledIds: [19] });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({ check_run_id: 19, conclusion: "cancelled" }),
+    );
+  });
+
+  it("fails open when listCommits or listForRef errors", async () => {
+    const octokit = {
+      pulls: {
+        listCommits: vi.fn(async () => {
+          throw httpError(500);
+        }),
+      },
+      checks: {
+        listForRef: vi.fn(async () => {
+          throw httpError(403);
+        }),
+        update: vi.fn(),
+      },
+    } as unknown as Octokit;
+
+    const res = await reconcileOrphanedInProgressCheckRuns(octokit, prRef, {
+      currentHeadSha: HEAD,
+      currentCheckRunId: 21,
+      serializedPrLock: true,
+      logger: makeLogger() as unknown as Logger,
+    });
+    expect(res).toEqual({ cancelledIds: [] });
   });
 });

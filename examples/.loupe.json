@@ -1,5 +1,5 @@
 {
-  "harness": "whip",
+  "harness": "pi",
   "model": "moonshotai/kimi-k3.1-pro",
   "verifyHarness": "pi",
   "verifyModel": "anthropic/claude-sonnet-4-6",
@@ -24,7 +24,7 @@
     "maxShards": 6,
     "concurrency": 3
   },
-  "whip": {
+  "pi": {
     "provider": {
       "name": "inference-net",
       "label": "Inference.net",

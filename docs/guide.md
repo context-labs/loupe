@@ -21,7 +21,7 @@
 bun install
 ```
 
-Requires [Bun](https://bun.sh) 1.5.0. The built-in `pi` harness runs in-process with no external CLI install; `claude` and `codex` must be installed on `PATH`. Locally (non-CI), `whip` (default: [whip](https://github.com/context-labs/whip)) prefers a genuine `whip` binary on `PATH` (probed with a stripped non-secret env) and falls back to the SHA-256-verified pinned release. Set `LOUPE_PINNED_WHIP_ONLY=1` or `LOUPE_PINNED_WHIP_ONLY=true` (trimmed, case-insensitive) to skip `PATH` probing and require the pinned release locally (this is always enforced in CI when `CI=true` or `GITHUB_ACTIONS=true`).
+Requires [Bun](https://bun.sh) 1.5.0. The default built-in `pi` harness runs in-process with no external CLI install; `claude` and `codex` must be installed on `PATH`. When opting in to `--harness whip` (`harness: "whip"`), locally (non-CI) [whip](https://github.com/context-labs/whip) prefers a genuine `whip` binary on `PATH` (probed with a stripped non-secret env) and falls back to the SHA-256-verified pinned release. Set `LOUPE_PINNED_WHIP_ONLY=1` or `LOUPE_PINNED_WHIP_ONLY=true` (trimmed, case-insensitive) to skip `PATH` probing and require the pinned release locally (this is always enforced in CI when `CI=true` or `GITHUB_ACTIONS=true`).
 
 ## Run a review locally
 
@@ -31,7 +31,7 @@ Agentic `review <pr>` verifies `--workdir` (default: current working directory) 
 # prerequisite for agentic review: check out the PR head SHA first
 gh pr checkout 123 # or: git fetch origin <head-ref> && git checkout <head-sha>
 
-# defaults: whip harness, model precedence (flag/input -> config model -> whip.defaultModel -> whip.models[0] -> moonshotai/kimi-k3.1-pro), harness-default reasoning effort, agentic
+# defaults: pi harness, model precedence (flag/input -> config model -> pi.defaultModel -> pi.models[0] -> moonshotai/kimi-k3.1-pro; legacy whip.* alias also supported), harness-default reasoning effort, agentic
 bun run packages/action/src/cli.ts review owner/repo#123
 
 # PR URL also works
@@ -63,7 +63,7 @@ bun run packages/action/src/cli.ts local --uncommitted --format json
 bun run packages/action/src/cli.ts local --base origin/main --config .loupe.json --reviewer code --verify-command "bun run check"
 ```
 
-Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `whip` provider blocks), `--allowed-provider-hosts <hosts>`, `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--cache-retention <none|short|long>`, `--prompt-layout <legacy|shared-prefix>`, `--prewarm-prefix`, `--no-prewarm-prefix`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
+Key `local` flags: `--base <ref>`, `--staged`, `--uncommitted`, `-w, --workdir <dir>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `pi`/`whip` provider blocks), `--allowed-provider-hosts <hosts>`, `--reviewer <name>`, `-d, --dir <dirs>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--profile <name>`, `--verify-command <cmd>`, `--no-verify`, `--cache-retention <none|short|long>`, `--prompt-layout <legacy|shared-prefix>`, `--prewarm-prefix`, `--no-prewarm-prefix`, `--no-agentic`, `--format <text|json>`, `--fail-on <blocker|warning|nit>`, `-p, --providers <spec>`, `--infisical-env`, `--infisical-project`.
 
 ## Inspect PR threads
 
@@ -126,7 +126,7 @@ bun run packages/action/src/cli.ts eval eval-dataset.jsonl \
 bun run packages/action/src/cli.ts eval eval-dataset.jsonl --predictions predictions.jsonl
 ```
 
-Flags: `--predictions <path>`, `--baseline <path>`, `--repo-dir <dir>`, `--limit <n>`, `--concurrency <n>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--verify-model <name>`, `--verify-reasoning <level>`, `--config <path>`, `--reviewer <name>`, `--profile <name>`, `--no-verify`, `--no-agentic`, `--max-turns <n>`, `--label <name>`, `--format <md|json>`, `--out <path>`, `--fail-on-regression`. `cacheRetention` (`none` | `short` | `long`) configured in `.loupe.json` (top-level or per reviewer) also applies to replayed eval runs.
+Flags: `--predictions <path>`, `--baseline <path>`, `--repo-dir <dir>`, `--limit <n>`, `--concurrency <n>`, `-H, --harness <name>` (defaults to confined `pi`; unconfined harnesses `whip`, `claude`, and `codex` are refused unless `--allow-unconfined-harness` is passed), `--allow-unconfined-harness`, `-m, --model <name>`, `-r, --reasoning <level>`, `--verify-model <name>`, `--verify-reasoning <level>`, `--config <path>` (configs resolving inside `--repo-dir`, `cwd`, or their enclosing Git checkout roots enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `pi`/`whip` provider blocks, and fail closed if Git checkout root discovery errors), `--allowed-provider-hosts <hosts>`, `--reviewer <name>`, `--profile <name>`, `--no-verify`, `--no-agentic`, `--max-turns <n>`, `--label <name>`, `--format <md|json>`, `--out <path>`, `--fail-on-regression`. `cacheRetention` (`none` | `short` | `long`) configured in `.loupe.json` (top-level or per reviewer) also applies to replayed eval runs.
 
 ## Verified auto-fix (`fix`)
 
@@ -143,7 +143,7 @@ gh pr checkout 123 # or: git fetch origin <head-ref> && git checkout <head-sha>
 bun run packages/action/src/cli.ts fix owner/repo#123 --verify-command "bun run check" --apply
 ```
 
-Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs and any `--config` path inside a `loupe fix <pr>` checkout enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `whip` provider blocks), `--allowed-provider-hosts <hosts>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--cache-retention <none|short|long>`, `--max-turns <n>` (default `20`), `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
+Flags: `--findings <path>`, `-w, --workdir <dir>`, `--verify-command <cmd>`, `--apply`, `--reviewer <name>`, `--severity <blocker|warning|nit>`, `--config <path>` (auto-detects `.loupe.json` then `.loupe/config.json`; auto-discovered configs and any `--config` path inside a `loupe fix <pr>` checkout enforce `LOUPE_ALLOWED_PROVIDER_HOSTS` / `--allowed-provider-hosts` fail-closed for `pi`/`whip` provider blocks), `--allowed-provider-hosts <hosts>`, `-H, --harness <name>`, `-m, --model <name>`, `-r, --reasoning <level>`, `--cache-retention <none|short|long>`, `--max-turns <n>` (default `20`), `--timeout-ms <n>`, `--format <text|json>`, `-p, --providers <spec>`, `-t, --token <token>`.
 
 ## Native coding-agent MCP server (`mcp`)
 
@@ -159,7 +159,7 @@ Security boundaries for `mcp` are operator-controlled at server startup only:
 
 - `-w, --workdir <dir>` (or `LOUPE_MCP_WORKDIR`, defaults to `cwd`): binds `loupe_review_local` and `loupe_hotspots` to a trusted workspace root. Caller-supplied `workdir` and `config` paths escaping this root (including `..`, absolute `config` paths, and symlinks through `.loupe.json`, `.loupe/config.json`, or `.loupe/`) are rejected.
 - `--allowed-repos <repos>` (or `LOUPE_MCP_ALLOWED_REPOS`): comma-separated GitHub `owner/repo` allow-list for `loupe_list_threads` and `loupe_scorecard`. When omitted, `loupe mcp` binds automatically to the startup workspace's GitHub `origin` git remote (`-w`/`LOUPE_MCP_WORKDIR` or `cwd`) and rejects requests for any other repository before resolving a GitHub token or calling Octokit (failing closed when started outside a GitHub git checkout). Fork checkouts targeting an upstream repository, custom SSH host aliases (e.g. `git@github.com-work:`), and `git://` remotes must pass `--allowed-repos` explicitly.
-- `--allowed-provider-hosts <hosts>` (or `LOUPE_ALLOWED_PROVIDER_HOSTS`): comma-separated allow-list required before `loupe_review_local` accepts any `.loupe.json` or `.loupe/config.json` `whip` provider block (unset/empty fails closed; embedded URL credentials, private/local addresses, and infrastructure or workstation secret `apiKeyEnv` names are rejected across `whip.provider` and `whip.providers[]`).
+- `--allowed-provider-hosts <hosts>` (or `LOUPE_ALLOWED_PROVIDER_HOSTS`): comma-separated allow-list required before `loupe_review_local` accepts any `.loupe.json` or `.loupe/config.json` `pi` (or legacy `whip`) provider block (unset/empty fails closed; embedded URL credentials, private/local addresses, and infrastructure or workstation secret `apiKeyEnv` names are rejected across `provider` and `providers[]`).
 - `--verify-command <cmd>` (or `LOUPE_VERIFY_COMMAND`): attaches a fixed type-check or lint command as ground truth for `loupe_review_local`. The default TS/JS/tsconfig/package.json file gate still applies, so the command is skipped when no scoped file matches; set a reviewer's `verifyCommand` to `false` in `.loupe.json` to opt out (see the [`verifyCommand` field](./configuration.md#reviewer-fields)). Verification commands are never accepted as MCP tool arguments.
 
 Exposed tools:
@@ -183,8 +183,8 @@ check run.
 
 | Flag                                     | Default                                         | Purpose                                                                                         |
 | ---------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `-H, --harness <name>`                   | `whip`                                          | Harness: `whip`, `pi` (in-process, no CLI install), `claude`, `codex`.                          |
-| `-m, --model <name>`                     | `whip.defaultModel` → `whip.models[0]` → `moonshotai/kimi-k3.1-pro` | Model id passed to the harness (overrides top-level/reviewer `model` in `.loupe.json`; with `pi`, supports `provider:model` or `provider/model`). |
+| `-H, --harness <name>`                   | `pi`                                            | Harness: `pi` (in-process, no CLI install), `whip`, `claude`, `codex`. Overrides top-level, per-reviewer, per-leg `ensemble[].harness`, and any configured `verifyHarness` in `.loupe.json` (leaving an unset `verifyHarness` automatic). |
+| `-m, --model <name>`                     | `pi.defaultModel` -> `pi.models[0]` -> `moonshotai/kimi-k3.1-pro` | Model id passed to the harness (overrides top-level/reviewer `model` in `.loupe.json`; legacy `whip.*` alias also supported; with `pi`, supports `provider:model` or `provider/model`). |
 | `-r, --reasoning <level>`                | harness default                                 | `low` \| `medium` \| `high`, passed to the harness natively.                                    |
 | `--prior-comments <policy>`              | `resolve`                                       | Prior inline comments on re-review: `resolve` \| `delete` \| `keep`.                            |
 | `--max-turns <n>`                        | `20` agentic (`10` headless)                    | Cap on the agentic tool loop (default `20` for `whip`/`pi` and `fix`; `10` headless safety cap). |

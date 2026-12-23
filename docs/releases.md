@@ -33,7 +33,7 @@ picks up the new code.
   advisory (`continue-on-error`) in every consuming workflow.
 
 The advisory posture still hides the exit code, but the action exposes a `status`
-output (`ok | degraded | quota | rate-limit | failed`) a workflow can branch on
+output (`ok | degraded | quota | rate-limit | superseded | pr-closed | failed`) a workflow can branch on
 (see "Branching on failure" in `github-action.md`). This makes a billing/quota
 failure or degraded review coverage machine-readable instead of a silently green job.
 
@@ -55,7 +55,7 @@ git push origin v0.11.0
 That tag push fires [`.github/workflows/release.yml`](../.github/workflows/release.yml),
 which:
 
-1. **gates** on `task check`, `task formal` (pinned `everystate`), and a clean
+1. **gates** on `main` ancestry (`git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main` in both `check` and `release`, so unmerged feature-branch commits can never publish a release or move `@v0`), `task check`, `task formal` (pinned `everystate`), and a clean
    `--production` install smoke check (with `setup-bun` caching disabled) so a
    release that would not pass PR checks never ships;
 2. **moves the major tag (`v0`)** only for stable `v<major>.<minor>.<patch>`

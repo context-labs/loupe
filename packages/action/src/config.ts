@@ -79,9 +79,9 @@ const envSchema = z.object({
     .string()
     .default("CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md"),
   LOUPE_CREDENTIAL_PROVIDERS: z.string().default("env"),
-  // Operator allow-list of permitted whip provider hosts (comma-separated).
-  // Non-empty = a repo's whip baseUrl host must be a member; empty = fail
-  // closed (refuse any repo-supplied whip provider block).
+  // Operator allow-list of permitted pi/whip provider hosts (comma-separated).
+  // Non-empty = a repo's provider baseUrl host must be a member; empty = fail
+  // closed (refuse any repo-supplied pi/whip provider block).
   LOUPE_ALLOWED_PROVIDER_HOSTS: z.string().default(""),
   LOUPE_INFISICAL_ENV: z.string().optional(),
   LOUPE_INFISICAL_PROJECT_ID: z.string().optional(),
@@ -125,6 +125,10 @@ const envSchema = z.object({
     .pipe(z.enum(["true", "false"]).optional())
     .transform((v) => (v === undefined ? undefined : v === "true")),
   LOUPE_PREWARM_WAIT_TIMEOUT_MS: optionalInput,
+  LOUPE_SERIALIZED_PR_LOCK: optionalInput
+    .pipe(z.enum(["true", "false"]).optional())
+    .transform((v) => v === "true"),
+  LOUPE_POLL_INTERVAL_SECONDS: optionalInput,
 });
 
 function asMaxTurns(v: string | undefined): number | undefined {
@@ -165,7 +169,20 @@ export function asMaxComments(v: string | undefined): number | undefined {
   return n;
 }
 
-const HARNESSES = ["whip", "pi", "claude", "codex"] as const;
+const MAX_POLL_INTERVAL_SECONDS = 86_400;
+
+function asPollIntervalSeconds(v: string | undefined): number {
+  if (v === undefined) return 15;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0 || n > MAX_POLL_INTERVAL_SECONDS) {
+    throw new Error(
+      `Invalid poll-interval-seconds "${v}". Use an integer from 0 to ${MAX_POLL_INTERVAL_SECONDS} (0 disables polling).`,
+    );
+  }
+  return n;
+}
+
+const HARNESSES = ["pi", "whip", "claude", "codex"] as const;
 const REASONING = ["low", "medium", "high"] as const;
 const PROFILES = ["quiet", "chill", "assertive"] as const;
 const PRIOR_COMMENTS = ["resolve", "delete", "keep"] as const;
@@ -195,12 +212,13 @@ function asPrewarmWaitTimeoutMs(v: string | undefined): number | undefined {
   return n;
 }
 
-function asHarnessName(v: string | undefined): HarnessName | undefined {
+function asHarnessName(
+  v: string | undefined,
+  field: "harness" | "verify-harness" = "verify-harness",
+): HarnessName | undefined {
   if (v === undefined) return undefined;
   if ((HARNESSES as readonly string[]).includes(v)) return v as HarnessName;
-  throw new Error(
-    `Invalid verify-harness "${v}". Use: ${HARNESSES.join(", ")}`,
-  );
+  throw new Error(`Invalid ${field} "${v}". Use: ${HARNESSES.join(", ")}`);
 }
 
 function asPriorComments(v: string | undefined): PriorComments | undefined {
@@ -375,6 +393,10 @@ export type Config = {
   readonly incidentMemoryText?: string;
   /** PR title regex patterns that fast-skip non-full runs. */
   readonly skipTitlePatterns?: readonly string[];
+  /** True when the workflow holds a serialized per-PR concurrency lock (`cancel-in-progress: false`). */
+  readonly serializedPrLock?: boolean;
+  /** Seconds between conditional ETag PR polls (default 15; 0 disables proactive polling). */
+  readonly pollIntervalSeconds?: number;
   readonly eventName?: string;
   readonly eventPath?: string;
 };
@@ -436,11 +458,14 @@ export function loadConfig(
     ? loadSettings(configPath, { allowedProviderHosts, logger })
     : {};
 
-  const explicitHarnessName = env.LOUPE_HARNESS;
+  const explicitHarnessName = asHarnessName(env.LOUPE_HARNESS, "harness");
   const explicitDirs = asDirs(env.LOUPE_DIR);
   const explicitModel = env.LOUPE_MODEL;
   const explicitReasoning = asReasoning(env.LOUPE_REASONING);
-  const explicitVerifyHarnessName = asHarnessName(env.LOUPE_VERIFY_HARNESS);
+  const explicitVerifyHarnessName = asHarnessName(
+    env.LOUPE_VERIFY_HARNESS,
+    "verify-harness",
+  );
   const explicitVerifyModel = env.LOUPE_VERIFY_MODEL;
   const explicitVerifyReasoning = asReasoning(env.LOUPE_VERIFY_REASONING);
   const explicitVerifyMaxTurns = asVerifyMaxTurns(env.LOUPE_VERIFY_MAX_TURNS);
@@ -563,7 +588,7 @@ export function loadConfig(
     owner,
     repo,
     pullNumber: resolvePullNumber(env.LOUPE_PR_NUMBER, eventPath),
-    harnessName: explicitHarnessName ?? file.harness ?? "whip",
+    harnessName: explicitHarnessName ?? file.harness ?? "pi",
     workdir,
     conventionPaths: env.LOUPE_CONVENTION_PATHS.split(",")
       .map((p) => p.trim())
@@ -573,8 +598,8 @@ export function loadConfig(
     model:
       explicitModel ??
       file.model ??
-      file.whip?.defaultModel ??
-      file.whip?.models[0] ??
+      (file.pi ?? file.whip)?.defaultModel ??
+      (file.pi ?? file.whip)?.models[0] ??
       "moonshotai/kimi-k3.1-pro",
     reasoning: explicitReasoning ?? file.reasoning,
     verifyHarnessName: explicitVerifyHarnessName ?? file.verifyHarness,
@@ -646,7 +671,9 @@ export function loadConfig(
     incidentMemoryFile: file.incidentMemoryFile,
     incidentMemoryText: file.incidentMemoryText,
     skipTitlePatterns: file.skipTitlePatterns,
-    whipConfig: file.whip,
+    serializedPrLock: env.LOUPE_SERIALIZED_PR_LOCK,
+    pollIntervalSeconds: asPollIntervalSeconds(env.LOUPE_POLL_INTERVAL_SECONDS),
+    whipConfig: file.pi ?? file.whip,
     eventName,
     eventPath,
   };

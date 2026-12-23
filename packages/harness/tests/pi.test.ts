@@ -394,6 +394,109 @@ describe("resolvePiModel multi-provider resolution", () => {
     ]);
   });
 
+  it("routes config-less moonshotai models to Inference.net when INFERENCE_API_KEY is set without a Moonshot key", () => {
+    const slashResolved = resolvePiModel("moonshotai/kimi-k3.1-pro", {
+      env: { INFERENCE_API_KEY: "sk-inf-fallback" },
+    });
+    expect(slashResolved.model.provider).toBe("inference-net");
+    expect(slashResolved.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(slashResolved.model.baseUrl).toBe("https://api.inference.net/v1");
+    expect(slashResolved.apiKey).toBe("sk-inf-fallback");
+
+    const colonResolved = resolvePiModel("moonshotai:kimi-k3.1-pro", {
+      env: { INFERENCE_API_KEY: "sk-inf-fallback" },
+    });
+    expect(colonResolved.model.provider).toBe("inference-net");
+    expect(colonResolved.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(colonResolved.model.baseUrl).toBe("https://api.inference.net/v1");
+    expect(colonResolved.apiKey).toBe("sk-inf-fallback");
+
+    // Undefined model spec (e.g. `loupe eval` without `--model`) also falls back
+    // to Inference.net when only INFERENCE_API_KEY is present, while built-in
+    // provider keys still win when set.
+    const undefinedResolved = resolvePiModel(undefined, {
+      env: { INFERENCE_API_KEY: "sk-inf-fallback" },
+    });
+    expect(undefinedResolved.model.provider).toBe("inference-net");
+    expect(undefinedResolved.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(undefinedResolved.model.baseUrl).toBe(
+      "https://api.inference.net/v1",
+    );
+    expect(undefinedResolved.apiKey).toBe("sk-inf-fallback");
+
+    const undefinedAnthropicWins = resolvePiModel(undefined, {
+      env: {
+        ANTHROPIC_API_KEY: "sk-ant-direct",
+        INFERENCE_API_KEY: "sk-inf-fallback",
+      },
+    });
+    expect(undefinedAnthropicWins.model.provider).toBe("anthropic");
+    expect(undefinedAnthropicWins.apiKey).toBe("sk-ant-direct");
+
+    // Undefined model spec with MOONSHOT_API_KEY (alone or alongside
+    // INFERENCE_API_KEY) resolves built-in moonshotai/kimi-k3.1-pro instead
+    // of falling through to unauthenticated Anthropic.
+    const undefinedMoonshotBoth = resolvePiModel(undefined, {
+      env: {
+        INFERENCE_API_KEY: "sk-inf-fallback",
+        MOONSHOT_API_KEY: "sk-moonshot-direct",
+      },
+    });
+    expect(undefinedMoonshotBoth.model.provider).toBe("moonshotai");
+    expect(undefinedMoonshotBoth.model.id).toBe("kimi-k3.1-pro");
+    expect(undefinedMoonshotBoth.apiKey).toBe("sk-moonshot-direct");
+
+    // Explicit config-less inference-net: and inference-net/ specs route to
+    // Inference.net using INFERENCE_API_KEY (matching legacy whip chat syntax).
+    const explicitInfColon = resolvePiModel(
+      "inference-net:moonshotai/kimi-k3.1-pro",
+      { env: { INFERENCE_API_KEY: "sk-inf-fallback" } },
+    );
+    expect(explicitInfColon.model.provider).toBe("inference-net");
+    expect(explicitInfColon.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(explicitInfColon.model.baseUrl).toBe("https://api.inference.net/v1");
+    expect(explicitInfColon.apiKey).toBe("sk-inf-fallback");
+
+    const explicitInfSlash = resolvePiModel(
+      "inference-net/moonshotai/kimi-k3.1-pro",
+      { env: { INFERENCE_API_KEY: "sk-inf-fallback" } },
+    );
+    expect(explicitInfSlash.model.provider).toBe("inference-net");
+    expect(explicitInfSlash.model.id).toBe("moonshotai/kimi-k3.1-pro");
+    expect(explicitInfSlash.model.baseUrl).toBe("https://api.inference.net/v1");
+    expect(explicitInfSlash.apiKey).toBe("sk-inf-fallback");
+
+    // When a Moonshot key is set alongside INFERENCE_API_KEY, built-in moonshotai wins.
+    const moonshotWins = resolvePiModel("moonshotai/kimi-k3.1-pro", {
+      env: {
+        INFERENCE_API_KEY: "sk-inf-fallback",
+        MOONSHOT_API_KEY: "sk-moonshot-direct",
+      },
+    });
+    expect(moonshotWins.model.provider).toBe("moonshotai");
+    expect(moonshotWins.apiKey).toBe("sk-moonshot-direct");
+
+    // When a custom provider block is configured, the configured provider wins.
+    const customConfig: WhipConfig = {
+      provider: {
+        name: "custom-gw",
+        baseUrl: "https://gw.example.com/v1",
+        apiKeyEnv: "CUSTOM_GW_KEY",
+      },
+      models: ["moonshotai/kimi-k3.1-pro"],
+    };
+    const customWins = resolvePiModel("moonshotai/kimi-k3.1-pro", {
+      env: {
+        INFERENCE_API_KEY: "sk-inf-fallback",
+        CUSTOM_GW_KEY: "sk-custom-gw",
+      },
+      whipConfig: customConfig,
+    });
+    expect(customWins.model.provider).toBe("custom-gw");
+    expect(customWins.model.baseUrl).toBe("https://gw.example.com/v1");
+    expect(customWins.apiKey).toBe("sk-custom-gw");
+  });
+
   it("throws HarnessError for an unrecognized plain model without whipConfig", () => {
     expect(() => resolvePiModel("totally-unknown-model", { env: {} })).toThrow(
       HarnessError,

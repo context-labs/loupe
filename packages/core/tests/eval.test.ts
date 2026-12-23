@@ -1143,6 +1143,7 @@ describe("runReplayEval (live git worktree replay)", () => {
       entries,
       concurrency: 2,
       harness,
+      allowUnconfinedHarness: true,
       model: "mock-model",
       verify: false,
       precedentsText: "## global\n- Always respect explicit null checks.\n",
@@ -1222,6 +1223,7 @@ describe("runReplayEval (live git worktree replay)", () => {
       entries,
       limit: 1,
       harness: failingHarness,
+      allowUnconfinedHarness: true,
       model: "mock-model",
       verify: false,
       reviewerFilter: "security",
@@ -1297,6 +1299,7 @@ describe("runReplayEval (live git worktree replay)", () => {
         }),
       ],
       harness,
+      allowUnconfinedHarness: true,
       verify: false,
       agentic: false,
       logger: makeLogger(),
@@ -1368,6 +1371,7 @@ describe("runReplayEval (live git worktree replay)", () => {
         }),
       ],
       harness,
+      allowUnconfinedHarness: true,
       configPath,
       logger: makeLogger(),
     });
@@ -1442,6 +1446,7 @@ describe("runReplayEval (live git worktree replay)", () => {
         }),
       ],
       harness,
+      allowUnconfinedHarness: true,
       configPath,
       logger: makeLogger(),
     });
@@ -1585,6 +1590,7 @@ describe("runReplayEval (live git worktree replay)", () => {
       entries,
       harness: defaultHarness,
       harnessEnv: { DEFAULT_KEY: "whip-secret" },
+      allowUnconfinedHarness: true,
       resolveHarness,
       configPath,
       logger: makeLogger(),
@@ -1612,6 +1618,7 @@ describe("runReplayEval (live git worktree replay)", () => {
         repoDir,
         entries,
         harness: defaultHarness,
+        allowUnconfinedHarness: true,
         configPath,
         logger: makeLogger(),
       }),
@@ -1715,6 +1722,7 @@ describe("runReplayEval (live git worktree replay)", () => {
         }),
       ],
       harness: piHarness,
+      allowUnconfinedHarness: true,
       resolveHarness: async (name) => {
         if (name === "whip") return { harness: whipHarness, harnessEnv: {} };
         if (name === "claude")
@@ -1735,5 +1743,167 @@ describe("runReplayEval (live git worktree replay)", () => {
     expect(report.matchedFixed).toBe(2);
     expect(report.totalFixed).toBe(2);
     expect(report.fixedRecall).toBe(1);
+  });
+
+  it("refuses unconfined harnesses by default across primary, verify, reviewer, and ensemble legs while allowing confined pi", async () => {
+    const repoDir = initGitRepo();
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(join(repoDir, "src", "calc.ts"), "export const x = 1;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "base"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoDir, "src", "calc.ts"), "export const x = 2;\n");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "head"]);
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const entries = [
+      makeEntry({
+        pr: 201,
+        baseSha,
+        headSha,
+        reviewer: "code",
+        path: "src/calc.ts",
+        line: 1,
+        outcome: "fixed",
+      }),
+    ];
+
+    const makeStub = (name: string): Harness => ({
+      name,
+      credentialKeys: [],
+      available: vi.fn(async () => true),
+      review: vi.fn(async () =>
+        JSON.stringify({
+          summary: "Clean",
+          findings: [],
+          concerns: [],
+          highlights: [],
+        }),
+      ),
+    });
+
+    const piHarness = makeStub("pi");
+    const whipHarness = makeStub("whip");
+    const claudeHarness = makeStub("claude");
+    const codexHarness = makeStub("codex");
+
+    // 1. Primary unconfined harnesses are refused fail-closed without allowUnconfinedHarness.
+    for (const h of [whipHarness, claudeHarness, codexHarness]) {
+      await expect(
+        runReplayEval({
+          repoDir,
+          entries,
+          harness: h,
+          verify: false,
+          logger: makeLogger(),
+        }),
+      ).rejects.toThrow(/refuses unconfined harness/i);
+    }
+
+    // 2. Explicit verifyHarness that is unconfined is refused fail-closed.
+    await expect(
+      runReplayEval({
+        repoDir,
+        entries,
+        harness: piHarness,
+        verifyHarness: claudeHarness,
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow(/refuses unconfined harness "claude"/i);
+
+    // 3. Config-declared reviewer harness, verifyHarness, and ensemble leg harness are refused before resolveHarness is called.
+    const resolveSpy = vi.fn(async (name: string) => ({
+      harness: makeStub(name),
+      harnessEnv: {},
+    }));
+
+    const reviewerCfg = join(repoDir, ".loupe-reviewer-unconfined.json");
+    writeFileSync(
+      reviewerCfg,
+      JSON.stringify({
+        reviewers: [{ name: "code", harness: "claude", verify: false }],
+      }),
+    );
+    await expect(
+      runReplayEval({
+        repoDir,
+        entries,
+        harness: piHarness,
+        resolveHarness: resolveSpy,
+        configPath: reviewerCfg,
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow(/refuses unconfined harness "claude"/i);
+
+    const verifyCfg = join(repoDir, ".loupe-verify-unconfined.json");
+    writeFileSync(
+      verifyCfg,
+      JSON.stringify({
+        verifyHarness: "codex",
+        reviewers: [{ name: "code", verify: true }],
+      }),
+    );
+    await expect(
+      runReplayEval({
+        repoDir,
+        entries,
+        harness: piHarness,
+        resolveHarness: resolveSpy,
+        configPath: verifyCfg,
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow(/refuses unconfined harness "codex"/i);
+
+    const ensembleCfg = join(repoDir, ".loupe-ensemble-unconfined.json");
+    writeFileSync(
+      ensembleCfg,
+      JSON.stringify({
+        reviewers: [
+          {
+            name: "code",
+            verify: false,
+            ensemble: ["model-a", { model: "model-b", harness: "whip" }],
+          },
+        ],
+      }),
+    );
+    await expect(
+      runReplayEval({
+        repoDir,
+        entries,
+        harness: piHarness,
+        resolveHarness: resolveSpy,
+        configPath: ensembleCfg,
+        logger: makeLogger(),
+      }),
+    ).rejects.toThrow(/refuses unconfined harness "whip"/i);
+    expect(resolveSpy).not.toHaveBeenCalled();
+
+    // 4. Confined `pi` succeeds by default without allowUnconfinedHarness.
+    const piReviewSpy = vi.fn(async () =>
+      JSON.stringify({
+        summary: "Clean",
+        findings: [],
+        concerns: [],
+        highlights: [],
+      }),
+    );
+    const piHarnessChecked: Harness = {
+      name: "pi",
+      credentialKeys: [],
+      available: vi.fn(async () => true),
+      review: piReviewSpy,
+    };
+    const piReport = await runReplayEval({
+      repoDir,
+      entries,
+      harness: piHarnessChecked,
+      verify: false,
+      agentic: false,
+      logger: makeLogger(),
+    });
+    expect(piReport.completedCases).toBe(1);
+    expect(piReviewSpy).toHaveBeenCalledTimes(1);
   });
 });

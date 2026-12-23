@@ -5,8 +5,11 @@ import type { Logger } from "@loupe/logger";
 
 import {
   makeOctokit,
+  replyToReviewComment,
   resolveReviewThread,
+  submitRequestChangesReview,
   updateReviewComment,
+  upsertCombinedSummary,
   withRateLimitRetry,
 } from "../src/index";
 
@@ -201,5 +204,191 @@ describe("makeOctokit throttling + retry", () => {
       }),
     ).rejects.toMatchObject({ status: 429 });
     expect(calls).toBe(1);
+  });
+
+  it("retries a short 429 on submitRequestChangesReview while admitMutation stays true, and blocks throttled replay if admitMutation flips false during backoff", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const ref = { owner: "acme", repo: "app", pull_number: 7 };
+      const headSha = "a".repeat(40);
+
+      // Case 1: admitMutation stays true -> 429 is retried and succeeds.
+      let okAttempts = 0;
+      const octokitOk = makeOctokit("tok", silentLogger);
+      const fetchOk = vi.fn(async () => {
+        okAttempts += 1;
+        if (okAttempts === 1) {
+          return Response.json(
+            { message: "API rate limit exceeded" },
+            {
+              status: 429,
+              headers: {
+                "retry-after": "1",
+                "x-ratelimit-remaining": "0",
+                "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 1),
+              },
+            },
+          );
+        }
+        return Response.json({ id: 901 }, { status: 200 });
+      });
+      octokitOk.hook.before("request", (options) => {
+        options.request.fetch = fetchOk;
+      });
+      const createdIds: number[] = [];
+      const retryPromise = submitRequestChangesReview(
+        octokitOk,
+        ref,
+        headSha,
+        "blocker body",
+        silentLogger,
+        (id) => createdIds.push(id),
+        undefined,
+        undefined,
+        () => true,
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await retryPromise).toBe(true);
+      expect(fetchOk).toHaveBeenCalledTimes(2);
+      expect(createdIds).toEqual([901]);
+
+      // Case 2: admitMutation flips false during 429 retry-after wait while writeSignal stays live -> replay is blocked before fetch.
+      let admitted = true;
+      const writeController = new AbortController();
+      const octokitBlocked = makeOctokit("tok", silentLogger);
+      const fetchBlocked = vi.fn(async () => {
+        setTimeout(() => {
+          admitted = false;
+        }, 50);
+        return Response.json(
+          { message: "API rate limit exceeded" },
+          {
+            status: 429,
+            headers: {
+              "retry-after": "1",
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 1),
+            },
+          },
+        );
+      });
+      octokitBlocked.hook.before("request", (options) => {
+        options.request.fetch = fetchBlocked;
+      });
+      const blockedPromise = submitRequestChangesReview(
+        octokitBlocked,
+        ref,
+        headSha,
+        "blocker body",
+        silentLogger,
+        undefined,
+        undefined,
+        writeController.signal,
+        () => admitted,
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await blockedPromise).toBe(false);
+      expect(fetchBlocked).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("blocks throttled thread reply and combined summary retries with AbortError when admission flips false during backoff", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const ref = { owner: "acme", repo: "app", pull_number: 7 };
+      const writeController = new AbortController();
+
+      // Thread reply throttled replay throws AbortError when admitMutation flips false during backoff.
+      let replyAdmitted = true;
+      const octokitReply = makeOctokit("tok", silentLogger);
+      const fetchReply = vi.fn(async () => {
+        setTimeout(() => {
+          replyAdmitted = false;
+        }, 50);
+        return Response.json(
+          { message: "API rate limit exceeded" },
+          {
+            status: 429,
+            headers: {
+              "retry-after": "1",
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 1),
+            },
+          },
+        );
+      });
+      octokitReply.hook.before("request", (options) => {
+        options.request.fetch = fetchReply;
+      });
+      const replyErr = replyToReviewComment(
+        octokitReply,
+        ref,
+        42,
+        "Verified fixed",
+        writeController.signal,
+        { admitMutation: () => replyAdmitted },
+      ).catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const caughtReplyErr = await replyErr;
+      expect(caughtReplyErr).toBeInstanceOf(Error);
+      expect((caughtReplyErr as Error).name).toBe("AbortError");
+      expect(fetchReply).toHaveBeenCalledTimes(1);
+
+      // upsertCombinedSummary re-checks admitMutation("summary") on 429 retry and blocks replay when stale.
+      let summaryAdmitted = true;
+      let summaryChecks = 0;
+      const octokitSummary = makeOctokit("tok", silentLogger);
+      const fetchSummary = vi.fn(async (url: string, init?: RequestInit) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.includes("/user")) {
+          return Response.json({ login: "loupe[bot]" }, { status: 200 });
+        }
+        if (method === "GET" && url.includes("/comments")) {
+          return Response.json([], { status: 200 });
+        }
+        setTimeout(() => {
+          summaryAdmitted = false;
+        }, 50);
+        return Response.json(
+          { message: "API rate limit exceeded" },
+          {
+            status: 429,
+            headers: {
+              "retry-after": "1",
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 1),
+            },
+          },
+        );
+      });
+      octokitSummary.hook.before("request", (options) => {
+        options.request.fetch = fetchSummary;
+      });
+      const summaryErr = upsertCombinedSummary(
+        octokitSummary,
+        ref,
+        "## Summary",
+        {
+          signal: writeController.signal,
+          admitMutation: async () => {
+            summaryChecks += 1;
+            return summaryAdmitted;
+          },
+        },
+      ).catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const caughtSummaryErr = await summaryErr;
+      expect(caughtSummaryErr).toBeInstanceOf(Error);
+      expect((caughtSummaryErr as Error).name).toBe("AbortError");
+      expect(summaryChecks).toBe(2); // Once before POST, once on throttled retry.
+      const summaryPosts = fetchSummary.mock.calls.filter(
+        ([, init]) => (init?.method ?? "GET").toUpperCase() === "POST",
+      );
+      expect(summaryPosts).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

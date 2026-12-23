@@ -1835,6 +1835,12 @@ export type ReviewRequest = CommonReviewRequest & {
    */
   readonly commentScope?: string;
   readonly scopeFiltered?: boolean;
+  /**
+   * When true, a publishability lookup error fails closed (skips publish as
+   * `head-moved`) instead of failing open. Used when a proactive PR watcher or
+   * termination latch is active.
+   */
+  readonly failClosedPublishability?: boolean;
 };
 
 export type LocalReviewRequest = CommonReviewRequest & {
@@ -2116,6 +2122,8 @@ export function reviewResultFromProduced(
 /** Options for {@link publishReview} that let a caller adjust what gets posted. */
 export type PublishOptions = {
   readonly signal?: AbortSignal;
+  /** Optional strict admission predicate (Option 1C) evaluated before each GitHub mutation. */
+  readonly admitMutation?: () => boolean;
   /** Override inline findings (e.g. after cross-reviewer dedupe). */
   readonly inline?: readonly Finding[];
   /** Override diagnostics (e.g. with crossReviewerDropped filled in). */
@@ -2513,6 +2521,7 @@ async function publishReviewDetailed(
     {
       reviewerName: produced.reviewerName,
       signal: opts?.signal,
+      ...(opts?.admitMutation ? { admitMutation: opts.admitMutation } : {}),
       ...(produced.commentScope ? { commentScope: produced.commentScope } : {}),
       headSha: produced.headSha,
       priorSha: produced.priorSha,
@@ -9395,16 +9404,27 @@ export async function runReview(req: ReviewRequest): Promise<ReviewResult> {
   // findings stay on the result for the trace; only the GitHub writes are
   // suppressed. The check itself failing open: a lookup error proceeds to post,
   // since a stale-but-correct finding is better than a silent dropped review.
+  req.signal?.throwIfAborted();
   const publishable = await checkPublishable(
     req.octokit,
     req.ref,
     produced.headSha,
   ).catch((err: unknown) => {
+    if (req.failClosedPublishability) {
+      logger.warn(
+        "Publishability check failed (fail-closed); skipping publish",
+        {
+          error: err instanceof Error ? err.message : String(err),
+        },
+      );
+      return { publishable: false, reason: "head-moved" } as const;
+    }
     logger.warn("Publishability check failed; posting anyway", {
       error: err instanceof Error ? err.message : String(err),
     });
     return { publishable: true } as const;
   });
+  req.signal?.throwIfAborted();
   if (!publishable.publishable) {
     logger.warn("Skipping publish - PR no longer safe to post onto", {
       reviewer: req.reviewerName ?? "default",

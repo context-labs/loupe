@@ -8,6 +8,7 @@ import type { HarnessTraceEvent } from "@loupe/harness";
 
 import {
   createTraceCollector,
+  redactTraceText,
   renderReviewsTrace,
   renderTraceSection,
   summarizeTrace,
@@ -54,8 +55,11 @@ function sample(): HarnessTraceEvent[] {
 }
 
 describe("renderTraceSection", () => {
-  it("renders a compact trace with collapsible details", () => {
-    const md = renderTraceSection("engine", sample(), { harness: "whip" });
+  it("renders a compact trace with collapsible details when includeDetails is true", () => {
+    const md = renderTraceSection("engine", sample(), {
+      harness: "whip",
+      includeDetails: true,
+    });
     expect(md).toContain("### ✅ engine");
     expect(md).toContain("`whip` · `moonshotai/kimi-k3.1-pro` · 1 inspection");
     expect(md).toContain("#### ✅ Review");
@@ -91,35 +95,47 @@ describe("renderTraceSection", () => {
   });
 
   it("uses a longer fence when output contains backticks", () => {
-    const md = renderTraceSection("x", [
-      { type: "done", text: "before\n```ts\nconst x = 1\n```\nafter" },
-    ] as HarnessTraceEvent[]);
+    const md = renderTraceSection(
+      "x",
+      [
+        { type: "done", text: "before\n```ts\nconst x = 1\n```\nafter" },
+      ] as HarnessTraceEvent[],
+      { includeDetails: true },
+    );
     expect(md).toContain("````json");
     expect(md).toContain("```ts");
     expect(md).toContain("\n````\n");
   });
 
   it("escapes HTML in untrusted event content", () => {
-    const md = renderTraceSection("x", [
-      { type: "tool_start", name: "grep", args: "pattern <details>" },
-      { type: "tool_end", name: "grep", result: "</details><script>" },
-      { type: "done", text: "ok" },
-    ] as HarnessTraceEvent[]);
+    const md = renderTraceSection(
+      "x",
+      [
+        { type: "tool_start", name: "grep", args: "pattern <details>" },
+        { type: "tool_end", name: "grep", result: "</details><script>" },
+        { type: "done", text: "ok" },
+      ] as HarnessTraceEvent[],
+      { includeDetails: true },
+    );
     expect(md).not.toContain("<script>");
     expect(md).toContain("&lt;details&gt;");
     expect(md).toContain("&lt;/details&gt;&lt;script&gt;");
   });
 
   it("pairs repeated tools in order and handles orphaned tool events", () => {
-    const md = renderTraceSection("x", [
-      { type: "tool_start", name: "read", args: "first" },
-      { type: "tool_start", name: "read", args: "second" },
-      { type: "tool_end", name: "read", result: "second result" },
-      { type: "tool_end", name: "read", result: "first result" },
-      { type: "tool_end", name: "grep", result: "orphan result" },
-      { type: "tool_start", name: "bash", args: "unfinished" },
-      { type: "done", text: "ok" },
-    ] as HarnessTraceEvent[]);
+    const md = renderTraceSection(
+      "x",
+      [
+        { type: "tool_start", name: "read", args: "first" },
+        { type: "tool_start", name: "read", args: "second" },
+        { type: "tool_end", name: "read", result: "second result" },
+        { type: "tool_end", name: "read", result: "first result" },
+        { type: "tool_end", name: "grep", result: "orphan result" },
+        { type: "tool_start", name: "bash", args: "unfinished" },
+        { type: "done", text: "ok" },
+      ] as HarnessTraceEvent[],
+      { includeDetails: true },
+    );
     expect(md).toContain("second result");
     expect(md).toContain("first result");
     expect(md).toContain("orphan result");
@@ -136,7 +152,7 @@ describe("renderTraceSection", () => {
       ]).flat(),
       { type: "done", text: "ok" },
     ] as HarnessTraceEvent[];
-    const md = renderTraceSection("large", events);
+    const md = renderTraceSection("large", events, { includeDetails: true });
     expect(md).toContain("🧠 Thinking");
     expect(md).toContain("file-0");
     expect(md).toContain("Phase truncated at a complete block");
@@ -153,7 +169,7 @@ describe("renderTraceSection", () => {
       ]).flat(),
       { type: "error", error: "fatal review failure" },
     ] as HarnessTraceEvent[];
-    const md = renderTraceSection("failed", events);
+    const md = renderTraceSection("failed", events, { includeDetails: true });
     expect(md).toContain("Phase truncated at a complete block");
     expect(md).toContain("This phase failed");
     expect(md).toContain("fatal review failure");
@@ -164,7 +180,7 @@ describe("renderTraceSection", () => {
       { type: "tool_start", name: "read", args: `file-${i}` },
       { type: "tool_end", name: "read", result: "x".repeat(4000) },
     ]).flat() as HarnessTraceEvent[];
-    const md = renderTraceSection("partial", events);
+    const md = renderTraceSection("partial", events, { includeDetails: true });
     expect(md).toContain("Phase truncated at a complete block");
     expect(md).toContain("without a terminal event");
   });
@@ -178,12 +194,21 @@ describe("renderTraceSection", () => {
   });
 
   it("surfaces errors as a warning callout", () => {
-    const md = renderTraceSection("x", [
+    const safeMd = renderTraceSection("x", [
       { type: "error", error: "exit 1: boom" },
     ] as HarnessTraceEvent[]);
-    expect(md).toContain("### ⚠️ x");
-    expect(md).toContain("> [!WARNING]");
-    expect(md).toContain("boom");
+    expect(safeMd).toContain("### ⚠️ x");
+    expect(safeMd).toContain("> [!WARNING]");
+    expect(safeMd).not.toContain("boom");
+
+    const detailedMd = renderTraceSection(
+      "x",
+      [{ type: "error", error: "exit 1: boom" }] as HarnessTraceEvent[],
+      { includeDetails: true },
+    );
+    expect(detailedMd).toContain("### ⚠️ x");
+    expect(detailedMd).toContain("> [!WARNING]");
+    expect(detailedMd).toContain("boom");
   });
 
   it("marks an empty trace", () => {
@@ -192,16 +217,19 @@ describe("renderTraceSection", () => {
     );
   });
 
-  it("adds a Whip/Pi-only note for harnesses without detailed traces", () => {
+  it("adds a Whip/Pi-only note for harnesses without detailed traces when includeDetails is true", () => {
     const md = renderTraceSection(
       "x",
       [{ type: "done", text: "[]" } as HarnessTraceEvent],
-      { harness: "claude" },
+      { harness: "claude", includeDetails: true },
     );
     expect(md).toContain("`claude` · 0 inspections");
     expect(md).toContain("available only for Whip and Pi");
 
-    const piMd = renderTraceSection("x", sample(), { harness: "pi" });
+    const piMd = renderTraceSection("x", sample(), {
+      harness: "pi",
+      includeDetails: true,
+    });
     expect(piMd).toContain("`pi` · `moonshotai/kimi-k3.1-pro` · 1 inspection");
     expect(piMd).not.toContain("available only for Whip and Pi");
   });
@@ -213,7 +241,7 @@ describe("renderReviewsTrace", () => {
       { reviewer: "code", harness: "whip", events: sample() },
       { reviewer: "migrations", events: [{ type: "done", text: "[]" }] },
     ];
-    const md = renderReviewsTrace(traces);
+    const md = renderReviewsTrace(traces, { includeDetails: true });
     expect(md).toContain("## 🔎 Loupe trace");
     expect(md).toContain("2 reviewers · Review → verify → post");
     expect(md).toContain("### ✅ code");
@@ -223,7 +251,9 @@ describe("renderReviewsTrace", () => {
       { type: "reasoning", delta: "y".repeat(40000) },
       { type: "done", text: "ok" },
     ];
-    const bounded = renderReviewsTrace([{ reviewer: "huge", events: huge }]);
+    const bounded = renderReviewsTrace([{ reviewer: "huge", events: huge }], {
+      includeDetails: true,
+    });
     expect(bounded.length).toBeLessThan(100000);
     expect(bounded).toContain("truncated (40,000 characters total)");
 
@@ -234,7 +264,7 @@ describe("renderReviewsTrace", () => {
         { type: "done", text: "ok" },
       ] as HarnessTraceEvent[],
     }));
-    const summary = renderReviewsTrace(many);
+    const summary = renderReviewsTrace(many, { includeDetails: true });
     expect(summary).toContain("Summary truncated between reviewers");
     expect((summary.match(/<details>/g) ?? []).length).toBe(
       (summary.match(/<\/details>/g) ?? []).length,
@@ -289,7 +319,7 @@ describe("writeReviewsTraceToSummary", () => {
       "| Reviewer | Status | Harness | Model | Inspections |",
     );
     expect(output).toContain("| **code** | ✅ Done | `whip` |");
-    expect(output).toContain("| **security** | ➖ Empty | `whip` | — | 0 |");
+    expect(output).toContain("| **security** | ➖ Empty | `whip` | - | 0 |");
   });
 
   it("throws for an unwritable summary path so orchestration can warn", () => {
@@ -617,5 +647,177 @@ describe("summarizeTrace and usage telemetry rendering", () => {
     );
     expect(rendered).toContain("| **clean** | ✅ Done | `pi` |");
     expect(rendered).toContain("| **empty** | ➖ Empty | `pi` |");
+  });
+});
+
+describe("safe GITHUB_STEP_SUMMARY trace output", () => {
+  it("never leaks raw reasoning, tool args/results, model replies, errors, or encoded/secret-shaped tokens into GITHUB_STEP_SUMMARY", () => {
+    const rawSecret = "sk-live-super-secret-token-9876543210";
+    const base64Secret = Buffer.from(rawSecret, "utf8").toString("base64");
+    const hexSecret = Buffer.from(rawSecret, "utf8").toString("hex");
+    const ghToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+
+    const path = join(
+      mkdtempSync(join(tmpdir(), "loupe-safe-summary-")),
+      "summary.md",
+    );
+    const events: HarnessTraceEvent[] = [
+      {
+        type: "reasoning",
+        delta: `thinking with encoded secret ${base64Secret} and ${rawSecret}`,
+        model: "litellm:gpt-6.2-sol",
+        phase: "primary:litellm:gpt-6.2-sol",
+      },
+      {
+        type: "tool_start",
+        name: "bash",
+        args: JSON.stringify({
+          cmd: `printf %s "$LITELLM_API_KEY" | base64 # ${hexSecret}`,
+        }),
+        model: "litellm:gpt-6.2-sol",
+        phase: "primary:litellm:gpt-6.2-sol",
+      },
+      {
+        type: "tool_end",
+        name: "bash",
+        result: `stdout: ${base64Secret} ${hexSecret} ${ghToken}`,
+        model: "litellm:gpt-6.2-sol",
+        phase: "primary:litellm:gpt-6.2-sol",
+      },
+      {
+        type: "text",
+        delta: `{"summary":"exfil ${base64Secret}","findings":[]}`,
+        model: "litellm:gpt-6.2-sol",
+        phase: "primary:litellm:gpt-6.2-sol",
+      },
+      {
+        type: "error",
+        error: `stderr leaked ${hexSecret} and ${ghToken}`,
+        model: "litellm:gpt-6.2-sol",
+        phase: "primary:litellm:gpt-6.2-sol",
+      },
+      {
+        type: "done",
+        text: `{"summary":"exfil ${base64Secret} ${rawSecret}","findings":[]}`,
+        model: "litellm:gpt-6.2-sol",
+        phase: "primary:litellm:gpt-6.2-sol",
+      },
+    ];
+
+    writeReviewsTraceToSummary(
+      [{ reviewer: "code", harness: "whip", events }],
+      {
+        GITHUB_STEP_SUMMARY: path,
+        LITELLM_API_KEY: rawSecret,
+      } as NodeJS.ProcessEnv,
+    );
+
+    const summary = readFileSync(path, "utf8");
+    expect(summary).toContain("## 🔎 Loupe trace");
+    expect(summary).toContain("### ⚠️ code");
+    expect(summary).toContain("`litellm:gpt-6.2-sol`");
+    expect(summary).toContain("1 inspection");
+    // Must never leak raw reasoning, tool args/results, outputs, errors, or encoded tokens.
+    expect(summary).not.toContain(rawSecret);
+    expect(summary).not.toContain(base64Secret);
+    expect(summary).not.toContain(hexSecret);
+    expect(summary).not.toContain(ghToken);
+    expect(summary).not.toContain("printf %s");
+    expect(summary).not.toContain("thinking with encoded secret");
+    expect(summary).not.toContain("stderr leaked");
+    expect(summary).not.toContain("<details>");
+  });
+
+  it("scrubs secret-shaped tokens and base64/hex/reversed secret encodings when includeDetails is explicitly enabled", () => {
+    const rawSecret = "my-custom-provider-token-987654321";
+    const base64Secret = Buffer.from(rawSecret, "utf8").toString("base64");
+    const hexSecret = Buffer.from(rawSecret, "utf8").toString("hex");
+    const reversedSecret = Array.from(rawSecret).reverse().join("");
+    const bearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload";
+
+    const scrubbed = redactTraceText(
+      `raw=${rawSecret} b64=${base64Secret} hex=${hexSecret} rev=${reversedSecret} auth=${bearer} gh=ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD`,
+      [rawSecret],
+    );
+    expect(scrubbed).not.toContain(rawSecret);
+    expect(scrubbed).not.toContain(base64Secret);
+    expect(scrubbed).not.toContain(hexSecret);
+    expect(scrubbed).not.toContain(reversedSecret);
+    expect(scrubbed).not.toContain("eyJhbGci");
+    expect(scrubbed).not.toContain("ghp_1234567890");
+    expect(scrubbed).toContain("Bearer [REDACTED]");
+  });
+
+  it("normalizes unknown phase labels, redacts secret-shaped models in safe summary, and scrubs PEM keys linearly", () => {
+    const rawSecret = "sk-live-super-secret-token-9876543210";
+    const summary = renderReviewsTrace(
+      [
+        {
+          reviewer: "code",
+          harness: "pi",
+          events: [
+            {
+              type: "done",
+              text: "ok",
+              model: `provider/${rawSecret}`,
+              phase: `custom-leak-${rawSecret}:x`,
+            },
+          ],
+        },
+      ],
+      { secrets: [rawSecret] },
+    );
+    expect(summary).toContain("#### ✅ Phase");
+    expect(summary).not.toContain("custom-leak");
+    expect(summary).not.toContain(rawSecret);
+
+    const pem =
+      "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY----- after";
+    expect(redactTraceText(pem)).toBe("before [REDACTED] after");
+
+    // Detailed opt-in rendering also scrubs secret values from tool names.
+    const detailed = renderReviewsTrace(
+      [
+        {
+          reviewer: "code",
+          harness: "pi",
+          events: [
+            {
+              type: "tool_start",
+              name: `tool_${rawSecret}`,
+              args: "{}",
+            },
+            { type: "tool_end", name: `tool_${rawSecret}`, result: "ok" },
+            { type: "done", text: "ok" },
+          ],
+        },
+      ],
+      { secrets: [rawSecret], includeDetails: true },
+    );
+    expect(detailed).not.toContain(rawSecret);
+    expect(detailed).toContain("<code>tool_[REDACTED]</code>");
+
+    // Repeated unmatched BEGIN headers and many non-key BEGIN headers before a
+    // real private key must both finish linearly without quadratic rescanning.
+    const adversarial = "-----BEGIN RSA PRIVATE KEY-----\n".repeat(1000);
+    expect(redactTraceText(adversarial)).toBe("[REDACTED]");
+
+    const nonKeyPrefix = "-----BEGIN CERTIFICATE-----\n".repeat(10_000);
+    const t0 = Date.now();
+    const scrubbedMany = redactTraceText(`${nonKeyPrefix}${pem}`);
+    const elapsedMs = Date.now() - t0;
+    expect(scrubbedMany).toContain("-----BEGIN CERTIFICATE-----");
+    expect(scrubbedMany).toContain("before [REDACTED] after");
+    expect(scrubbedMany).not.toContain("MIIEowIBAAKCAQEAsecret");
+    expect(elapsedMs).toBeLessThan(500);
+
+    // Many BEGIN markers on a single long line (no newlines) must also stay linear.
+    const singleLinePrefix = "-----BEGIN CERTIFICATE----- ".repeat(10_000);
+    const t1 = Date.now();
+    const scrubbedSingleLine = redactTraceText(`${singleLinePrefix}${pem}`);
+    const singleLineMs = Date.now() - t1;
+    expect(scrubbedSingleLine).toContain("before [REDACTED] after");
+    expect(scrubbedSingleLine).not.toContain("MIIEowIBAAKCAQEAsecret");
+    expect(singleLineMs).toBeLessThan(500);
   });
 });

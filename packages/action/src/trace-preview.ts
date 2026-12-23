@@ -105,7 +105,7 @@ function fixture(): ReviewerTrace[] {
 }
 
 const path = process.argv[2];
-const body = renderReviewsTrace(fixture());
+const body = renderReviewsTrace(fixture(), { includeDetails: true });
 if (path) {
   writeFileSync(path, `${body}\n`);
   console.error(`wrote review-trace preview to ${path}`);

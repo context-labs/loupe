@@ -322,6 +322,20 @@ vi.mock("../src/orchestrate", () => ({
       this.exitCode = signal === "SIGINT" ? 130 : 143;
     }
   },
+  ReviewSupersededError: class extends Error {
+    readonly reason: "head-moved" | "pr-closed";
+    readonly outcomes: readonly unknown[];
+    readonly exitCode = 0;
+    constructor(
+      reason: "head-moved" | "pr-closed",
+      outcomes: readonly unknown[] = [],
+    ) {
+      super(`Loupe review superseded (${reason})`);
+      this.name = "AbortError";
+      this.reason = reason;
+      this.outcomes = outcomes;
+    }
+  },
   skipReasonText: (r: string) => r,
 }));
 const { loadReviewers } = vi.hoisted(() => ({
@@ -5293,6 +5307,127 @@ describe("@loupe fix verify gating, @loupe fix blockers, and @loupe review delta
       pullsGet.mockImplementation(async () => defaultPr());
       listOpenLoupeFindings.mockReset();
       listOpenLoupeFindings.mockResolvedValue([]);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("sets trustedConfig on @loupe review only when initial workdir is verified on the base commit, never by event name", async () => {
+    state.merged = false;
+    state.closed = false;
+    const { root, workDir, headSha } = setupRepo();
+    const cfgDir = join(workDir, ".loupe");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ reviewers: [{ name: "code", prompt: "Review." }] }),
+    );
+    spawnSync("git", ["add", ".loupe/config.json"], { cwd: workDir });
+    spawnSync("git", ["commit", "-m", "add config"], { cwd: workDir });
+    const commitSha = spawnSync("git", ["rev-parse", "HEAD"], {
+      cwd: workDir,
+      encoding: "utf8",
+    }).stdout.trim();
+
+    runReviews.mockReset();
+    runReviews.mockResolvedValue([]);
+    try {
+      // 1) Initial workdir is NOT on base.sha (e.g. workflow checked out PR head
+      //    under issue_comment) -> trustedConfig must be false.
+      pullsGet.mockImplementation(async () => ({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: {
+            sha: "0".repeat(40),
+            repo: { full_name: "acme/app", default_branch: "main" },
+          },
+        },
+      }));
+      await handleComment(
+        {
+          ...eventConfig("@loupe review", "OWNER", "alice"),
+          workdir: workDir,
+          configPath: cfgPath,
+        },
+        logger,
+      );
+      expect(runReviews).toHaveBeenCalledTimes(1);
+      expect(
+        (runReviews.mock.calls[0]?.[2] as { trustedConfig?: boolean })
+          ?.trustedConfig,
+      ).toBe(false);
+
+      // 2) Initial workdir matches verified base.sha with clean non-symlink config
+      //    -> trustedConfig is true.
+      runReviews.mockReset();
+      runReviews.mockResolvedValue([]);
+      spawnSync("git", ["checkout", commitSha], { cwd: workDir });
+      pullsGet.mockImplementation(async () => ({
+        data: {
+          merged: false,
+          state: "open",
+          head: {
+            sha: headSha,
+            ref: "feat/test",
+            repo: { full_name: "acme/app" },
+          },
+          base: {
+            sha: commitSha,
+            repo: { full_name: "acme/app", default_branch: "main" },
+          },
+        },
+      }));
+      await handleComment(
+        {
+          ...eventConfig("@loupe review", "OWNER", "alice"),
+          workdir: workDir,
+          configPath: cfgPath,
+        },
+        logger,
+      );
+      expect(runReviews).toHaveBeenCalledTimes(1);
+      expect(
+        (runReviews.mock.calls[0]?.[2] as { trustedConfig?: boolean })
+          ?.trustedConfig,
+      ).toBe(true);
+
+      // 3) Ignored/untracked config file on disk at verified base.sha ->
+      //    must NOT be trusted because it is not a committed blob in HEAD.
+      runReviews.mockReset();
+      runReviews.mockResolvedValue([]);
+      spawnSync("git", ["checkout", commitSha], { cwd: workDir });
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(join(workDir, ".gitignore"), ".loupe/ignored.json\n");
+      const ignoredCfgPath = join(cfgDir, "ignored.json");
+      writeFileSync(
+        ignoredCfgPath,
+        JSON.stringify({
+          harness: "whip",
+          reviewers: [{ name: "code", prompt: "Review." }],
+        }),
+      );
+      await handleComment(
+        {
+          ...eventConfig("@loupe review", "OWNER", "alice"),
+          workdir: workDir,
+          configPath: ignoredCfgPath,
+        },
+        logger,
+      );
+      expect(runReviews).toHaveBeenCalledTimes(1);
+      expect(
+        (runReviews.mock.calls[0]?.[2] as { trustedConfig?: boolean })
+          ?.trustedConfig,
+      ).toBe(false);
+    } finally {
+      pullsGet.mockImplementation(async () => defaultPr());
+      runReviews.mockReset();
       rmSync(root, { recursive: true, force: true });
     }
   });

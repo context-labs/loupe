@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import {
+  basename,
   dirname,
   isAbsolute,
   join,
@@ -23,6 +24,7 @@ import {
 import {
   anchorLabel,
   analyzeRuleGraduationCandidates,
+  assertAllowedEvalHarness,
   buildReplayDatasetJsonl,
   buildScorecard,
   collectLocalDiff,
@@ -55,9 +57,11 @@ import {
   scorePredictionsJsonl,
   severityRank,
   type Concern,
+  type EnsembleLegSpec,
   type EvalReport,
   type Finding,
   type FixFindingInput,
+  type HarnessName,
   type PriorComments,
   type ProducedReview,
   type Profile,
@@ -475,6 +479,18 @@ export type CliReviewerOverrideInput = {
   };
 };
 
+function overrideEnsembleHarness(
+  models: readonly EnsembleLegSpec[] | undefined,
+  explicitHarness: string | undefined,
+): readonly EnsembleLegSpec[] | undefined {
+  if (!models || !explicitHarness) return models;
+  return models.map((leg) =>
+    typeof leg === "string" || leg.harness === undefined
+      ? leg
+      : { ...leg, harness: explicitHarness as HarnessName },
+  );
+}
+
 /**
  * Resolve effective per-reviewer options for `loupe review --config`.
  * Explicit CLI flags override reviewer and top-level `.loupe.json` defaults;
@@ -490,6 +506,9 @@ export function resolveCliReviewerOptions({
     ...new Set([...(r.skills ?? []), ...(cli.skills ?? [])]),
   ];
   const explicitDirs = asDirs(cli.dir);
+  const rawEnsemble =
+    cli.explicitEnsemble ??
+    (cli.model === undefined ? (r.ensemble ?? base.ensembleModels) : undefined);
   return {
     harnessName: cli.harness ?? r.harness ?? base.harnessName,
     reviewerName: r.name,
@@ -510,7 +529,10 @@ export function resolveCliReviewerOptions({
     verify: cli.verifyExplicit
       ? cli.verify
       : (r.verify ?? settings.verify ?? true),
-    verifyHarnessName: r.verifyHarness ?? settings.verifyHarness,
+    verifyHarnessName:
+      cli.harness && (r.verifyHarness ?? settings.verifyHarness) !== undefined
+        ? (cli.harness as HarnessName)
+        : (r.verifyHarness ?? settings.verifyHarness),
     verifyModel: r.verifyModel ?? settings.verifyModel,
     verifyReasoning: r.verifyReasoning ?? settings.verifyReasoning,
     verifyMaxTurns: r.verifyMaxTurns ?? settings.verifyMaxTurns,
@@ -523,11 +545,7 @@ export function resolveCliReviewerOptions({
     precedentsText: r.precedentsText ?? settings.precedentsText,
     hotspots: r.hotspots ?? settings.hotspots,
     incidentMemoryText: r.incidentMemoryText ?? settings.incidentMemoryText,
-    ensembleModels:
-      cli.explicitEnsemble ??
-      (cli.model === undefined
-        ? (r.ensemble ?? base.ensembleModels)
-        : undefined),
+    ensembleModels: overrideEnsembleHarness(rawEnsemble, cli.harness),
     skills: mergedSkills.length > 0 ? mergedSkills : undefined,
     maxTurns: cli.maxTurns ?? r.maxTurns ?? base.maxTurns,
     compactionMaxTokens: r.compactionMaxTokens ?? settings.compactionMaxTokens,
@@ -709,11 +727,41 @@ export async function executeCliReview(input: {
 export function resolveEvalConfigPath(
   configPath: string,
   repoDir: string,
+  cwd: string = process.cwd(),
 ): string {
   if (isAbsolute(configPath)) return configPath;
-  const fromCwd = resolve(configPath);
+  const fromCwd = resolve(cwd, configPath);
   if (existsSync(fromCwd)) return fromCwd;
   return resolve(repoDir, configPath);
+}
+
+type GitCheckoutRootResult =
+  | { readonly kind: "root"; readonly path: string }
+  | { readonly kind: "not-repo" }
+  | { readonly kind: "error" };
+
+const GIT_NOT_A_REPO_RE =
+  /not a git repository \(or any (?:of the parent directories|parent up to mount point)/i;
+
+function resolveGitCheckoutRoot(dir: string): GitCheckoutRootResult {
+  const res = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: resolve(dir),
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5_000,
+  });
+  if (!res.error && res.status === 0) {
+    const root = res.stdout.replace(/\r?\n$/, "");
+    return root.length > 0 ? { kind: "root", path: root } : { kind: "error" };
+  }
+  if (
+    !res.error &&
+    res.status === 128 &&
+    GIT_NOT_A_REPO_RE.test(res.stderr ?? "")
+  ) {
+    return { kind: "not-repo" };
+  }
+  return { kind: "error" };
 }
 
 const DOTENV_ALLOWED_HOSTS_ASSIGNMENT_RE =
@@ -992,6 +1040,116 @@ export function loadCliSettings(opts: LoadCliSettingsOptions): {
   };
 }
 
+export type LoadEvalCliSettingsOptions = {
+  readonly explicitConfig?: string;
+  readonly repoDir: string;
+  /** Working directory used to detect Bun auto-loaded `.env*` files (defaults to `process.cwd()`). */
+  readonly cwd?: string;
+  readonly allowedProviderHosts?: readonly string[];
+  readonly logger: Logger;
+};
+
+/**
+ * Load `.loupe.json` / `.loupe/config.json` settings for `loupe eval --config`.
+ * Any config resolving inside `--repo-dir` or `cwd` (or any run that supplies
+ * `--allowed-provider-hosts`) enforces fail-closed `ProviderGuard` (`WhipGuard`)
+ * with checkout `.env*` taint protection so contributor-controlled configs
+ * cannot redirect operator provider API keys to arbitrary hosts.
+ */
+export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
+  readonly configPath: string | undefined;
+  readonly settings: LoupeSettings;
+} {
+  if (!opts.explicitConfig) {
+    return { configPath: undefined, settings: {} };
+  }
+  const cwd = opts.cwd ?? process.cwd();
+  const configPath = resolveEvalConfigPath(
+    opts.explicitConfig,
+    opts.repoDir,
+    cwd,
+  );
+  const rawFromCwd = isAbsolute(opts.explicitConfig)
+    ? opts.explicitConfig
+    : `${resolve(cwd)}${sep}${opts.explicitConfig}`;
+  const rawConfigPath =
+    isAbsolute(opts.explicitConfig) || existsSync(rawFromCwd)
+      ? rawFromCwd
+      : `${resolve(opts.repoDir)}${sep}${opts.explicitConfig}`;
+  const realpathFn =
+    typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+  let resolvedConfigPath = configPath;
+  let canonicalConfigPath = configPath;
+  let canonicalizationFailed = false;
+  try {
+    canonicalConfigPath = realpathFn(rawConfigPath);
+    const parentReal = realpathFn(dirname(rawConfigPath));
+    resolvedConfigPath = join(parentReal, basename(rawConfigPath));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      canonicalizationFailed = true;
+    }
+  }
+  const checkoutDirs: string[] = [opts.repoDir, cwd];
+  let gitDiscoveryFailed = false;
+  for (const dir of [opts.repoDir, cwd]) {
+    const gitRes = resolveGitCheckoutRoot(dir);
+    if (gitRes.kind === "root") {
+      checkoutDirs.push(gitRes.path);
+    } else if (gitRes.kind === "error") {
+      gitDiscoveryFailed = true;
+    }
+  }
+  const inCheckout =
+    gitDiscoveryFailed ||
+    canonicalizationFailed ||
+    checkoutDirs.some(
+      (dir) =>
+        isPathInsideDir(dir, rawConfigPath) ||
+        isPathInsideDir(dir, configPath) ||
+        isPathInsideDir(dir, resolvedConfigPath) ||
+        isPathInsideDir(dir, canonicalConfigPath),
+    );
+  const requireProviderGuard =
+    inCheckout || opts.allowedProviderHosts !== undefined;
+  if (!requireProviderGuard) {
+    return {
+      configPath: resolvedConfigPath,
+      settings: loadSettings(resolvedConfigPath),
+    };
+  }
+
+  let allowedProviderHosts: readonly string[];
+  if (opts.allowedProviderHosts !== undefined) {
+    allowedProviderHosts = opts.allowedProviderHosts;
+  } else {
+    const envHosts = parseAllowedProviderHosts(
+      process.env.LOUPE_ALLOWED_PROVIDER_HOSTS,
+    );
+    if (
+      envHosts.length > 0 &&
+      checkoutDefinesAllowedProviderHosts(checkoutDirs)
+    ) {
+      opts.logger.warn(
+        "Ignoring LOUPE_ALLOWED_PROVIDER_HOSTS from process.env because a checkout .env* file defines it; pass --allowed-provider-hosts on the CLI instead.",
+      );
+      allowedProviderHosts = [];
+    } else {
+      allowedProviderHosts = envHosts;
+    }
+  }
+  return {
+    configPath: resolvedConfigPath,
+    settings: loadSettings(resolvedConfigPath, {
+      allowedProviderHosts,
+      logger: opts.logger,
+    }),
+  };
+}
+
 export type LocalSpec = {
   readonly label: string;
   readonly run: () => Promise<ProducedReview>;
@@ -1109,10 +1267,16 @@ export function buildLocalReviewerSpecs(params: {
               defaultHarnessName: reviewerHarnessName,
               verify,
               verifyHarnessName:
-                r.verifyHarness ?? params.settings.verifyHarness,
+                params.explicitHarness &&
+                (r.verifyHarness ?? params.settings.verifyHarness) !== undefined
+                  ? (params.explicitHarness as HarnessName)
+                  : (r.verifyHarness ?? params.settings.verifyHarness),
               ensembleModels:
                 params.explicitModel === undefined
-                  ? (r.ensemble ?? params.settings.ensemble)
+                  ? overrideEnsembleHarness(
+                      r.ensemble ?? params.settings.ensemble,
+                      params.explicitHarness,
+                    )
                   : undefined,
               cacheRetentionOverride: params.explicitCacheRetention,
               resolveOne: params.resolveOne,
@@ -1122,7 +1286,7 @@ export function buildLocalReviewerSpecs(params: {
               harness: resolved.harness,
               harnessEnv: resolved.harnessEnv,
               workdir: params.workdir,
-              whipConfig: params.settings.whip,
+              whipConfig: params.settings.pi ?? params.settings.whip,
               conventionPaths: params.conventionPaths,
               dirs: params.explicitDirs ?? r.dirs ?? params.dirs,
               reviewerName: r.name,
@@ -1283,7 +1447,7 @@ program
   .command("review")
   .description("Review a pull request and post inline comments")
   .argument("<pr>", "PR URL (github.com/owner/repo/pull/N) or owner/repo#N")
-  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option("-H, --harness <name>", "agent harness to review with (default pi)")
   .option(
     "-m, --model <name>",
     "model id for the harness (default moonshotai/kimi-k3.1-pro)",
@@ -1441,12 +1605,13 @@ program
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
         const settings = opts.config ? loadSettings(opts.config) : {};
-        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const providerConfig = settings.pi ?? settings.whip;
+        const harnessName = opts.harness ?? settings.harness ?? "pi";
         const model =
           opts.model ??
           settings.model ??
-          settings.whip?.defaultModel ??
-          settings.whip?.models[0] ??
+          providerConfig?.defaultModel ??
+          providerConfig?.models[0] ??
           "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
@@ -1513,7 +1678,10 @@ program
           dirs,
           dryRun: opts.dryRun,
           verify,
-          verifyHarnessName: settings.verifyHarness,
+          verifyHarnessName:
+            opts.harness && settings.verifyHarness !== undefined
+              ? (opts.harness as HarnessName)
+              : settings.verifyHarness,
           verifyModel: settings.verifyModel,
           verifyReasoning: settings.verifyReasoning,
           verifyMaxTurns: settings.verifyMaxTurns,
@@ -1523,14 +1691,14 @@ program
           cacheRetentionOverride: parseCacheRetention(opts.cacheRetention),
           promptLayout,
           prewarmPrefix,
-          ensembleModels,
+          ensembleModels: overrideEnsembleHarness(ensembleModels, opts.harness),
           skills,
           timezone,
           maxTurns,
           compactionMaxTokens: settings.compactionMaxTokens,
           maxComments,
           priorComments,
-          whipConfig: settings.whip,
+          whipConfig: providerConfig,
           ...(settings.commentScope
             ? { commentScope: settings.commentScope }
             : {}),
@@ -2351,7 +2519,7 @@ program
     "convention docs to enforce",
     "CLAUDE.md,AGENTS.md,.loupe.md,CONTRIBUTING.md",
   )
-  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option("-H, --harness <name>", "agent harness to review with (default pi)")
   .option(
     "-m, --model <name>",
     "model id for the harness (default moonshotai/kimi-k3.1-pro)",
@@ -2396,7 +2564,7 @@ program
   )
   .option(
     "--allowed-provider-hosts <hosts>",
-    "comma-separated allow-list of whip provider hosts for auto-discovered configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+    "comma-separated allow-list of pi/whip provider hosts for auto-discovered configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
   )
   .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
   .option("--infisical-env <env>", "Infisical environment slug")
@@ -2459,12 +2627,13 @@ program
           logger,
         });
 
-        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const providerConfig = settings.pi ?? settings.whip;
+        const harnessName = opts.harness ?? settings.harness ?? "pi";
         const model =
           opts.model ??
           settings.model ??
-          settings.whip?.defaultModel ??
-          settings.whip?.models[0] ??
+          providerConfig?.defaultModel ??
+          providerConfig?.models[0] ??
           "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
@@ -2532,7 +2701,7 @@ program
           const pending = resolveHarness({
             harnessName: name,
             providers,
-            whipConfig: settings.whip,
+            whipConfig: providerConfig,
             logger,
           });
           resolvedHarnesses.set(name, pending);
@@ -2597,7 +2766,7 @@ program
                 harness,
                 harnessEnv,
                 workdir: opts.workdir,
-                whipConfig: settings.whip,
+                whipConfig: providerConfig,
                 conventionPaths,
                 dirs,
                 agentic: opts.agentic,
@@ -2919,7 +3088,12 @@ program
   .option("--concurrency <n>", "concurrent replay cases (default 2)", (v) =>
     parsePositiveInt("--concurrency", v),
   )
-  .option("-H, --harness <name>", "agent CLI to review with (default whip)")
+  .option("-H, --harness <name>", "agent harness to review with (default pi)")
+  .option(
+    "--allow-unconfined-harness",
+    "allow shell-capable harnesses (whip, claude, codex) during replay eval (default refuses unconfined harnesses)",
+    false,
+  )
   .option("-m, --model <name>", "model id override for the eval run")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
   .option(
@@ -2931,6 +3105,10 @@ program
     "reasoning effort override for the verification pass: low|medium|high",
   )
   .option("--config <path>", "reviewer-profiles config (.loupe.json)")
+  .option(
+    "--allowed-provider-hosts <hosts>",
+    "comma-separated allow-list of pi/whip provider hosts for repo-scoped --config files (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+  )
   .option(
     "--reviewer <name>",
     "filter dataset and config to one named reviewer",
@@ -2965,11 +3143,13 @@ program
         limit?: number;
         concurrency?: number;
         harness?: string;
+        allowUnconfinedHarness: boolean;
         model?: string;
         reasoning?: string;
         verifyModel?: string;
         verifyReasoning?: string;
         config?: string;
+        allowedProviderHosts?: string;
         reviewer?: string;
         profile?: string;
         verify: boolean;
@@ -3009,13 +3189,22 @@ program
             ...(opts.label ? { label: opts.label } : {}),
           });
         } else {
-          const resolvedConfigPath = opts.config
-            ? resolveEvalConfigPath(opts.config, opts.repoDir)
-            : undefined;
-          const settings = resolvedConfigPath
-            ? loadSettings(resolvedConfigPath)
-            : {};
-          const harnessName = opts.harness ?? settings.harness ?? "whip";
+          const { configPath: resolvedConfigPath, settings } =
+            loadEvalCliSettings({
+              explicitConfig: opts.config,
+              repoDir: opts.repoDir,
+              ...(opts.allowedProviderHosts !== undefined
+                ? {
+                    allowedProviderHosts: parseAllowedProviderHosts(
+                      opts.allowedProviderHosts,
+                    ),
+                  }
+                : {}),
+              logger,
+            });
+          const providerConfig = settings.pi ?? settings.whip;
+          const harnessName = opts.harness ?? settings.harness ?? "pi";
+          assertAllowedEvalHarness(harnessName, opts.allowUnconfinedHarness);
           const providers = resolveProviders(opts.providers, {
             env: opts.infisicalEnv,
             projectId: opts.infisicalProject,
@@ -3023,7 +3212,7 @@ program
           const { harness, harnessEnv } = await resolveHarness({
             harnessName,
             providers,
-            whipConfig: settings.whip,
+            whipConfig: providerConfig,
             logger,
           });
           const verifyOverride =
@@ -3057,14 +3246,17 @@ program
             concurrency: opts.concurrency,
             harness,
             harnessEnv,
-            resolveHarness: (name) =>
-              resolveHarness({
+            allowUnconfinedHarness: opts.allowUnconfinedHarness,
+            resolveHarness: (name) => {
+              assertAllowedEvalHarness(name, opts.allowUnconfinedHarness);
+              return resolveHarness({
                 harnessName: name,
                 providers,
-                whipConfig: settings.whip,
+                whipConfig: providerConfig,
                 logger,
-              }),
-            whipConfig: settings.whip,
+              });
+            },
+            whipConfig: providerConfig,
             model: modelOverride,
             reasoning: reasoningOverride,
             verify: verifyOverride,
@@ -3148,9 +3340,9 @@ program
   .option("--severity <level>", "minimum severity to fix: blocker|warning|nit")
   .option(
     "--config <path>",
-    "optional .loupe.json or .loupe/config.json for default harness/model/whip",
+    "optional .loupe.json or .loupe/config.json for default harness/model/pi",
   )
-  .option("-H, --harness <name>", "agent CLI to fix with (default whip)")
+  .option("-H, --harness <name>", "agent harness to fix with (default pi)")
   .option("-m, --model <name>", "model id for the fix harness")
   .option("-r, --reasoning <level>", "reasoning effort: low|medium|high")
   .option(
@@ -3165,7 +3357,7 @@ program
   )
   .option(
     "--allowed-provider-hosts <hosts>",
-    "comma-separated allow-list of whip provider hosts for auto-discovered or PR-checkout configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+    "comma-separated allow-list of pi/whip provider hosts for auto-discovered or PR-checkout configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
   )
   .option("--format <format>", "output format: text|json", "text")
   .option("-p, --providers <spec>", "credential provider chain", "env,dotenv")
@@ -3277,12 +3469,13 @@ program
             : {}),
           logger,
         });
-        const harnessName = opts.harness ?? settings.harness ?? "whip";
+        const providerConfig = settings.pi ?? settings.whip;
+        const harnessName = opts.harness ?? settings.harness ?? "pi";
         const model =
           opts.model ??
           settings.model ??
-          settings.whip?.defaultModel ??
-          settings.whip?.models[0] ??
+          providerConfig?.defaultModel ??
+          providerConfig?.models[0] ??
           "moonshotai/kimi-k3.1-pro";
         const reasoningRaw = opts.reasoning ?? settings.reasoning;
         const reasoning = reasoningRaw
@@ -3299,7 +3492,7 @@ program
         const { harness, harnessEnv } = await resolveHarness({
           harnessName,
           providers,
-          whipConfig: settings.whip,
+          whipConfig: providerConfig,
           logger,
         });
 
@@ -3308,7 +3501,7 @@ program
           findings,
           harness,
           harnessEnv,
-          whipConfig: settings.whip,
+          whipConfig: providerConfig,
           model,
           reasoning,
           promptCache: settings.promptCache,
@@ -3371,7 +3564,7 @@ program
   )
   .option(
     "--allowed-provider-hosts <hosts>",
-    "Comma-separated allow-list of whip provider hosts for .loupe.json / .loupe/config.json configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
+    "Comma-separated allow-list of pi/whip provider hosts for .loupe.json / .loupe/config.json configs (falls back to LOUPE_ALLOWED_PROVIDER_HOSTS; unset fails closed)",
   )
   .option(
     "--verify-command <cmd>",

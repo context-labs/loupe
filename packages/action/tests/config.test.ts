@@ -779,4 +779,184 @@ describe("loadConfig default model with whip provider", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects arbitrary or unknown harness values in LOUPE_HARNESS", () => {
+    vi.stubEnv("GITHUB_TOKEN", "tok");
+    vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+    vi.stubEnv("LOUPE_PR_NUMBER", "7");
+    vi.stubEnv("LOUPE_HARNESS", "/bin/sh");
+    expect(() => loadConfig()).toThrow(/Invalid harness "\/bin\/sh"/);
+  });
+
+  it("parses LOUPE_SERIALIZED_PR_LOCK and LOUPE_POLL_INTERVAL_SECONDS and uses exec bun in action.yml", () => {
+    const actionYml = readFileSync(
+      join(__dirname, "..", "..", "..", "action.yml"),
+      "utf8",
+    );
+    expect(actionYml).toContain("serialized-pr-lock:");
+    expect(actionYml).toContain(
+      "LOUPE_SERIALIZED_PR_LOCK: ${{ inputs.serialized-pr-lock }}",
+    );
+    expect(actionYml).toContain("poll-interval-seconds:");
+    expect(actionYml).toContain(
+      "LOUPE_POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}",
+    );
+    expect(actionYml).toContain("exec bun run packages/action/src/main.ts");
+
+    const dir = mkdtempSync(join(tmpdir(), "loupe-cfg-superseded-"));
+    try {
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_SERIALIZED_PR_LOCK", "");
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "");
+
+      const defaults = loadConfig();
+      expect(defaults.serializedPrLock).toBe(false);
+      expect(defaults.pollIntervalSeconds).toBe(15);
+
+      vi.stubEnv("LOUPE_SERIALIZED_PR_LOCK", "true");
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "0");
+      const custom = loadConfig();
+      expect(custom.serializedPrLock).toBe(true);
+      expect(custom.pollIntervalSeconds).toBe(0);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "-1");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "1.5");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "86401");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+
+      vi.stubEnv("LOUPE_POLL_INTERVAL_SECONDS", "3000000");
+      expect(() => loadConfig()).toThrow(/Invalid poll-interval-seconds/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults harnessName to pi when omitted, leaves verifyHarnessName unset to inherit pi, and still honors explicit whip opt-in", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-default-pi-"));
+    try {
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_HARNESS", "");
+      vi.stubEnv("LOUPE_VERIFY_HARNESS", "");
+
+      const defaults = loadConfig();
+      expect(defaults.harnessName).toBe("pi");
+      expect(defaults.verifyHarnessName).toBeUndefined();
+
+      vi.stubEnv("LOUPE_HARNESS", "whip");
+      const explicitWhipEnv = loadConfig();
+      expect(explicitWhipEnv.harnessName).toBe("whip");
+
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          harness: "whip",
+          reviewers: [{ name: "code", prompt: "x" }],
+        }),
+        "utf8",
+      );
+      vi.stubEnv("LOUPE_HARNESS", "");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      const explicitWhipFile = loadConfig();
+      expect(explicitWhipFile.harnessName).toBe("whip");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports canonical pi provider config block identically to whip and enforces provider host allow-list", () => {
+    const dir = mkdtempSync(join(tmpdir(), "loupe-config-pi-block-"));
+    try {
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          pi: {
+            provider: {
+              name: "custom-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3", "zai/glm-5.3-flash"],
+            defaultModel: "zai/glm-5.3-flash",
+          },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+
+      vi.stubEnv("GITHUB_TOKEN", "ghp_test");
+      vi.stubEnv("GITHUB_REPOSITORY", "acme/app");
+      vi.stubEnv("GITHUB_WORKSPACE", dir);
+      vi.stubEnv("LOUPE_PR_NUMBER", "42");
+      vi.stubEnv("LOUPE_CONFIG", ".loupe.json");
+      vi.stubEnv("LOUPE_MODEL", "");
+      vi.stubEnv("LOUPE_HARNESS", "");
+      vi.stubEnv("LOUPE_ALLOWED_PROVIDER_HOSTS", "");
+
+      expect(() => loadConfig()).toThrow(/LOUPE_ALLOWED_PROVIDER_HOSTS/);
+
+      vi.stubEnv("LOUPE_ALLOWED_PROVIDER_HOSTS", "gw.example.com");
+      const cfg = loadConfig();
+      expect(cfg.harnessName).toBe("pi");
+      expect(cfg.model).toBe("zai/glm-5.3-flash");
+      expect(cfg.whipConfig?.provider.baseUrl).toBe(
+        "https://gw.example.com/v1",
+      );
+
+      // Falls back to pi.models[0] when defaultModel is omitted.
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          pi: {
+            provider: {
+              name: "custom-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3"],
+          },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+      expect(loadConfig().model).toBe("zai/glm-5.3");
+
+      // Rejects specifying both pi and whip simultaneously.
+      writeFileSync(
+        join(dir, ".loupe.json"),
+        JSON.stringify({
+          pi: {
+            provider: {
+              name: "custom-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3"],
+          },
+          whip: {
+            provider: {
+              name: "legacy-gw",
+              baseUrl: "https://gw.example.com/v1",
+              apiKeyEnv: "CUSTOM_API_KEY",
+            },
+            models: ["zai/glm-5.3"],
+          },
+          reviewers: [{ name: "code" }],
+        }),
+        "utf8",
+      );
+      expect(() => loadConfig()).toThrow(/cannot specify both pi and whip/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
