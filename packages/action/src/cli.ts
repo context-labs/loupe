@@ -700,11 +700,24 @@ export async function executeCliReview(input: {
 export function resolveEvalConfigPath(
   configPath: string,
   repoDir: string,
+  cwd: string = process.cwd(),
 ): string {
   if (isAbsolute(configPath)) return configPath;
-  const fromCwd = resolve(configPath);
+  const fromCwd = resolve(cwd, configPath);
   if (existsSync(fromCwd)) return fromCwd;
   return resolve(repoDir, configPath);
+}
+
+function resolveGitCheckoutRoot(dir: string): string | undefined {
+  const res = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: resolve(dir),
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+  });
+  if (res.error || res.status !== 0) return undefined;
+  const root = res.stdout.trim();
+  return root.length > 0 ? root : undefined;
 }
 
 const DOTENV_ALLOWED_HOSTS_ASSIGNMENT_RE =
@@ -926,10 +939,19 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     return { configPath: undefined, settings: {} };
   }
   const cwd = opts.cwd ?? process.cwd();
-  const configPath = resolveEvalConfigPath(opts.explicitConfig, opts.repoDir);
-  const inCheckout =
-    isPathInsideDir(opts.repoDir, configPath) ||
-    isPathInsideDir(cwd, configPath);
+  const configPath = resolveEvalConfigPath(
+    opts.explicitConfig,
+    opts.repoDir,
+    cwd,
+  );
+  const checkoutDirs: string[] = [opts.repoDir, cwd];
+  for (const dir of [opts.repoDir, cwd]) {
+    const gitRoot = resolveGitCheckoutRoot(dir);
+    if (gitRoot) checkoutDirs.push(gitRoot);
+  }
+  const inCheckout = checkoutDirs.some((dir) =>
+    isPathInsideDir(dir, configPath),
+  );
   const requireProviderGuard =
     inCheckout || opts.allowedProviderHosts !== undefined;
   if (!requireProviderGuard) {
@@ -945,7 +967,7 @@ export function loadEvalCliSettings(opts: LoadEvalCliSettingsOptions): {
     );
     if (
       envHosts.length > 0 &&
-      checkoutDefinesAllowedProviderHosts([cwd, opts.repoDir])
+      checkoutDefinesAllowedProviderHosts(checkoutDirs)
     ) {
       opts.logger.warn(
         "Ignoring LOUPE_ALLOWED_PROVIDER_HOSTS from process.env because a checkout .env* file defines it; pass --allowed-provider-hosts on the CLI instead.",
