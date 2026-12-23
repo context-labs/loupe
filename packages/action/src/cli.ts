@@ -1593,8 +1593,53 @@ program
                 const repoRootAbs = repoRootUsable
                   ? resolve(rawTopLevel)
                   : workdirAbs;
+                // Preserve literal POSIX backslashes by splitting strictly on
+                // the platform separator when building GitHub path keys.
+                const toGitRelPath = (abs: string): string =>
+                  relative(repoRootAbs, abs).split(sep).join("/");
+                const verifyTrackedBlobMatchesDisk = (
+                  relGitPath: string | undefined,
+                  absPath: string | undefined,
+                ): boolean => {
+                  if (
+                    !repoRootUsable ||
+                    !relGitPath ||
+                    !absPath ||
+                    relGitPath === ".." ||
+                    relGitPath.startsWith("../")
+                  ) {
+                    return false;
+                  }
+                  const lsTree = spawnSync(
+                    "git",
+                    ["-C", repoRootAbs, "ls-tree", "HEAD", "--", relGitPath],
+                    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+                  );
+                  if (lsTree.status !== 0) return false;
+                  const treeMatch =
+                    /^(100644|100755) blob ([0-9a-f]{40,64})\t/.exec(
+                      lsTree.stdout.replace(/\r?\n$/, ""),
+                    );
+                  if (!treeMatch?.[2]) return false;
+                  const committedBlob = spawnSync(
+                    "git",
+                    ["-C", repoRootAbs, "cat-file", "blob", treeMatch[2]],
+                    { stdio: ["ignore", "pipe", "ignore"] },
+                  );
+                  if (
+                    committedBlob.status !== 0 ||
+                    !Buffer.isBuffer(committedBlob.stdout)
+                  ) {
+                    return false;
+                  }
+                  try {
+                    return readFileSync(absPath).equals(committedBlob.stdout);
+                  } catch {
+                    return false;
+                  }
+                };
                 const configRel = configAbs
-                  ? relative(repoRootAbs, configAbs).replace(/\\/g, "/")
+                  ? toGitRelPath(configAbs)
                   : undefined;
                 const configInWorkdir = Boolean(
                   configAbs && isPathInsideDir(repoRootAbs, configAbs),
@@ -1602,13 +1647,16 @@ program
                 const configPathUnverifiable =
                   !repoRootUsable ||
                   (configInWorkdir &&
-                    (!configRel || configRel.startsWith("..")));
+                    (!configRel ||
+                      configRel === ".." ||
+                      configRel.startsWith("../") ||
+                      !verifyTrackedBlobMatchesDisk(configRel, configAbs)));
                 const promptAbs =
                   configAbs && r.promptFile
                     ? resolve(dirname(configAbs), r.promptFile)
                     : undefined;
                 const promptRel = promptAbs
-                  ? relative(repoRootAbs, promptAbs).replace(/\\/g, "/")
+                  ? toGitRelPath(promptAbs)
                   : undefined;
                 const promptInWorkdir = Boolean(
                   promptAbs && isPathInsideDir(repoRootAbs, promptAbs),
@@ -1616,7 +1664,10 @@ program
                 const promptPathUnverifiable =
                   !repoRootUsable ||
                   (promptInWorkdir &&
-                    (!promptRel || promptRel.startsWith("..")));
+                    (!promptRel ||
+                      promptRel === ".." ||
+                      promptRel.startsWith("../") ||
+                      !verifyTrackedBlobMatchesDisk(promptRel, promptAbs)));
                 const changedSet = new Set<string>();
                 for (const file of prefetchedPull?.files ?? []) {
                   changedSet.add(file.path);
@@ -1626,7 +1677,7 @@ program
                   p: string | undefined,
                   fileSet: ReadonlySet<string>,
                 ): boolean => {
-                  if (!p || p.startsWith("..")) return false;
+                  if (!p || p === ".." || p.startsWith("../")) return false;
                   if (fileSet.has(p)) return true;
                   const segs = p.split("/").filter(Boolean);
                   for (let i = 1; i < segs.length; i++) {
@@ -1638,13 +1689,12 @@ program
                   targetAbs: string | undefined,
                 ): boolean => {
                   if (!targetAbs) return false;
-                  const rel = relative(repoRootAbs, targetAbs).replace(
-                    /\\/g,
-                    "/",
-                  );
-                  if (!rel || rel.startsWith("..")) return false;
+                  const rel = relative(repoRootAbs, targetAbs);
+                  if (!rel || rel === ".." || rel.startsWith(`..${sep}`)) {
+                    return false;
+                  }
                   let cur = repoRootAbs;
-                  for (const part of rel.split("/").filter(Boolean)) {
+                  for (const part of rel.split(sep).filter(Boolean)) {
                     cur = join(cur, part);
                     try {
                       if (lstatSync(cur).isSymbolicLink()) return true;
