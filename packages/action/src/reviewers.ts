@@ -742,9 +742,9 @@ export function loadSettings(
   guard?: WhipGuard,
 ): LoupeSettings {
   const raw: unknown = JSON.parse(readFileSync(configPath, "utf8"));
+  const dir = resolveConfigDir(configPath);
   const c = configSchema.parse(raw);
   if (c.whip && guard) enforceWhipGuard(c.whip, guard);
-  const dir = resolveConfigDir(configPath);
   const topPrecedents = c.precedentsFile
     ? readPrecedentsFromConfigDir(dir, c.precedentsFile)
     : undefined;
