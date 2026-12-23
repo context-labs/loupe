@@ -1535,11 +1535,24 @@ program
                   ? resolve(opts.config)
                   : undefined;
                 const workdirAbs = resolve(opts.workdir);
+                // Resolve guidance containment and PR-relative paths against
+                // the Git repository top-level (not a scoped `--workdir`
+                // subdirectory), so root-level `--config` / `promptFile` edits
+                // are still detected when `--workdir` points to a subdir.
+                const topLevelRes = spawnSync(
+                  "git",
+                  ["-C", workdirAbs, "rev-parse", "--show-toplevel"],
+                  { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+                );
+                const repoRootAbs =
+                  topLevelRes.status === 0 && topLevelRes.stdout.trim()
+                    ? resolve(topLevelRes.stdout.trim())
+                    : workdirAbs;
                 const configRel = configAbs
-                  ? relative(workdirAbs, configAbs).replace(/\\/g, "/")
+                  ? relative(repoRootAbs, configAbs).replace(/\\/g, "/")
                   : undefined;
                 const configInWorkdir = Boolean(
-                  configAbs && isPathInsideDir(workdirAbs, configAbs),
+                  configAbs && isPathInsideDir(repoRootAbs, configAbs),
                 );
                 const configPathUnverifiable =
                   configInWorkdir && (!configRel || configRel.startsWith(".."));
@@ -1548,10 +1561,10 @@ program
                     ? resolve(dirname(configAbs), r.promptFile)
                     : undefined;
                 const promptRel = promptAbs
-                  ? relative(workdirAbs, promptAbs).replace(/\\/g, "/")
+                  ? relative(repoRootAbs, promptAbs).replace(/\\/g, "/")
                   : undefined;
                 const promptInWorkdir = Boolean(
-                  promptAbs && isPathInsideDir(workdirAbs, promptAbs),
+                  promptAbs && isPathInsideDir(repoRootAbs, promptAbs),
                 );
                 const promptPathUnverifiable =
                   promptInWorkdir && (!promptRel || promptRel.startsWith(".."));
@@ -1573,12 +1586,12 @@ program
                   targetAbs: string | undefined,
                 ): boolean => {
                   if (!targetAbs) return false;
-                  const rel = relative(workdirAbs, targetAbs).replace(
+                  const rel = relative(repoRootAbs, targetAbs).replace(
                     /\\/g,
                     "/",
                   );
                   if (!rel || rel.startsWith("..")) return false;
-                  let cur = workdirAbs;
+                  let cur = repoRootAbs;
                   for (const part of rel.split("/").filter(Boolean)) {
                     cur = join(cur, part);
                     try {
