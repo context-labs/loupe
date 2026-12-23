@@ -769,13 +769,39 @@ function checkoutDefinesAllowedProviderHosts(dirs: readonly string[]): boolean {
   return false;
 }
 
-/** Directories controlling each traversed link, or undefined on inspection failure. */
-export function symlinkParents(path: string): readonly string[] | undefined {
+const LINUX_PROC_FD_PATH_RE = /^\/proc\/(?:self|\d+)(?:\/task\/\d+)?\/fd\/\d+$/;
+const LINUX_PROC_PIPE_TARGET_RE = /^pipe:\[\d+\]$/;
+
+function isLinuxProcFdPipeLink(entry: string, target: string): boolean {
+  return (
+    LINUX_PROC_FD_PATH_RE.test(entry) && LINUX_PROC_PIPE_TARGET_RE.test(target)
+  );
+}
+
+function canonicalizeWorkdir(workdir: string): string {
+  const realpathFn =
+    typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+  try {
+    return realpathFn(workdir);
+  } catch {
+    return resolve(workdir);
+  }
+}
+
+function inspectSymlinkTraversal(path: string):
+  | {
+      readonly parents: readonly string[];
+      readonly isProcFdPipe: boolean;
+    }
+  | undefined {
   const parts = (p: string) =>
     p.slice(parse(p).root.length).split(sep === "\\" ? /[\\/]+/ : /\/+/);
   const pending = parts(path);
   let dir = parse(path).root || process.cwd();
   const parents: string[] = [];
+  let isProcFdPipe = false;
   try {
     while (pending.length) {
       const part = pending.shift();
@@ -792,13 +818,28 @@ export function symlinkParents(path: string): readonly string[] | undefined {
       if (parents.length >= 40) return undefined;
       parents.push(dir);
       const target = readlinkSync(entry);
+      // On Linux, process substitution (`<(...)`) and piped `/dev/stdin`
+      // terminate at `/proc/<pid>/fd/<n>` -> `pipe:[<ino>]`, which is a
+      // kernel pseudo-name rather than a relative filesystem path.
+      if (
+        !pending.some((p) => p && p !== ".") &&
+        isLinuxProcFdPipeLink(entry, target)
+      ) {
+        isProcFdPipe = true;
+        break;
+      }
       dir = parse(target).root || dir;
       pending.unshift(...parts(target));
     }
   } catch {
     return undefined;
   }
-  return parents;
+  return { parents, isProcFdPipe };
+}
+
+/** Directories controlling each traversed link, or undefined on inspection failure. */
+export function symlinkParents(path: string): readonly string[] | undefined {
+  return inspectSymlinkTraversal(path)?.parents;
 }
 
 export function isPathInsideDir(
@@ -833,14 +874,22 @@ export function isPathInsideDir(
   let realDir: string;
   let realTarget: string;
   try {
-    realDir = realpathFn(resolvedDir);
-    realTarget = realpathFn(resolvedTarget);
+    realDir = realpathFn(dir);
+    realTarget = realpathFn(targetPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
       return false;
     }
     // Fail closed on unexpected filesystem errors (e.g. ELOOP / EACCES).
+    return true;
+  }
+
+  if (!isAbsolute(realTarget)) {
+    if (inspectSymlinkTraversal(targetPath)?.isProcFdPipe) {
+      return false;
+    }
+    // Fail closed if realpath returns an unexpected non-absolute pseudo-path.
     return true;
   }
 
@@ -1385,7 +1434,10 @@ program
         const prewarmPrefixExplicit =
           cmd.getOptionValueSource("prewarmPrefix") === "cli";
         const guidancePath = opts.config || opts.promptFile;
-        const guidanceLinks = guidancePath ? symlinkParents(guidancePath) : [];
+        const guidanceTraversal = guidancePath
+          ? inspectSymlinkTraversal(guidancePath)
+          : { parents: [], isProcFdPipe: false };
+        const guidanceLinks = guidanceTraversal?.parents;
         // Top-level review defaults from .loupe.json; a flag overrides the file,
         // the file overrides loupe's built-in default.
         const settings = opts.config ? loadSettings(opts.config) : {};
@@ -1440,6 +1492,7 @@ program
           : undefined;
         const token = resolveToken(opts.token);
         const octokit = makeOctokit(token, logger);
+        const workdirAbs = canonicalizeWorkdir(opts.workdir);
         const base = {
           token,
           octokit,
@@ -1447,7 +1500,7 @@ program
           repo,
           pullNumber,
           harnessName,
-          workdir: opts.workdir,
+          workdir: workdirAbs,
           conventionPaths: opts.conventions
             .split(",")
             .map((p) => p.trim())
@@ -1482,9 +1535,8 @@ program
             : {}),
         };
 
-        const workdirAbs = resolve(opts.workdir);
-        // Resolve Git repository top-level once against `--workdir`, stripping
-        // only the terminating newline so trailing spaces are preserved.
+        // Resolve Git repository top-level once against canonical `--workdir`,
+        // stripping only the terminating newline so trailing spaces are preserved.
         const topLevelRes = spawnSync(
           "git",
           ["-C", workdirAbs, "rev-parse", "--show-toplevel"],
@@ -1495,7 +1547,9 @@ program
             ? topLevelRes.stdout.replace(/\r?\n$/, "")
             : "";
         const repoRootUsable = Boolean(rawTopLevel && existsSync(rawTopLevel));
-        const repoRootAbs = repoRootUsable ? resolve(rawTopLevel) : workdirAbs;
+        const repoRootAbs = repoRootUsable
+          ? canonicalizeWorkdir(rawTopLevel)
+          : workdirAbs;
         const hasUnverifiedTraversal = (
           parents: readonly string[] | undefined,
         ) =>
@@ -1854,7 +1908,7 @@ program
             owner,
             repo,
             pullNumber,
-            workdir: opts.workdir,
+            workdir: workdirAbs,
             fetchPull: () =>
               fetchPullContext(octokit, {
                 owner,
@@ -1971,7 +2025,9 @@ program
           ? readFileSync(opts.promptFile)
           : undefined;
         const singlePromptAbs = opts.promptFile
-          ? realpathSync.native(opts.promptFile)
+          ? guidanceTraversal?.isProcFdPipe
+            ? resolve(opts.promptFile)
+            : realpathSync.native(opts.promptFile)
           : undefined;
         const singleGuidanceText = singlePromptBytes
           ? singlePromptBytes.toString("utf8")
@@ -1985,7 +2041,7 @@ program
           owner,
           repo,
           pullNumber,
-          workdir: opts.workdir,
+          workdir: workdirAbs,
           ...(singlePromptNeedsPullCheck
             ? {
                 fetchPull: () =>

@@ -2,12 +2,13 @@ import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -43,9 +44,17 @@ describe("review CLI guidance provenance", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  const review = async (flag: string, path: string) => {
+  const review = async (flag: string, path: string, workdir = repo) => {
     await program.parseAsync(
-      ["review", "acme/app#1", "--no-agentic", "--workdir", repo, flag, path],
+      [
+        "review",
+        "acme/app#1",
+        "--no-agentic",
+        "--workdir",
+        workdir,
+        flag,
+        path,
+      ],
       { from: "user" },
     );
     expect(reviewPullRequest).toHaveBeenCalledOnce();
@@ -91,6 +100,121 @@ describe("review CLI guidance provenance", () => {
       expect(input.untrustedGuidance).toBe(
         location === "external" ? undefined : true,
       );
+    },
+  );
+
+  it("canonicalizes --workdir with filesystem semantics before collapsing ..", async () => {
+    const otherRepo = join(root, "other-repo");
+    execFileSync("git", ["init", "-q", otherRepo]);
+    mkdirSync(join(repo, "sub"));
+    symlinkSync(join(repo, "sub"), join(otherRepo, "link"));
+    const repoPrompt = join(repo, "prompt.md");
+    writeFileSync(repoPrompt, "pr-controlled");
+
+    // Lexically `${otherRepo}/link/..` collapses to `otherRepo`, whereas
+    // kernel `chdir` / `realpath` follows `link` first and lands in `repo`.
+    const input = await review(
+      "--prompt-file",
+      repoPrompt,
+      `${otherRepo}/link/..`,
+    );
+    expect(input.workdir).toBe(realpathSync.native(repo));
+    expect(input.guidance).toBe("pr-controlled");
+    expect(input.untrustedGuidance).toBe(true);
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "keeps piped /dev/stdin --prompt-file guidance trusted on Linux even when cwd is inside the repo",
+    () => {
+      const cliEntry = resolve(import.meta.dirname, "../src/cli.ts");
+      const runEntry = resolve(import.meta.dirname, "../src/run.ts");
+      const script = [
+        'import { mock } from "bun:test";',
+        `const actualRun = await import(${JSON.stringify(runEntry)});`,
+        'const actualCore = await import("@loupe/core");',
+        "let captured;",
+        `mock.module(${JSON.stringify(runEntry)}, () => ({`,
+        "  ...actualRun,",
+        "  reviewPullRequest: async (arg) => { captured = arg; return {}; },",
+        '  formatResult: () => "ok",',
+        "}));",
+        'mock.module("@loupe/core", () => ({',
+        "  ...actualCore,",
+        '  fetchPullContext: async () => { throw new Error("offline"); },',
+        "}));",
+        `const { isPathInsideDir, program, symlinkParents } = await import(${JSON.stringify(cliEntry)});`,
+        `process.chdir(${JSON.stringify(repo)});`,
+        'const parents = symlinkParents("/dev/stdin");',
+        'const inside = isPathInsideDir(process.cwd(), "/dev/stdin");',
+        'await program.parseAsync(["review", "acme/app#1", "--no-agentic", "--workdir", process.cwd(), "--prompt-file", "/dev/stdin"], { from: "user" });',
+        "console.log(JSON.stringify({ parents, inside, guidance: captured?.guidance, untrustedGuidance: captured?.untrustedGuidance }));",
+      ].join("\n");
+      const out = execFileSync(
+        "sh",
+        ["-c", 'printf "piped policy" | bun -e "$1"', "--", script],
+        {
+          cwd: resolve(import.meta.dirname, ".."),
+          encoding: "utf8",
+          env: { ...process.env, GITHUB_TOKEN: "unused" },
+        },
+      );
+      const parsed = JSON.parse(out.trim().split("\n").pop()!) as {
+        parents: string[] | undefined;
+        inside: boolean;
+        guidance: string | undefined;
+        untrustedGuidance: boolean | undefined;
+      };
+      expect(parsed.parents).toBeDefined();
+      expect(parsed.parents?.[0]).toBe("/dev");
+      expect(parsed.inside).toBe(false);
+      expect(parsed.guidance).toBe("piped policy");
+      expect(parsed.untrustedGuidance).toBeUndefined();
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "still marks a repo symlink pointing to piped /dev/stdin untrusted",
+    () => {
+      const repoLink = join(repo, "piped-prompt");
+      symlinkSync("/dev/stdin", repoLink);
+      const cliEntry = resolve(import.meta.dirname, "../src/cli.ts");
+      const runEntry = resolve(import.meta.dirname, "../src/run.ts");
+      const script = [
+        'import { mock } from "bun:test";',
+        `const actualRun = await import(${JSON.stringify(runEntry)});`,
+        'const actualCore = await import("@loupe/core");',
+        "let captured;",
+        `mock.module(${JSON.stringify(runEntry)}, () => ({`,
+        "  ...actualRun,",
+        "  reviewPullRequest: async (arg) => { captured = arg; return {}; },",
+        '  formatResult: () => "ok",',
+        "}));",
+        'mock.module("@loupe/core", () => ({',
+        "  ...actualCore,",
+        '  fetchPullContext: async () => { throw new Error("offline"); },',
+        "}));",
+        `const { program, symlinkParents } = await import(${JSON.stringify(cliEntry)});`,
+        `const parents = symlinkParents(${JSON.stringify(repoLink)});`,
+        `await program.parseAsync(["review", "acme/app#1", "--no-agentic", "--workdir", ${JSON.stringify(repo)}, "--prompt-file", ${JSON.stringify(repoLink)}], { from: "user" });`,
+        "console.log(JSON.stringify({ parents, guidance: captured?.guidance, untrustedGuidance: captured?.untrustedGuidance }));",
+      ].join("\n");
+      const out = execFileSync(
+        "sh",
+        ["-c", 'printf "piped policy" | bun -e "$1"', "--", script],
+        {
+          cwd: resolve(import.meta.dirname, ".."),
+          encoding: "utf8",
+          env: { ...process.env, GITHUB_TOKEN: "unused" },
+        },
+      );
+      const parsed = JSON.parse(out.trim().split("\n").pop()!) as {
+        parents: string[] | undefined;
+        guidance: string | undefined;
+        untrustedGuidance: boolean | undefined;
+      };
+      expect(parsed.parents?.[0]).toBe(repo);
+      expect(parsed.guidance).toBe("piped policy");
+      expect(parsed.untrustedGuidance).toBe(true);
     },
   );
 });
