@@ -246,6 +246,18 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+      - name: Stage isolated loupe runtime from main checkout
+        run: |
+          set -euo pipefail
+          runtime_dir="${RUNNER_TEMP}/loupe-action"
+          rm -rf "$runtime_dir"
+          mkdir -p "$runtime_dir"
+          tar --exclude=.git -cf - . | tar -xf - -C "$runtime_dir"
+          cd "$runtime_dir"
+          bash ./scripts/install-deps.sh
       - name: Install everystate (v0.4.6)
         continue-on-error: true
         run: |
@@ -406,18 +418,18 @@ jobs:
       - name: Respond
         timeout-minutes: 20
         continue-on-error: true
-        # workflow_run LOUPE_EVENT_NAME/LOUPE_EVENT_PATH support takes effect once pinned to the next release after v0.49.0.
-        uses: context-labs/loupe@dc58b808998d1c31d284f9657d2a21066126bc0d # v0.49.0
-        with:
-          config: .loupe/config.json
-          harness: pi
-          verify-harness: pi
-          serialized-pr-lock: "true"
-          poll-interval-seconds: "15"
+        working-directory: ${{ runner.temp }}/loupe-action
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LOUPE_CONFIG: .loupe/config.json
+          LOUPE_HARNESS: pi
+          LOUPE_VERIFY_HARNESS: pi
+          LOUPE_SERIALIZED_PR_LOCK: "true"
+          LOUPE_POLL_INTERVAL_SECONDS: "15"
           LOUPE_PR_NUMBER: ${{ needs.verify.outputs.pull_number }}
           LOUPE_EVENT_NAME: ${{ needs.verify.outputs.comment_event }}
           LOUPE_EVENT_PATH: ${{ steps.event.outputs.path }}
           INFERENCE_API_KEY: ${{ env.INFERENCE_NET_API_KEY }}
           LITELLM_API_KEY: ${{ env.LITELLM_API_KEY }}
           LOUPE_ALLOWED_PROVIDER_HOSTS: api.inference.net,lllm.inference.net
+        run: exec bun run packages/action/src/main.ts

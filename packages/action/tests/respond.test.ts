@@ -721,6 +721,22 @@ describe("public repo chat workflow OIDC isolation", () => {
     expect(activeYaml).toContain("LOUPE_EVENT_NAME:");
     expect(activeYaml).toContain("LOUPE_EVENT_PATH:");
     expect(activeYaml).toContain("comment.user?.type");
+    // Runtime dependencies are installed from the reviewed main checkout before
+    // the pre-secret TOCTOU re-check and Infisical secret load, and executed
+    // from the staged copy so chat runs immediately use workflow_run support
+    // without dirtying GITHUB_WORKSPACE.
+    const installIdx = activeYaml.indexOf("scripts/install-deps.sh");
+    const reverifyIdx = activeYaml.indexOf(
+      "Re-verify authorization and materialize comment event payload",
+    );
+    const secretsIdx = activeYaml.indexOf("Infisical/secrets-action");
+    expect(installIdx).toBeGreaterThan(-1);
+    expect(reverifyIdx).toBeGreaterThan(installIdx);
+    expect(secretsIdx).toBeGreaterThan(reverifyIdx);
+    expect(activeYaml).toContain(
+      "working-directory: ${{ runner.temp }}/loupe-action",
+    );
+    expect(activeYaml).toContain("exec bun run packages/action/src/main.ts");
   });
 });
 
