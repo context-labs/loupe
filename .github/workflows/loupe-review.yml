@@ -147,7 +147,7 @@ jobs:
         if: steps.head.outputs.proceed == 'true'
         timeout-minutes: 20
         continue-on-error: true
-        uses: context-labs/loupe@d212479dc98057bffffaa9c34269eed4110d715a # v0.48.0
+        uses: context-labs/loupe@dc58b808998d1c31d284f9657d2a21066126bc0d # v0.49.0
         with:
           config: .loupe/config.json
           harness: pi
