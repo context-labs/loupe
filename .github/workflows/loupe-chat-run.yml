@@ -1,33 +1,24 @@
 name: "loupe chat runner"
 
-# Privileged runner for @loupe PR comments on loupe's own PRs, dispatched by
-# loupe-chat.yml after authorization and same-repo PR verification. Kept in a
-# separate workflow_dispatch workflow so the public issue_comment workflow
-# never requests id-token: write or contents: write.
+# Privileged runner for @loupe PR comments on loupe's own PRs, triggered via
+# workflow_run after loupe-chat.yml completes authorization and same-repo PR
+# verification. Using workflow_run (with no workflow_dispatch trigger) ensures
+# GitHub Actions always executes the reviewed default-branch (`main`) workflow
+# definition and no contributor can manually dispatch this workflow on an
+# unreviewed branch, while keeping id-token: write and write scopes out of the
+# public issue_comment workflow.
 #
-# Defense in depth: the unprivileged `verify` job re-verifies comment binding,
-# @loupe mention, non-bot admin/maintain/write collaborator permission, and
-# same-repo PR head from the GitHub API before the `chat` job receives
-# OIDC secrets.
+# Defense in depth: the unprivileged `verify` job binds the triggering
+# workflow_run to `.github/workflows/loupe-chat.yml` and re-verifies comment
+# binding, @loupe mention, non-bot admin/maintain/write collaborator permission,
+# and same-repo PR head from the GitHub API before the `chat` job receives
+# OIDC secrets. The `chat` job checks out `main` explicitly and re-verifies
+# live authorization immediately before loading secrets.
 
 on:
-  workflow_dispatch:
-    inputs:
-      pull_number:
-        description: "Same-repo pull request number"
-        required: true
-        type: string
-      comment_id:
-        description: "GitHub comment ID mentioning @loupe"
-        required: true
-        type: string
-      comment_event:
-        description: "Originating comment event type"
-        required: true
-        type: choice
-        options:
-          - issue_comment
-          - pull_request_review_comment
+  workflow_run:
+    workflows: ["loupe chat"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -40,7 +31,18 @@ jobs:
     name: "verify chat request"
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/loupe-chat.yml' &&
+      (
+        (github.event.workflow_run.event == 'issue_comment' &&
+         github.event.workflow_run.head_branch == 'main') ||
+        github.event.workflow_run.event == 'pull_request_review_comment'
+      )
     permissions:
+      actions: read
       contents: read
       issues: read
       pull-requests: read
@@ -50,34 +52,84 @@ jobs:
       comment_id: ${{ steps.authz.outputs.comment_id }}
       comment_event: ${{ steps.authz.outputs.comment_event }}
     steps:
+      - name: Download chat request artifact
+        id: artifact
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loupe-chat-request
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/loupe-chat-request
       - name: Re-verify commenter permission, comment binding, and same-repo PR
         id: authz
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          INPUT_PULL_NUMBER: ${{ inputs.pull_number }}
-          INPUT_COMMENT_ID: ${{ inputs.comment_id }}
-          INPUT_COMMENT_EVENT: ${{ inputs.comment_event }}
+          ARTIFACT_OUTCOME: ${{ steps.artifact.outcome }}
         with:
           script: |
+            const fs = require("node:fs");
+            const path = require("node:path");
             const deny = (msg) => {
               core.info(msg);
               core.setOutput("allowed", "false");
             };
             try {
+              if (context.ref !== "refs/heads/main") {
+                deny(`Refusing non-main ref '${context.ref}'; skipping.`);
+                return;
+              }
+              if (process.env.ARTIFACT_OUTCOME !== "success") {
+                deny("No chat request artifact found for triggering run; skipping.");
+                return;
+              }
               const { owner, repo } = context.repo;
-              const pullNumber = Number(process.env.INPUT_PULL_NUMBER);
-              const commentId = Number(process.env.INPUT_COMMENT_ID);
-              const commentEvent = process.env.INPUT_COMMENT_EVENT ?? "";
+              const expectedRepo = `${owner}/${repo}`.toLowerCase();
+              const run = context.payload.workflow_run;
+              const triggerEvent = run?.event ?? "";
               if (
-                !Number.isInteger(pullNumber) ||
-                pullNumber <= 0 ||
-                !Number.isInteger(commentId) ||
-                commentId <= 0 ||
+                run?.conclusion !== "success" ||
+                run?.head_repository?.full_name?.toLowerCase() !==
+                  expectedRepo ||
+                run?.path !== ".github/workflows/loupe-chat.yml" ||
                 !["issue_comment", "pull_request_review_comment"].includes(
-                  commentEvent,
-                )
+                  triggerEvent,
+                ) ||
+                (triggerEvent === "issue_comment" && run?.head_branch !== "main")
               ) {
-                deny("Invalid workflow_dispatch inputs; skipping.");
+                deny("Unexpected triggering workflow_run metadata; skipping.");
+                return;
+              }
+              const reqPath = path.join(
+                process.env.RUNNER_TEMP,
+                "loupe-chat-request",
+                "loupe-chat-request.json",
+              );
+              const stat = fs.lstatSync(reqPath);
+              if (!stat.isFile() || stat.size <= 0 || stat.size > 4096) {
+                deny("Invalid chat request artifact file; skipping.");
+                return;
+              }
+              const parsed = JSON.parse(fs.readFileSync(reqPath, "utf8"));
+              if (
+                !parsed ||
+                typeof parsed !== "object" ||
+                Array.isArray(parsed)
+              ) {
+                deny("Invalid chat request artifact object; skipping.");
+                return;
+              }
+              const pullNumber = parsed.pull_number;
+              const commentId = parsed.comment_id;
+              const commentEvent = parsed.comment_event ?? "";
+              if (
+                !Number.isSafeInteger(pullNumber) ||
+                pullNumber <= 0 ||
+                !Number.isSafeInteger(commentId) ||
+                commentId <= 0 ||
+                commentEvent !== triggerEvent
+              ) {
+                deny("Invalid chat request artifact payload; skipping.");
                 return;
               }
               const comment =
@@ -154,7 +206,6 @@ jobs:
                 repo,
                 pull_number: pullNumber,
               });
-              const expectedRepo = `${owner}/${repo}`.toLowerCase();
               if (pr.head.repo?.full_name?.toLowerCase() !== expectedRepo) {
                 deny(
                   `PR #${pullNumber} is from fork '${pr.head.repo?.full_name ?? "unknown"}' (expected ${owner}/${repo}); skipping.`,
@@ -175,7 +226,9 @@ jobs:
   chat:
     name: "loupe chat"
     needs: verify
-    if: needs.verify.outputs.allowed == 'true'
+    if: >-
+      needs.verify.outputs.allowed == 'true' &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     continue-on-error: true
@@ -191,6 +244,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
       - name: Install everystate (v0.4.6)
         continue-on-error: true
@@ -218,6 +272,9 @@ jobs:
           script: |
             const fs = require("node:fs");
             const path = require("node:path");
+            if (context.ref !== "refs/heads/main") {
+              throw new Error(`Refusing non-main ref '${context.ref}'`);
+            }
             const { owner, repo } = context.repo;
             const pullNumber = Number(process.env.VERIFIED_PULL_NUMBER);
             const commentId = Number(process.env.VERIFIED_COMMENT_ID);
@@ -349,6 +406,7 @@ jobs:
       - name: Respond
         timeout-minutes: 20
         continue-on-error: true
+        # workflow_run LOUPE_EVENT_NAME/LOUPE_EVENT_PATH support takes effect once pinned to the next release after v0.49.0.
         uses: context-labs/loupe@dc58b808998d1c31d284f9657d2a21066126bc0d # v0.49.0
         with:
           config: .loupe/config.json

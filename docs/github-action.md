@@ -138,9 +138,11 @@ jobs:
 
 > **Public repositories using OIDC (`id-token: write`):** do not grant
 > `id-token: write` in an `issue_comment` workflow on a public repository. Keep
-> the `issue_comment` workflow unprivileged (`actions: write`, `contents: read`,
-> `pull-requests: read`) and dispatch a separate `workflow_dispatch` runner
-> workflow with `LOUPE_EVENT_NAME` and `LOUPE_EVENT_PATH` (see this repo's
+> the `issue_comment` workflow unprivileged (`contents: read`,
+> `pull-requests: read`) and hand off validated numeric IDs via artifact to a
+> separate `workflow_run` runner workflow (which always executes from the
+> reviewed default branch and avoids direct `workflow_dispatch` on unreviewed
+> branches) passing `LOUPE_EVENT_NAME` and `LOUPE_EVENT_PATH` (see this repo's
 > `.github/workflows/loupe-chat.yml` and `.github/workflows/loupe-chat-run.yml`),
 > with your OIDC trust policy pinned to `refs/heads/main`. For chat
 > (`@loupe <question>`) and `@loupe fix`, Loupe automatically routes
@@ -273,8 +275,8 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes),
 `LOUPE_PINNED_WHIP_ONLY` (trimmed, case-insensitive `1` or `true` skips `PATH` probing for `whip` and requires the SHA-256-verified pinned release; always enforced in CI when `CI=true` or `GITHUB_ACTIONS=true`).
 Comment/chat mode is auto-detected from `GITHUB_EVENT_NAME` (`issue_comment` /
-`pull_request_review_comment`), which the runner sets. Under `workflow_dispatch`
-only, a gated runner workflow may pass `LOUPE_EVENT_NAME`
+`pull_request_review_comment`), which the runner sets. Under `workflow_run` or
+`workflow_dispatch` only, a gated runner workflow may pass `LOUPE_EVENT_NAME`
 (`issue_comment` | `pull_request_review_comment`) and `LOUPE_EVENT_PATH` to
 supply a verified comment payload (ignored on all other triggers, so
 `pull_request_target` can never be overridden).

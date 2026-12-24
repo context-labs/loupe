@@ -50,10 +50,10 @@ const envSchema = z.object({
   GITHUB_REPOSITORY: z.string().regex(/^[^/]+\/[^/]+$/, "expected owner/repo"),
   GITHUB_EVENT_PATH: z.string().optional(),
   GITHUB_EVENT_NAME: z.string().optional(),
-  // Optional overrides for a privileged workflow_dispatch runner dispatched by
-  // an unprivileged issue_comment / pull_request_review_comment gate workflow.
-  // Ignored for every non-workflow_dispatch trigger so pull_request_target can
-  // never be overridden.
+  // Optional overrides for a privileged workflow_run or workflow_dispatch
+  // runner triggered by an unprivileged issue_comment /
+  // pull_request_review_comment gate workflow. Ignored for every other trigger
+  // so pull_request_target can never be overridden.
   LOUPE_EVENT_NAME: optionalInput.pipe(
     z.enum(["issue_comment", "pull_request_review_comment"]).optional(),
   ),
@@ -401,13 +401,15 @@ export type Config = {
   readonly eventPath?: string;
 };
 
+const CHAT_RUNNER_EVENTS = new Set(["workflow_dispatch", "workflow_run"]);
+
 /**
  * Resolve the effective event name and payload path. `LOUPE_EVENT_NAME` /
  * `LOUPE_EVENT_PATH` are honored ONLY when the real workflow trigger is
- * `workflow_dispatch` (and both are provided), allowing a public repo to split
- * its unprivileged `issue_comment` gate from a privileged `workflow_dispatch`
- * runner without ever allowing `pull_request_target` (or any other trigger) to
- * be masked.
+ * `workflow_run` or `workflow_dispatch` (and both are provided), allowing a
+ * public repo to split its unprivileged `issue_comment` gate from a privileged
+ * runner workflow without ever allowing `pull_request_target` (or any other
+ * trigger) to be masked.
  */
 export function resolveEventContext(env: {
   readonly GITHUB_EVENT_NAME?: string;
@@ -419,7 +421,8 @@ export function resolveEventContext(env: {
   readonly eventPath?: string;
 } {
   if (
-    env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+    env.GITHUB_EVENT_NAME &&
+    CHAT_RUNNER_EVENTS.has(env.GITHUB_EVENT_NAME) &&
     env.LOUPE_EVENT_NAME &&
     env.LOUPE_EVENT_PATH
   ) {
