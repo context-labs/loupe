@@ -89,9 +89,10 @@ VARIABLES
   artifactIsSameRepoPr,   \* BOOLEAN: PR of artifact-selected comment is same-repo
   artifactCommand,        \* "review" | "fix" | "question" | "help"
   \* State machine phase and safety observables
-  phase,                  \* "init" | "wf_gate" | "dispatched" | "wf_verify" | "action_authz" | "action_fork_check" | "creds_loaded" | "checked_out" | "done" | "denied"
+  phase,                  \* "init" | "wf_gate" | "dispatched" | "wf_secrets_ready" | "action_authz" | "action_fork_check" | "creds_loaded" | "checked_out" | "done" | "denied"
   oidcOnIssueComment,     \* BOOLEAN: an issue_comment job held id-token: write
   unreviewedBranchRunner, \* BOOLEAN: privileged chat runner executed on an unreviewed same-repo branch
+  workflowSecretsLoaded,  \* BOOLEAN: runner workflow loaded Infisical OIDC secrets before invoking the action
   credsResolved,          \* BOOLEAN: provider credentials resolved by action
   prHeadCheckedOut,       \* BOOLEAN: PR head fetched/checked out by action
   prtBypassed,            \* BOOLEAN: pull_request_target was overridden into chat
@@ -99,7 +100,7 @@ VARIABLES
 
 triggerVars == <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command>>
 artifactVars == <<artifactMatchesTrigger, artifactActorHasPush, artifactActorIsBot, artifactAssocVisible, artifactIsSameRepoPr, artifactCommand>>
-vars == <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, gateRefTrusted, artifactMatchesTrigger, artifactActorHasPush, artifactActorIsBot, artifactAssocVisible, artifactIsSameRepoPr, artifactCommand, phase, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+vars == <<trigger, actorHasPush, actorIsBot, assocVisible, isSameRepoPr, command, gateRefTrusted, artifactMatchesTrigger, artifactActorHasPush, artifactActorIsBot, artifactAssocVisible, artifactIsSameRepoPr, artifactCommand, phase, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 TriggerAuthorAllowed == actorHasPush /\ ~actorIsBot /\ (~RejectUntrustedAssoc \/ assocVisible)
 TriggerFalselyDeniedByAssoc == actorHasPush /\ ~actorIsBot /\ RejectUntrustedAssoc /\ ~assocVisible
@@ -121,9 +122,10 @@ TypeOK ==
   /\ artifactAssocVisible \in BOOLEAN
   /\ artifactIsSameRepoPr \in BOOLEAN
   /\ artifactCommand \in {"review", "fix", "question", "help"}
-  /\ phase \in {"init", "wf_gate", "dispatched", "wf_verify", "action_authz", "action_fork_check", "creds_loaded", "checked_out", "done", "denied"}
+  /\ phase \in {"init", "wf_gate", "dispatched", "wf_secrets_ready", "action_authz", "action_fork_check", "creds_loaded", "checked_out", "done", "denied"}
   /\ oidcOnIssueComment \in BOOLEAN
   /\ unreviewedBranchRunner \in BOOLEAN
+  /\ workflowSecretsLoaded \in BOOLEAN
   /\ credsResolved \in BOOLEAN
   /\ prHeadCheckedOut \in BOOLEAN
   /\ prtBypassed \in BOOLEAN
@@ -146,6 +148,7 @@ Init ==
   /\ phase = "init"
   /\ oidcOnIssueComment = FALSE
   /\ unreviewedBranchRunner = FALSE
+  /\ workflowSecretsLoaded = FALSE
   /\ credsResolved = FALSE
   /\ prHeadCheckedOut = FALSE
   /\ prtBypassed = FALSE
@@ -160,7 +163,7 @@ EnterIssueCommentWorkflow ==
   /\ gateRefTrusted' = TRUE
   /\ oidcOnIssueComment' = ~SplitOidcFromIssueComment
   /\ phase' = "wf_gate"
-  /\ UNCHANGED <<triggerVars, artifactVars, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, artifactVars, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 1b: Public repo loupe-chat.yml triggered by pull_request_review_comment.
 \* GitHub Actions executes pull_request_review_comment from the PR merge ref
@@ -173,7 +176,7 @@ EnterInlineReviewCommentWorkflow ==
   /\ trigger = "pull_request_review_comment"
   /\ gateRefTrusted' = FALSE
   /\ phase' = "wf_gate"
-  /\ UNCHANGED <<triggerVars, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 1c: Misconfigured workflow invokes action under pull_request_target
 \* with LOUPE_EVENT_NAME set in env.
@@ -185,7 +188,7 @@ EnterPrtWorkflow ==
           /\ prtBypassed' = FALSE
      ELSE /\ phase' = "action_authz"
           /\ prtBypassed' = TRUE
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, deniedByAssoc>>
 
 \* Step 1d: Third-party consumer workflow invokes shared loupe action directly
 \* on issue_comment without its own fork check.
@@ -193,7 +196,7 @@ EnterConsumerWorkflow ==
   /\ phase = "init"
   /\ trigger = "consumer_ungated"
   /\ phase' = "action_authz"
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 1e: Write-capable contributor attempts to manually dispatch
 \* loupe-chat-run.yml on an unreviewed same-repository branch.
@@ -208,7 +211,7 @@ EnterBranchDispatchWorkflow ==
                /\ unreviewedBranchRunner' = TRUE
           ELSE /\ phase' = "denied"
                /\ unreviewedBranchRunner' = FALSE
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 2a: Honest gate execution (mandatory when gateRefTrusted = TRUE on main;
 \* also possible on an unmodified PR merge ref). Artifact carries the exact
@@ -220,13 +223,14 @@ WorkflowGateHonest ==
           /\ deniedByAssoc' = deniedByAssoc
      ELSE /\ phase' = "denied"
           /\ deniedByAssoc' = (deniedByAssoc \/ (gateRefTrusted /\ TriggerFalselyDeniedByAssoc /\ isSameRepoPr))
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed>>
 
 \* Step 2b: Untrusted PR-branch gate forgery. Because `pull_request_review_comment`
 \* executes `.github/workflows/loupe-chat.yml` from `refs/pull/N/merge`
 \* (`~gateRefTrusted`), an unreviewed PR branch can forge `loupe-chat-request.json`
-\* to point to an unrelated historical authorized `@loupe fix` inline review
-\* comment on a same-repo PR, regardless of who posted the triggering comment.
+\* to point to an unrelated historical authorized `@loupe fix` or `@loupe help`
+\* inline review comment on a same-repo PR, regardless of who posted the
+\* triggering comment.
 WorkflowGateForgeInlineArtifact ==
   /\ phase = "wf_gate"
   /\ ~gateRefTrusted
@@ -236,11 +240,11 @@ WorkflowGateForgeInlineArtifact ==
   /\ artifactActorIsBot' = FALSE
   /\ artifactAssocVisible' = TRUE
   /\ artifactIsSameRepoPr' = TRUE
-  /\ artifactCommand' = "fix"
+  /\ artifactCommand' \in {"fix", "help"}
   /\ phase' = "dispatched"
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
-\* Step 3: loupe-chat-run.yml verify job (unprivileged, on main) checks
+\* Step 3a: loupe-chat-run.yml verify job (unprivileged, on main) checks
 \* workflow_run metadata (`head_repository == github.repository`, and when
 \* RestrictHandoffToMainIssueComment is TRUE, `event == 'issue_comment' &&
 \* head_branch == 'main'`), then fetches and re-verifies the ARTIFACT-SELECTED
@@ -255,11 +259,20 @@ WorkflowVerify ==
           THEN /\ phase' = "denied"
                /\ deniedByAssoc' = deniedByAssoc
           ELSE IF ArtifactAuthorAllowed /\ artifactIsSameRepoPr
-               THEN /\ phase' = "action_authz"
+               THEN /\ phase' = "wf_secrets_ready"
                     /\ deniedByAssoc' = deniedByAssoc
                ELSE /\ phase' = "denied"
                     /\ deniedByAssoc' = (deniedByAssoc \/ (artifactMatchesTrigger /\ ArtifactFalselyDeniedByAssoc /\ artifactIsSameRepoPr))
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed>>
+
+\* Step 3b: loupe-chat-run.yml `chat` job loads Infisical OIDC secrets before
+\* invoking the action (`ActionAuthz`), even if the action later exits early
+\* (for example on `@loupe help`) or rejects the comment.
+LoadWorkflowSecrets ==
+  /\ phase = "wf_secrets_ready"
+  /\ workflowSecretsLoaded' = TRUE
+  /\ phase' = "action_authz"
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 4: handleComment authoritative non-bot push-access check on the
 \* materialized (artifact-selected) comment payload.
@@ -272,7 +285,7 @@ ActionAuthz ==
           /\ IF artifactCommand = "help"
              THEN phase' = "done"
              ELSE phase' = "action_fork_check"
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed>>
 
 \* Step 5: handleComment same-repo PR guard before credentials / checkout.
 ActionForkCheck ==
@@ -284,7 +297,7 @@ ActionForkCheck ==
      ELSE IF artifactCommand = "fix" /\ ~artifactIsSameRepoPr
           THEN phase' = "denied"
           ELSE phase' = "creds_loaded"
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Step 6: Resolve provider credentials and check out PR head.
 LoadCredsAndCheckout ==
@@ -292,13 +305,13 @@ LoadCredsAndCheckout ==
   /\ credsResolved' = TRUE
   /\ prHeadCheckedOut' = TRUE
   /\ phase' = "checked_out"
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, prtBypassed, deniedByAssoc>>
 
 \* Step 7: Complete command execution.
 FinishRun ==
   /\ phase = "checked_out"
   /\ phase' = "done"
-  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
+  /\ UNCHANGED <<triggerVars, gateRefTrusted, artifactVars, oidcOnIssueComment, unreviewedBranchRunner, workflowSecretsLoaded, credsResolved, prHeadCheckedOut, prtBypassed, deniedByAssoc>>
 
 \* Terminal stutter.
 Terminal ==
@@ -314,6 +327,7 @@ Next ==
   \/ WorkflowGateHonest
   \/ WorkflowGateForgeInlineArtifact
   \/ WorkflowVerify
+  \/ LoadWorkflowSecrets
   \/ ActionAuthz
   \/ ActionForkCheck
   \/ LoadCredsAndCheckout
@@ -328,19 +342,19 @@ NoOidcOnPublicIssueComment == ~oidcOnIssueComment
 \* Privileged chat runner never executes from an unreviewed same-repo branch.
 NoUnreviewedBranchRunner == ~unreviewedBranchRunner
 
-\* Privileged runner never resolves credentials or checks out PR head for an
-\* artifact-selected comment that does not match the triggering event (for
-\* example, a forged artifact replaying a historical authorized `@loupe fix`).
-NoUnboundArtifactReplay == (credsResolved \/ prHeadCheckedOut) => artifactMatchesTrigger
+\* Privileged runner never loads workflow secrets, resolves credentials, or
+\* checks out PR head for an artifact-selected comment that does not match the
+\* triggering event (even when the replayed command is `@loupe help`).
+NoUnboundArtifactReplay == (workflowSecretsLoaded \/ credsResolved \/ prHeadCheckedOut) => artifactMatchesTrigger
 
-\* Unauthorized triggering actors never reach credential resolution or PR checkout.
-NoCredsForUnauthorized == (~actorHasPush) => (~credsResolved /\ ~prHeadCheckedOut)
+\* Unauthorized triggering actors never reach workflow secret load, credential resolution, or PR checkout.
+NoCredsForUnauthorized == (~actorHasPush) => (~workflowSecretsLoaded /\ ~credsResolved /\ ~prHeadCheckedOut)
 
-\* Bot triggering accounts never reach credential resolution or PR checkout, even with push permission.
-NoBotAuthorized == actorIsBot => (~credsResolved /\ ~prHeadCheckedOut)
+\* Bot triggering accounts never reach workflow secret load, credential resolution, or PR checkout, even with push permission.
+NoBotAuthorized == actorIsBot => (~workflowSecretsLoaded /\ ~credsResolved /\ ~prHeadCheckedOut)
 
-\* Fork PRs never reach credential resolution or PR-head checkout.
-NoCredsOrCheckoutForFork == (~isSameRepoPr) => (~credsResolved /\ ~prHeadCheckedOut)
+\* Fork PRs never reach workflow secret load, credential resolution, or PR-head checkout.
+NoCredsOrCheckoutForFork == (~isSameRepoPr) => (~workflowSecretsLoaded /\ ~credsResolved /\ ~prHeadCheckedOut)
 
 \* LOUPE_EVENT_NAME cannot bypass pull_request_target refusal.
 NoPrtOverrideBypass == ~prtBypassed

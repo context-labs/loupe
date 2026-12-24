@@ -6,10 +6,10 @@ Model of the public `@loupe` chat workflow split (`.github/workflows/loupe-chat.
 
 - `NoOidcOnPublicIssueComment`: the public `issue_comment` workflow never holds `id-token: write`.
 - `NoUnreviewedBranchRunner`: the privileged chat runner never executes from an unreviewed same-repository branch via direct `workflow_dispatch`.
-- `NoUnboundArtifactReplay`: the privileged chat runner never resolves credentials or checks out PR head for an artifact-selected comment that does not match the triggering comment (preventing an unreviewed same-repo PR branch from forging `loupe-chat-request.json` under `pull_request_review_comment` to replay a historical authorized `@loupe fix`).
-- `NoCredsForUnauthorized`: triggering commenters without `admin`/`maintain`/`write` repository permission never reach credential resolution or PR-head checkout.
-- `NoBotAuthorized`: triggering bot accounts never reach credential resolution or PR-head checkout, even if granted repository push permission.
-- `NoCredsOrCheckoutForFork`: fork PRs (`head.repo.full_name !== base.repo.full_name`) never reach credential resolution or PR-head checkout across `@loupe review`, `@loupe fix`, and `@loupe <question>`, even when invoked from a consumer workflow without a workflow-level fork guard.
+- `NoUnboundArtifactReplay`: the privileged chat runner never loads Infisical workflow secrets, resolves credentials, or checks out PR head for an artifact-selected comment that does not match the triggering comment (preventing an unreviewed same-repo PR branch from forging `loupe-chat-request.json` under `pull_request_review_comment` to replay a historical authorized `@loupe fix` or `@loupe help`).
+- `NoCredsForUnauthorized`: triggering commenters without `admin`/`maintain`/`write` repository permission never reach workflow secret loading, credential resolution, or PR-head checkout.
+- `NoBotAuthorized`: triggering bot accounts never reach workflow secret loading, credential resolution, or PR-head checkout, even if granted repository push permission.
+- `NoCredsOrCheckoutForFork`: fork PRs (`head.repo.full_name !== base.repo.full_name`) never reach workflow secret loading, credential resolution, or PR-head checkout across `@loupe review`, `@loupe fix`, and `@loupe <question>`, even when invoked from a consumer workflow without a workflow-level fork guard.
 - `NoPrtOverrideBypass`: `LOUPE_EVENT_NAME` is honored only under `workflow_run` / `workflow_dispatch` and never overrides `pull_request_target`.
 - `NoAuthorizedHumanDeniedByAssociation`: a non-bot human with repository push access on a same-repo PR is never denied solely because GitHub reported `author_association` as `CONTRIBUTOR` or `NONE` under a repo-scoped `GITHUB_TOKEN`.
 
