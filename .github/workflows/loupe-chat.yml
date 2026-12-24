@@ -4,17 +4,17 @@ name: "loupe chat"
 # question | help). Separate file from the self-review so neither shows as a
 # perpetually "skipped" job on the other's events.
 #
-# loupe is PUBLIC: this issue_comment / pull_request_review_comment workflow
-# NEVER requests id-token: write, contents: write, pull-requests: write,
-# actions: write, or any secrets. It verifies (a) non-bot admin/maintain/write
+# loupe is PUBLIC: this issue_comment workflow NEVER requests id-token: write,
+# contents: write, pull-requests: write, actions: write, or any secrets. It
+# restricts strictly to issue_comment (which GitHub Actions always executes
+# from the reviewed default branch `main`, unlike pull_request_review_comment
+# which runs from the PR merge ref), verifies (a) non-bot admin/maintain/write
 # collaborator permission and (b) same-repo PR head (never forks), then uploads
 # a validated request-metadata artifact consumed by loupe-chat-run.yml via
 # workflow_run on main.
 
 on:
   issue_comment: # zizmor: ignore[dangerous-triggers] -- secret-free gatekeeper; verifies non-bot admin/maintain/write permission and same-repo PR before handing off validated IDs via artifact to loupe-chat-run.yml (workflow_run on main)
-    types: [created]
-  pull_request_review_comment:
     types: [created]
 
 permissions:
@@ -28,8 +28,8 @@ jobs:
     timeout-minutes: 5
     continue-on-error: true
     if: >-
-      ( github.event_name == 'pull_request_review_comment' ||
-        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ) &&
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request != null &&
       github.event.comment.user.type != 'Bot' &&
       contains(github.event.comment.body, '@loupe')
     steps:
@@ -43,9 +43,7 @@ jobs:
             const { owner, repo } = context.repo;
             const login = context.payload.comment?.user?.login;
             const commentId = context.payload.comment?.id;
-            const pullNumber =
-              context.payload.issue?.number ??
-              context.payload.pull_request?.number;
+            const pullNumber = context.payload.issue?.number;
             const commentEvent = context.eventName;
             if (
               !login ||
@@ -53,9 +51,7 @@ jobs:
               commentId <= 0 ||
               !Number.isInteger(pullNumber) ||
               pullNumber <= 0 ||
-              !["issue_comment", "pull_request_review_comment"].includes(
-                commentEvent,
-              )
+              commentEvent !== "issue_comment"
             ) {
               core.info("Missing or invalid comment/PR metadata; skipping.");
               return;

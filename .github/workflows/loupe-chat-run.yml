@@ -9,7 +9,9 @@ name: "loupe chat runner"
 # public issue_comment workflow.
 #
 # Defense in depth: the unprivileged `verify` job binds the triggering
-# workflow_run to `.github/workflows/loupe-chat.yml` and re-verifies comment
+# workflow_run to `.github/workflows/loupe-chat.yml` on `issue_comment` with
+# `head_branch == 'main'` (so the artifact producer is strictly reviewed
+# default-branch workflow code, never a PR merge ref) and re-verifies comment
 # binding, @loupe mention, non-bot admin/maintain/write collaborator permission,
 # and same-repo PR head from the GitHub API before the `chat` job receives
 # OIDC secrets. The `chat` job checks out `main` explicitly and re-verifies
@@ -36,11 +38,8 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.path == '.github/workflows/loupe-chat.yml' &&
-      (
-        (github.event.workflow_run.event == 'issue_comment' &&
-         github.event.workflow_run.head_branch == 'main') ||
-        github.event.workflow_run.event == 'pull_request_review_comment'
-      )
+      github.event.workflow_run.event == 'issue_comment' &&
+      github.event.workflow_run.head_branch == 'main'
     permissions:
       actions: read
       contents: read
@@ -92,10 +91,8 @@ jobs:
                 run?.head_repository?.full_name?.toLowerCase() !==
                   expectedRepo ||
                 run?.path !== ".github/workflows/loupe-chat.yml" ||
-                !["issue_comment", "pull_request_review_comment"].includes(
-                  triggerEvent,
-                ) ||
-                (triggerEvent === "issue_comment" && run?.head_branch !== "main")
+                triggerEvent !== "issue_comment" ||
+                run?.head_branch !== "main"
               ) {
                 deny("Unexpected triggering workflow_run metadata; skipping.");
                 return;
@@ -127,37 +124,21 @@ jobs:
                 pullNumber <= 0 ||
                 !Number.isSafeInteger(commentId) ||
                 commentId <= 0 ||
+                commentEvent !== "issue_comment" ||
                 commentEvent !== triggerEvent
               ) {
                 deny("Invalid chat request artifact payload; skipping.");
                 return;
               }
-              const comment =
-                commentEvent === "issue_comment"
-                  ? (
-                      await github.rest.issues.getComment({
-                        owner,
-                        repo,
-                        comment_id: commentId,
-                      })
-                    ).data
-                  : (
-                      await github.rest.pulls.getReviewComment({
-                        owner,
-                        repo,
-                        comment_id: commentId,
-                      })
-                    ).data;
+              const { data: comment } = await github.rest.issues.getComment({
+                owner,
+                repo,
+                comment_id: commentId,
+              });
 
-              const resourceUrl =
-                commentEvent === "issue_comment"
-                  ? comment.issue_url
-                  : comment.pull_request_url;
-              const expectedPath = (
-                commentEvent === "issue_comment"
-                  ? `/repos/${owner}/${repo}/issues/${pullNumber}`
-                  : `/repos/${owner}/${repo}/pulls/${pullNumber}`
-              ).toLowerCase();
+              const resourceUrl = comment.issue_url;
+              const expectedPath =
+                `/repos/${owner}/${repo}/issues/${pullNumber}`.toLowerCase();
               let actualPath = "";
               try {
                 actualPath = resourceUrl
@@ -296,37 +277,18 @@ jobs:
               pullNumber <= 0 ||
               !Number.isInteger(commentId) ||
               commentId <= 0 ||
-              !["issue_comment", "pull_request_review_comment"].includes(
-                commentEvent,
-              )
+              commentEvent !== "issue_comment"
             ) {
               throw new Error("Invalid verified comment metadata");
             }
-            const comment =
-              commentEvent === "issue_comment"
-                ? (
-                    await github.rest.issues.getComment({
-                      owner,
-                      repo,
-                      comment_id: commentId,
-                    })
-                  ).data
-                : (
-                    await github.rest.pulls.getReviewComment({
-                      owner,
-                      repo,
-                      comment_id: commentId,
-                    })
-                  ).data;
-            const resourceUrl =
-              commentEvent === "issue_comment"
-                ? comment.issue_url
-                : comment.pull_request_url;
-            const expectedPath = (
-              commentEvent === "issue_comment"
-                ? `/repos/${owner}/${repo}/issues/${pullNumber}`
-                : `/repos/${owner}/${repo}/pulls/${pullNumber}`
-            ).toLowerCase();
+            const { data: comment } = await github.rest.issues.getComment({
+              owner,
+              repo,
+              comment_id: commentId,
+            });
+            const resourceUrl = comment.issue_url;
+            const expectedPath =
+              `/repos/${owner}/${repo}/issues/${pullNumber}`.toLowerCase();
             if (
               !resourceUrl ||
               new URL(resourceUrl).pathname.toLowerCase() !== expectedPath
@@ -375,19 +337,10 @@ jobs:
               "loupe-chat-event.json",
             );
             const payload = {
-              issue: { number: pullNumber },
+              issue: { number: pullNumber, pull_request: {} },
               pull_request: { number: pullNumber },
               comment: {
                 id: comment.id,
-                ...(comment.in_reply_to_id != null
-                  ? { in_reply_to_id: comment.in_reply_to_id }
-                  : {}),
-                ...(comment.path ? { path: comment.path } : {}),
-                ...(comment.line != null ? { line: comment.line } : {}),
-                ...(comment.original_line != null
-                  ? { original_line: comment.original_line }
-                  : {}),
-                ...(comment.diff_hunk ? { diff_hunk: comment.diff_hunk } : {}),
                 ...(comment.html_url ? { html_url: comment.html_url } : {}),
                 body: comment.body ?? "",
                 author_association: comment.author_association ?? "NONE",

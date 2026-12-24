@@ -678,7 +678,7 @@ describe("public repo chat workflow OIDC isolation", () => {
     );
     const activeYaml = gateWf.replace(/^\s*#.*$/gm, "");
     expect(activeYaml).toMatch(/^\s*issue_comment:/m);
-    expect(activeYaml).toMatch(/^\s*pull_request_review_comment:/m);
+    expect(activeYaml).not.toMatch(/pull_request_review_comment/);
     expect(activeYaml).not.toMatch(/^\s*id-token\s*:\s*write/im);
     expect(activeYaml).not.toMatch(/^\s*contents\s*:\s*write/im);
     expect(activeYaml).not.toMatch(/^\s*pull-requests\s*:\s*write/im);
@@ -703,9 +703,16 @@ describe("public repo chat workflow OIDC isolation", () => {
     expect(activeYaml).not.toMatch(/^\s*workflow_dispatch:/m);
     expect(activeYaml).not.toMatch(/^\s*issue_comment:/m);
     expect(activeYaml).not.toMatch(/^\s*pull_request_target:/m);
+    expect(activeYaml).not.toContain("pull_request_review_comment");
     expect(activeYaml).toContain("github.ref == 'refs/heads/main'");
     expect(activeYaml).toContain(
       "github.event.workflow_run.path == '.github/workflows/loupe-chat.yml'",
+    );
+    expect(activeYaml).toContain(
+      "github.event.workflow_run.event == 'issue_comment'",
+    );
+    expect(activeYaml).toContain(
+      "github.event.workflow_run.head_branch == 'main'",
     );
     expect(activeYaml).toContain(
       "github.event.workflow_run.head_repository.full_name == github.repository",
