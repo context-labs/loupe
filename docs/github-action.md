@@ -138,15 +138,25 @@ jobs:
 
 > **Public repositories using OIDC (`id-token: write`):** do not grant
 > `id-token: write` in an `issue_comment` workflow on a public repository. Keep
-> the `issue_comment` workflow unprivileged (`actions: write`, `contents: read`,
-> `pull-requests: read`) and dispatch a separate `workflow_dispatch` runner
-> workflow with `LOUPE_EVENT_NAME` and `LOUPE_EVENT_PATH` (see this repo's
+> the gate workflow unprivileged (`contents: read`, `pull-requests: read`),
+> trigger it on `issue_comment` only, and hand off validated numeric IDs via
+> artifact to a separate `workflow_run` runner workflow that requires
+> `github.event.workflow_run.event == 'issue_comment'` and
+> `github.event.workflow_run.head_branch == 'main'` (see this repo's
 > `.github/workflows/loupe-chat.yml` and `.github/workflows/loupe-chat-run.yml`),
-> with your OIDC trust policy pinned to `refs/heads/main`. For chat
-> (`@loupe <question>`) and `@loupe fix`, Loupe automatically routes
-> shell-capable CLI harnesses (`whip`, `claude`, `codex`) through the shell-free
-> in-process `pi` harness so untrusted PR comments cannot shell-read provider
-> credentials.
+> with your OIDC trust policy pinned to `refs/heads/main`. Do **not** include
+> `pull_request_review_comment` in a `workflow_run` artifact handoff: GitHub
+> Actions executes `pull_request_review_comment` workflows from the PR merge
+> ref (`refs/pull/N/merge`), not the default branch, so an unreviewed same-repo
+> PR branch could modify the unprivileged gate workflow to forge the request
+> artifact and replay an unrelated historical authorized `@loupe fix` inline
+> review comment on a new commit. Restricting the handoff strictly to
+> `issue_comment` with `head_branch == 'main'` ensures the artifact producer is
+> always reviewed default-branch code (while avoiding direct `workflow_dispatch`
+> on unreviewed branches). For chat (`@loupe <question>`) and `@loupe fix`,
+> Loupe automatically routes shell-capable CLI harnesses (`whip`, `claude`,
+> `codex`) through the shell-free in-process `pi` harness so untrusted PR
+> comments cannot shell-read provider credentials.
 
 Commands: `@loupe review` (re-review the whole PR), `@loupe review delta`
 (incremental re-review of changes since the last Loupe review), `@loupe fix`
@@ -273,11 +283,15 @@ The entrypoint reads only these (parsed in `packages/action/src/config.ts`):
 `LOUPE_TYPE_CHECK_TIMEOUT_MS` (timeout for `verify-command` in ms; default 3 minutes),
 `LOUPE_PINNED_WHIP_ONLY` (trimmed, case-insensitive `1` or `true` skips `PATH` probing for `whip` and requires the SHA-256-verified pinned release; always enforced in CI when `CI=true` or `GITHUB_ACTIONS=true`).
 Comment/chat mode is auto-detected from `GITHUB_EVENT_NAME` (`issue_comment` /
-`pull_request_review_comment`), which the runner sets. Under `workflow_dispatch`
-only, a gated runner workflow may pass `LOUPE_EVENT_NAME`
+`pull_request_review_comment`), which the runner sets. Under `workflow_run` or
+`workflow_dispatch` only, a gated runner workflow may pass `LOUPE_EVENT_NAME`
 (`issue_comment` | `pull_request_review_comment`) and `LOUPE_EVENT_PATH` to
 supply a verified comment payload (ignored on all other triggers, so
-`pull_request_target` can never be overridden).
+`pull_request_target` can never be overridden). Public `workflow_run` artifact
+handoffs must restrict triggers to `issue_comment` with `head_branch == 'main'`
+so an unreviewed PR merge ref cannot forge the handoff artifact; keep
+`pull_request_review_comment` for trusted single-workflow setups (or runners
+with a trusted binding to the originating comment).
 
 ## Review traces in the step summary
 

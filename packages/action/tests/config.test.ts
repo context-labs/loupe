@@ -24,31 +24,33 @@ describe("asMaxComments env parsing", () => {
   });
 });
 
-describe("resolveEventContext (workflow_dispatch chat runner)", () => {
-  it("applies LOUPE_EVENT_NAME and LOUPE_EVENT_PATH only when triggered by workflow_dispatch", () => {
-    expect(
-      resolveEventContext({
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_EVENT_PATH: "/github/workflow/event.json",
-        LOUPE_EVENT_NAME: "issue_comment",
-        LOUPE_EVENT_PATH: "/runner/temp/loupe-chat-event.json",
-      }),
-    ).toEqual({
-      eventName: "issue_comment",
-      eventPath: "/runner/temp/loupe-chat-event.json",
-    });
+describe("resolveEventContext (workflow_run / workflow_dispatch chat runner)", () => {
+  it("applies LOUPE_EVENT_NAME and LOUPE_EVENT_PATH when triggered by workflow_run or workflow_dispatch", () => {
+    for (const trigger of ["workflow_run", "workflow_dispatch"] as const) {
+      expect(
+        resolveEventContext({
+          GITHUB_EVENT_NAME: trigger,
+          GITHUB_EVENT_PATH: "/github/workflow/event.json",
+          LOUPE_EVENT_NAME: "issue_comment",
+          LOUPE_EVENT_PATH: "/runner/temp/loupe-chat-event.json",
+        }),
+      ).toEqual({
+        eventName: "issue_comment",
+        eventPath: "/runner/temp/loupe-chat-event.json",
+      });
 
-    expect(
-      resolveEventContext({
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_EVENT_PATH: "/github/workflow/event.json",
-        LOUPE_EVENT_NAME: "pull_request_review_comment",
-        LOUPE_EVENT_PATH: "/runner/temp/loupe-chat-event.json",
-      }),
-    ).toEqual({
-      eventName: "pull_request_review_comment",
-      eventPath: "/runner/temp/loupe-chat-event.json",
-    });
+      expect(
+        resolveEventContext({
+          GITHUB_EVENT_NAME: trigger,
+          GITHUB_EVENT_PATH: "/github/workflow/event.json",
+          LOUPE_EVENT_NAME: "pull_request_review_comment",
+          LOUPE_EVENT_PATH: "/runner/temp/loupe-chat-event.json",
+        }),
+      ).toEqual({
+        eventName: "pull_request_review_comment",
+        eventPath: "/runner/temp/loupe-chat-event.json",
+      });
+    }
   });
 
   it("ignores LOUPE_EVENT_NAME/LOUPE_EVENT_PATH on pull_request_target and pull_request", () => {
@@ -77,28 +79,30 @@ describe("resolveEventContext (workflow_dispatch chat runner)", () => {
     });
   });
 
-  it("ignores partial overrides on workflow_dispatch when either name or path is missing", () => {
-    expect(
-      resolveEventContext({
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_EVENT_PATH: "/github/workflow/event.json",
-        LOUPE_EVENT_NAME: "issue_comment",
-      }),
-    ).toEqual({
-      eventName: "workflow_dispatch",
-      eventPath: "/github/workflow/event.json",
-    });
+  it("ignores partial overrides on workflow_run and workflow_dispatch when either name or path is missing", () => {
+    for (const trigger of ["workflow_run", "workflow_dispatch"] as const) {
+      expect(
+        resolveEventContext({
+          GITHUB_EVENT_NAME: trigger,
+          GITHUB_EVENT_PATH: "/github/workflow/event.json",
+          LOUPE_EVENT_NAME: "issue_comment",
+        }),
+      ).toEqual({
+        eventName: trigger,
+        eventPath: "/github/workflow/event.json",
+      });
 
-    expect(
-      resolveEventContext({
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_EVENT_PATH: "/github/workflow/event.json",
-        LOUPE_EVENT_PATH: "/runner/temp/loupe-chat-event.json",
-      }),
-    ).toEqual({
-      eventName: "workflow_dispatch",
-      eventPath: "/github/workflow/event.json",
-    });
+      expect(
+        resolveEventContext({
+          GITHUB_EVENT_NAME: trigger,
+          GITHUB_EVENT_PATH: "/github/workflow/event.json",
+          LOUPE_EVENT_PATH: "/runner/temp/loupe-chat-event.json",
+        }),
+      ).toEqual({
+        eventName: trigger,
+        eventPath: "/github/workflow/event.json",
+      });
+    }
   });
 });
 

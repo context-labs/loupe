@@ -671,41 +671,79 @@ function findRepoRoot(start: string): string {
 describe("public repo chat workflow OIDC isolation", () => {
   const repoRoot = findRepoRoot(dirname(fileURLToPath(import.meta.url)));
 
-  it("keeps id-token: write and secrets out of the public issue_comment workflow", () => {
+  it("keeps id-token: write, write scopes, and secrets out of the public issue_comment workflow", () => {
     const gateWf = readFileSync(
       join(repoRoot, ".github", "workflows", "loupe-chat.yml"),
       "utf8",
     );
     const activeYaml = gateWf.replace(/^\s*#.*$/gm, "");
     expect(activeYaml).toMatch(/^\s*issue_comment:/m);
+    expect(activeYaml).not.toMatch(/pull_request_review_comment/);
     expect(activeYaml).not.toMatch(/^\s*id-token\s*:\s*write/im);
     expect(activeYaml).not.toMatch(/^\s*contents\s*:\s*write/im);
     expect(activeYaml).not.toMatch(/^\s*pull-requests\s*:\s*write/im);
+    expect(activeYaml).not.toMatch(/^\s*actions\s*:\s*write/im);
     expect(activeYaml).not.toMatch(/Infisical\/secrets-action/i);
     expect(activeYaml).not.toContain("author_association");
+    expect(activeYaml).not.toContain("createWorkflowDispatch");
     expect(activeYaml).toContain("github.event.comment.user.type != 'Bot'");
     expect(activeYaml).toContain("getCollaboratorPermissionLevel");
-    expect(activeYaml).toContain("createWorkflowDispatch");
-    expect(activeYaml).toContain("loupe-chat-run.yml");
+    expect(activeYaml).toMatch(/actions\/upload-artifact@[0-9a-f]{40}/);
+    expect(activeYaml).toContain("loupe-chat-request");
   });
 
-  it("gates OIDC in loupe-chat-run.yml behind workflow_dispatch + an unprivileged verify job", () => {
+  it("pins loupe-chat-run.yml to workflow_run on main with no direct workflow_dispatch and an unprivileged verify job", () => {
     const runnerWf = readFileSync(
       join(repoRoot, ".github", "workflows", "loupe-chat-run.yml"),
       "utf8",
     );
     const activeYaml = runnerWf.replace(/^\s*#.*$/gm, "");
-    expect(activeYaml).toMatch(/^\s*workflow_dispatch:/m);
+    expect(activeYaml).toMatch(/^\s*workflow_run:/m);
+    expect(activeYaml).toMatch(/workflows:\s*\["loupe chat"\]/);
+    expect(activeYaml).not.toMatch(/^\s*workflow_dispatch:/m);
     expect(activeYaml).not.toMatch(/^\s*issue_comment:/m);
     expect(activeYaml).not.toMatch(/^\s*pull_request_target:/m);
+    expect(activeYaml).not.toContain("pull_request_review_comment");
+    expect(activeYaml).toContain("github.ref == 'refs/heads/main'");
+    expect(activeYaml).toContain(
+      "github.event.workflow_run.path == '.github/workflows/loupe-chat.yml'",
+    );
+    expect(activeYaml).toContain(
+      "github.event.workflow_run.event == 'issue_comment'",
+    );
+    expect(activeYaml).toContain(
+      "github.event.workflow_run.head_branch == 'main'",
+    );
+    expect(activeYaml).toContain(
+      "github.event.workflow_run.head_repository.full_name == github.repository",
+    );
+    expect(activeYaml).toContain('context.ref !== "refs/heads/main"');
+    expect(activeYaml).toMatch(/actions\/download-artifact@[0-9a-f]{40}/);
     expect(activeYaml).toMatch(/needs:\s*verify/);
     expect(activeYaml).toMatch(/needs\.verify\.outputs\.allowed\s*==\s*'true'/);
     expect(activeYaml).not.toContain('["OWNER", "MEMBER", "COLLABORATOR"]');
     expect(activeYaml).toContain("getCollaboratorPermissionLevel");
+    expect(activeYaml).toMatch(/ref:\s*main/);
     expect(activeYaml).toContain("persist-credentials: false");
     expect(activeYaml).toContain("LOUPE_EVENT_NAME:");
     expect(activeYaml).toContain("LOUPE_EVENT_PATH:");
     expect(activeYaml).toContain("comment.user?.type");
+    // Runtime dependencies are installed from the reviewed main checkout before
+    // the pre-secret TOCTOU re-check and Infisical secret load, and executed
+    // from the staged copy so chat runs immediately use workflow_run support
+    // without dirtying GITHUB_WORKSPACE.
+    const installIdx = activeYaml.indexOf("scripts/install-deps.sh");
+    const reverifyIdx = activeYaml.indexOf(
+      "Re-verify authorization and materialize comment event payload",
+    );
+    const secretsIdx = activeYaml.indexOf("Infisical/secrets-action");
+    expect(installIdx).toBeGreaterThan(-1);
+    expect(reverifyIdx).toBeGreaterThan(installIdx);
+    expect(secretsIdx).toBeGreaterThan(reverifyIdx);
+    expect(activeYaml).toContain(
+      "working-directory: ${{ runner.temp }}/loupe-action",
+    );
+    expect(activeYaml).toContain("exec bun run packages/action/src/main.ts");
   });
 });
 
